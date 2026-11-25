@@ -25,6 +25,8 @@ mod ingame;
 mod issue_report;
 mod jobs;
 mod labb;
+#[cfg(target_os = "linux")]
+mod linux;
 mod logo;
 mod manifest;
 mod memory;

@@ -4,10 +4,14 @@
 with the parts that have already been built and run marked, so that "native Linux support" is a thing somebody
 finishes rather than a sentence in a README.
 
-> **Linux compatibility workstream (isolated branch `linux/compat-prototype`).** The audit, the architecture and
-> the current test results are in
+> **The native Linux launcher is on `main`.** `apps/emblemweave/src/linux.rs` starts the existing Windows engine
+> through Proton, `umu-run` or Wine, and can add `fefw.exe` to Steam for Desktop Mode and Game Mode. The launcher
+> itself is a native ELF; the engine it launches is still the Windows build, and that is what "compatibility"
+> means here. [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md) carries the evidence, the exact commands and the
+> remaining blockers. The audit and the native-engine plan are
 > [LINUX_COMPATIBILITY_AUDIT.md](LINUX_COMPATIBILITY_AUDIT.md),
-> [LINUX_ARCHITECTURE.md](LINUX_ARCHITECTURE.md) and [LINUX_IMPLEMENTATION_PLAN.md](LINUX_IMPLEMENTATION_PLAN.md). Build commands are in
+> [LINUX_ARCHITECTURE.md](LINUX_ARCHITECTURE.md) and [LINUX_IMPLEMENTATION_PLAN.md](LINUX_IMPLEMENTATION_PLAN.md).
+> Build commands are in
 > [LINUX_BUILD.md](LINUX_BUILD.md). As of that work, the POSIX platform layer builds and passes its self-test on
 > Linux, and the launcher links and opens a window under WSLg on X11 and Wayland; the engine still does not build
 > there and no gameplay has been tested.

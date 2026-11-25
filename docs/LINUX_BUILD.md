@@ -115,7 +115,14 @@ The launch test opened the first window only; it did not click through the UI. O
 **refuses Build the game** by design: the engine build path does not exist yet. That refusal is the correct current
 behaviour, not a bug to work around.
 
-## 5. Proton compatibility mode (unverified)
+## 5. Proton compatibility mode
+
+The native Linux launcher now starts `fefw.exe` itself through the first runner it finds: Steam's Proton
+(Experimental, else the newest numbered Proton), then `umu-run`, then `wine`. The run configuration is written
+with `Z:` paths, `STEAM_COMPAT_MOUNTS` is set for dumps outside the Steam Linux Runtime's shared folders, and
+**Add to Steam** on Overview writes a non-Steam shortcut that Steam starts with Proton. This code is build-verified
+on Linux but has not been runtime-verified on a real Steam installation; see
+[LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md).
 
 Use the Proton that Steam installed; do not copy or rebuild it. In Steam:
 

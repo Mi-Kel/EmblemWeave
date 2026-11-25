@@ -74,12 +74,18 @@ pub fn build_supported() -> bool {
 
 /// Why `build_supported` said no.
 pub fn build_unsupported_reason() -> String {
-    format!(
-        "EmblemWeave builds the game with the Windows toolchain (Visual Studio's clang-cl through vcvars64.bat). \
-         {} support is planned but has not been built and tested, so it is not advertised: docs/LINUX.md has the \
-         implementation plan and the build requirements",
-        name()
-    )
+    if cfg!(target_os = "linux") {
+        "EmblemWeave's Linux release runs a prebuilt fefw.exe through Proton, umu-run or Wine; it does not compile \
+         the Windows engine on the Linux machine. The native Linux engine is Milestone B and is not advertised \
+         until it builds and plays; docs/LINUX_PORT_STATUS.md has the current state."
+            .into()
+    } else {
+        format!(
+            "EmblemWeave builds the game with the Windows toolchain (Visual Studio's clang-cl through vcvars64.bat). \
+             {} is not a supported build host; docs/LINUX_PORT_STATUS.md has the current state.",
+            name()
+        )
+    }
 }
 
 /// The launcher's own data folder, the one that holds `play`, `work`, the logs
@@ -877,7 +883,7 @@ mod tests {
         assert_eq!(build_supported(), WINDOWS);
         if !WINDOWS {
             assert!(install_unsupported_reason().contains(name()));
-            assert!(build_unsupported_reason().contains("docs/LINUX.md"));
+            assert!(build_unsupported_reason().contains("docs/LINUX_PORT_STATUS.md"));
         }
     }
 

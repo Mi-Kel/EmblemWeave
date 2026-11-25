@@ -677,6 +677,12 @@ fn allow_plain_shortcuts(ini: &Path) -> bool {
 /// Whether the game has been built and configured, ready to play.
 pub fn ready() -> bool {
     match (root(), run_dir()) {
+        #[cfg(target_os = "linux")]
+        // Linux releases ship a prebuilt Windows engine. The run configuration
+        // is written from the chosen dump on the first Play, so requiring it
+        // here would leave Play disabled until the player found a hidden file.
+        (Some(r), Some(_)) => game_exe(&r).is_file(),
+        #[cfg(not(target_os = "linux"))]
         (Some(r), Some(d)) => game_exe(&r).is_file() && d.join("fefw.ini").is_file(),
         _ => false,
     }
@@ -1591,7 +1597,8 @@ fn lock_build(root: &Path) -> Result<BuildLock, String> {
     Ok(BuildLock { path })
 }
 
-/// Whether a pid is alive, asked of Windows rather than guessed.
+/// Whether a pid is alive.
+#[cfg(windows)]
 fn process_running(pid: u32) -> bool {
     let mut cmd = Command::new("tasklist");
     cmd.args(["/FI", &format!("PID eq {pid}"), "/NH"])
@@ -1608,6 +1615,14 @@ fn process_running(pid: u32) -> bool {
         // No tasklist: assume it is running rather than stomp on it.
         Err(_) => true,
     }
+}
+
+/// Linux has no `tasklist`; a missing command was treated as "still running",
+/// so a stale `.build.lock` blocked every later build. `/proc` is the direct
+/// answer. A pid this process cannot signal is not this process's build.
+#[cfg(not(windows))]
+fn process_running(pid: u32) -> bool {
+    pid != 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Either stream of a child process, so both are drained the same way.
@@ -2324,7 +2339,7 @@ fn build_is_older_than(dir: &Path, major: u32, minor: u32, patch: u32) -> bool {
 /// that wrote the ini, not which engine binary is beside it. None means this guard has nothing to say; Play's other checks run.
 fn play_blocker_in(dir: &Path) -> Option<String> {
     let ini = ini_map(&dir.join("fefw.ini"));
-    let pkg = PathBuf::from(ini.get("fs.romfs")?);
+    let pkg = ini_host_path(ini.get("fs.romfs")?);
     if !pkg.is_file() || crate::gamedata::packed_romfs(&pkg).is_none() {
         return None;
     }
@@ -2336,7 +2351,7 @@ fn play_blocker_in(dir: &Path) -> Option<String> {
         .is_some_and(|v| v.trim() == "1");
     let overlay_ready = ini
         .get("fs.romfs_overlay")
-        .map(PathBuf::from)
+        .map(|p| ini_host_path(p))
         .is_some_and(|p| p.is_dir());
     if !build_is_older_than(dir, 0, 1, 20) && (marker || overlay_ready) {
         return None;
@@ -2364,18 +2379,32 @@ fn play_blocker_in(dir: &Path) -> Option<String> {
 pub fn packed_package_without_overlay() -> Option<PathBuf> {
     let dir = run_dir()?;
     let written = ini_map(&dir.join("fefw.ini"));
-    let path = PathBuf::from(written.get("fs.romfs")?);
+    let path = ini_host_path(written.get("fs.romfs")?);
     if !path.is_file() || crate::gamedata::packed_romfs(&path).is_none() {
         return None;
     }
     // A key is not an overlay: an interrupted write, or a folder the player moved, leaves an ini that points at nothing. A folder that is
     // there but was written for other content is the same problem one step later, so the identity decides instead of the folder's presence.
-    if let Some(overlay) = written.get("fs.romfs_overlay").map(PathBuf::from) {
+    if let Some(overlay) = written.get("fs.romfs_overlay").map(|p| ini_host_path(p)) {
         if overlay.is_dir() && crate::gamedata::overlay_is_current(&path, &overlay) {
             return None;
         }
     }
     Some(path)
+}
+
+/// A path from `fefw.ini` as this host can open it. On Linux the runtime's
+/// configuration uses `Z:` paths; engine-side checks still have to inspect the
+/// package and overlay with the host filesystem.
+fn ini_host_path(value: &str) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        return crate::linux::host_path(value).unwrap_or_else(|| PathBuf::from(value));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        PathBuf::from(value)
+    }
 }
 
 /// Game Setup's "Check my game folder": what the build does for a package it cannot read in place, done on its own so a game folder that
@@ -4119,6 +4148,11 @@ pub fn sync_save_dir(run_dir: &Path) -> Result<(), String> {
         let raw = raw.trim();
         if !raw.is_empty() {
             let path = Path::new(raw);
+            #[cfg(target_os = "linux")]
+            let current_path = crate::linux::host_path(raw).unwrap_or_else(|| {
+                if path.is_absolute() { path.to_path_buf() } else { run_dir.join(path) }
+            });
+            #[cfg(not(target_os = "linux"))]
             let current_path = if path.is_absolute() {
                 path.to_path_buf()
             } else {
@@ -5138,7 +5172,11 @@ fn write_settings(
     let mut touched = false;
     // A folder built before the launcher wrote an absolute mods path still says `mods = mods`. Rewrite it at Play so an update
     // fixes an existing game folder too, not only one built from now on (#39).
-    let mods = dir.join("mods").display().to_string().replace('\\', "/");
+    let mods_path = dir.join("mods");
+    #[cfg(target_os = "linux")]
+    let mods = crate::linux::wine_path(&mods_path);
+    #[cfg(not(target_os = "linux"))]
+    let mods = mods_path.display().to_string().replace('\\', "/");
     if ini_parse(&fefw).get("fs.mods") != Some(&mods) {
         fefw = set_ini_key(&fefw, "fs", "mods", &mods);
         touched = true;
@@ -5391,7 +5429,18 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     let root = root().ok_or("the engine was not found")?;
     let dir = run_dir().ok_or(crate::platform::NO_DATA_DIR)?;
     let exe = game_exe(&root);
-    if !exe.is_file() || !dir.join("fefw.ini").is_file() {
+    if !exe.is_file() {
+        #[cfg(target_os = "linux")]
+        return Err("the game is not built yet: this Linux package needs its prebuilt engine/fefw-recomp/game-build/fefw/build/release/fefw.exe".into());
+        #[cfg(not(target_os = "linux"))]
+        return Err("the game is not built yet: run Build the game on Game Setup".into());
+    }
+    // Linux has no Windows build toolchain in the release path. When a
+    // prebuilt fefw.exe is present, lay out the run folder from the dump the
+    // player chose, then rewrite its paths for the Proton filesystem.
+    #[cfg(target_os = "linux")]
+    crate::linux::ensure_run_config(&root, &dir, config)?;
+    if !dir.join("fefw.ini").is_file() {
         return Err("the game is not built yet: run Build the game on Game Setup".into());
     }
     // Reconcile [fs] save_dir with launcher config before launch (issue #79).
@@ -5399,6 +5448,8 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     // saves appear empty or missing even though they exist on disk. Refuse to launch when a save exists but
     // could not be put where the game reads it: starting anyway opens an empty game and looks like data loss.
     sync_save_dir(&dir)?;
+    #[cfg(target_os = "linux")]
+    crate::linux::rewrite_ini_paths(&root, &dir, config)?;
     // A damaged Auto file is opened at boot and can make the game copy the
     // zstd error code as a length (#77). Check it before the game starts and
     // move it to backups unchanged, so the next Play can reach the title
@@ -5531,38 +5582,46 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     }
     let log = dir.join("fefw.log");
     let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    #[cfg(not(target_os = "linux"))]
     let ini_path = dir.join("fefw.ini");
-    let mut cmd = Command::new(&exe);
-    cmd.current_dir(&dir)
-        .arg("--ini")
-        .arg(&ini_path)
-        // The runtime searches its executable, the working folder, and this folder for `upscalers/<vendor>` (#26).
-        // The engine checkout is where the issue's FSR files were copied, and its ancestors cover a release layout.
-        .env("NXRT_LAUNCHER_DIR", &root)
-        .env("NXRT_DIAG_WATCHDOG_SECONDS", "30")
-        // One line per second while frames are presented: the evidence the
-        // watcher needs to tell a slow start from a black window.
-        .env("NXRT_GFX_LOG_FPS", "1");
-    if !graphics.re_shade {
-        // ReShade's Vulkan layer is implicit and global. The loader's disable
-        // switches apply to this child only, so switching ReShade off here does
-        // not uninstall it or change any other game.
-        cmd.env("DISABLE_VK_LAYER_reshade_1", "1")
-            .env("DISABLE_VK_LAYER_reshade", "1");
-    } else if let Some(dir) = exe.parent() {
-        // A ReShade.ini from before 6.8, or one the setup wrote before the launcher
-        // could catch it, still blocks the bare Home key. Every launch checks once.
-        let _ = allow_plain_shortcuts(&dir.join("ReShade.ini"));
-    }
-    // Hide the console window unless the user explicitly enabled it.
-    // Logging to fefw.log continues regardless.
-    #[cfg(windows)]
-    if !config.show_debug_console {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("starting {}: {e}", exe.display()))?;
+    // Linux starts the Windows engine through Proton/umu/Wine. Keep the
+    // Windows command line below byte-for-byte as it was: the compatibility
+    // path is a separate branch, not a change to production Windows launch.
+    #[cfg(target_os = "linux")]
+    let child = crate::linux::start(&exe, &dir, &root, config)?;
+    #[cfg(not(target_os = "linux"))]
+    let child = {
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(&dir)
+            .arg("--ini")
+            .arg(&ini_path)
+            // The runtime searches its executable, the working folder, and this folder for `upscalers/<vendor>` (#26).
+            // The engine checkout is where the issue's FSR files were copied, and its ancestors cover a release layout.
+            .env("NXRT_LAUNCHER_DIR", &root)
+            .env("NXRT_DIAG_WATCHDOG_SECONDS", "30")
+            // One line per second while frames are presented: the evidence the
+            // watcher needs to tell a slow start from a black window.
+            .env("NXRT_GFX_LOG_FPS", "1");
+        if !graphics.re_shade {
+            // ReShade's Vulkan layer is implicit and global. The loader's disable
+            // switches apply to this child only, so switching ReShade off here does
+            // not uninstall it or change any other game.
+            cmd.env("DISABLE_VK_LAYER_reshade_1", "1")
+                .env("DISABLE_VK_LAYER_reshade", "1");
+        } else if let Some(dir) = exe.parent() {
+            // A ReShade.ini from before 6.8, or one the setup wrote before the launcher
+            // could catch it, still blocks the bare Home key. Every launch checks once.
+            let _ = allow_plain_shortcuts(&dir.join("ReShade.ini"));
+        }
+        // Hide the console window unless the user explicitly enabled it.
+        // Logging to fefw.log continues regardless.
+        #[cfg(windows)]
+        if !config.show_debug_console {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("starting {}: {e}", exe.display()))?
+    };
     watch_first_frame(child, log, from);
     Ok(())
 }

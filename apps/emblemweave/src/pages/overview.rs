@@ -65,7 +65,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         if !version.is_empty() {
                             widgets::pill(ui, &p, &format!("Version {version}"), Tone::Neutral);
                         }
-                        widgets::pill(ui, &p, "Nintendo Switch 2 → Windows x64", Tone::Accent);
+                        let target = if cfg!(target_os = "linux") {
+                            "Nintendo Switch 2 → Windows engine through Proton"
+                        } else {
+                            "Nintendo Switch 2 → Windows x64"
+                        };
+                        widgets::pill(ui, &p, target, Tone::Accent);
                     });
                     ui.add_space(theme::SPACE_S);
                     ui.label(
@@ -434,6 +439,39 @@ fn quick_actions(app: &mut App, ui: &mut egui::Ui, p: &crate::theme::Palette) {
             }
             Err(e) => app.notify(format!("Could not load the profile: {e}"), Tone::Bad),
         }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ui.add_space(theme::SPACE_S);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Steam").color(p.muted));
+            let can_add = crate::engine::game_folder().is_some_and(|d| d.join("fefw.exe").is_file());
+            if widgets::button(ui, p, "Add to Steam", can_add)
+                .on_hover_text(
+                    "Adds fefw.exe as a non-Steam game to every signed-in Steam account. Steam runs it with Proton, so it also appears in Game Mode. Steam is restarted while the shortcut file is written.",
+                )
+                .on_disabled_hover_text("A built fefw.exe is needed first.")
+                .clicked()
+            {
+                let Some(exe) = crate::engine::root().map(|r| crate::engine::game_exe(&r)) else {
+                    app.notify("the engine folder was not found", Tone::Bad);
+                    return;
+                };
+                let Some(start) = crate::engine::run_dir() else {
+                    app.notify(crate::platform::NO_DATA_DIR, Tone::Bad);
+                    return;
+                };
+                match crate::linux::add_to_steam(&exe, &start) {
+                    Ok(message) => app.notify(message, Tone::Ok),
+                    Err(e) => app.notify(e, Tone::Bad),
+                }
+            }
+            ui.label(
+                RichText::new("Steam → Library → Non-Steam Games. Game Mode uses the same shortcut.")
+                    .size(12.5)
+                    .color(p.muted),
+            );
+        });
     }
 }
 

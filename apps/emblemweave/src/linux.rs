@@ -1,0 +1,913 @@
+//! Linux launch support: run the Windows engine through Proton, umu-run or
+//! Wine, and add the game to Steam as a non-Steam shortcut.
+//!
+//! The launcher itself is native Linux. The engine is still `fefw.exe`; this
+//! module is the compatibility path that lets a Linux user play the same build
+//! without installing Visual Studio, PowerShell or `winget`. It is deliberately
+//! separate from the Windows launch in `engine::play`, so the production
+//! Windows path keeps its exact command line and environment.
+//!
+//! Parts of the Steam binary-KeyValues handling are adapted from
+//! metrist38/fefw-recomp (GPL-3.0-or-later), then changed for EmblemWeave's
+//! paths and launch options. See docs/LINUX_PORT_STATUS.md.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The name Steam shows in the library and in Game Mode.
+pub const APP_NAME: &str = "Fire Emblem: Fortune's Weave (EmblemWeave)";
+
+// ---------------------------------------------------------------------------
+// Runner discovery
+// ---------------------------------------------------------------------------
+
+/// Split a runner setting the way a shell would, without running a shell.
+/// Spaces separate; single and double quotes group; a backslash escapes the
+/// next character (inside double quotes only before `"`, `\`, `$` and `` ` ``).
+pub fn words(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut any) = (Vec::new(), String::new(), false);
+    let mut quote: Option<char> = None;
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('\''), c) => cur.push(c),
+            (q, '\\') => {
+                match it.next() {
+                    Some(n) if q.is_none() || matches!(n, '"' | '\\' | '$' | '`') => cur.push(n),
+                    Some(n) => {
+                        cur.push('\\');
+                        cur.push(n);
+                    }
+                    None => cur.push('\\'),
+                }
+                any = true;
+            }
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                any = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Whether `name` is on PATH.
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+}
+
+/// The `NAME=value` words that precede the runner program, as a shell allows.
+fn split_assignments(runner: &[String]) -> (Vec<(String, String)>, &[String]) {
+    let n = runner
+        .iter()
+        .take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/')))
+        .count();
+    let assignments = runner[..n]
+        .iter()
+        .filter_map(|w| w.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect();
+    (assignments, &runner[n..])
+}
+
+/// The values of `"key" "value"` lines in a Valve KeyValues file.
+fn vdf_values(text: &str, key: &str) -> Vec<String> {
+    let quoted = format!("\"{key}\"");
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix(quoted.as_str()))
+        .filter_map(|rest| rest.trim().strip_prefix('"').and_then(|v| v.strip_suffix('"')))
+        .map(|v| v.replace("\\\\", "\\"))
+        .collect()
+}
+
+/// The user's Steam root and every library folder it lists. `None` without a
+/// Steam install, so the error names the thing that is missing.
+pub fn steam_libraries() -> Option<(PathBuf, Vec<PathBuf>)> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    for r in [
+        ".local/share/Steam",
+        ".steam/steam",
+        ".steam/root",
+        ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    ] {
+        let Ok(root) = std::fs::canonicalize(home.join(r)) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(root.join("steamapps/libraryfolders.vdf")) else {
+            continue;
+        };
+        let mut libs: Vec<PathBuf> = Vec::new();
+        for lib in std::iter::once(root.clone()).chain(vdf_values(&text, "path").into_iter().map(PathBuf::from)) {
+            let Ok(lib) = std::fs::canonicalize(lib) else {
+                continue;
+            };
+            if lib.join("steamapps").is_dir() && !libs.contains(&lib) {
+                libs.push(lib);
+            }
+        }
+        return Some((root, libs));
+    }
+    None
+}
+
+/// Proton Experimental first, then the newest numbered Proton Steam installed.
+/// `PROTON_DIR` names a Proton folder by hand for testing.
+fn pick_proton(libs: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PROTON_DIR").map(PathBuf::from) {
+        return p.join("proton").is_file().then_some(p);
+    }
+    let rank = |name: &str| -> (u8, Vec<u32>) {
+        if name.contains("Experimental") {
+            return (2, vec![]);
+        }
+        let nums: Vec<u32> = name
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|x| x.parse().ok())
+            .collect();
+        (u8::from(!nums.is_empty()), nums)
+    };
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for lib in libs {
+        let Ok(rd) = std::fs::read_dir(lib.join("steamapps/common")) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("Proton") && e.path().join("proton").is_file() {
+                found.push((name, e.path()));
+            }
+        }
+    }
+    found.into_iter().max_by_key(|(n, _)| rank(n)).map(|(_, p)| p)
+}
+
+/// Steam's Proton as runner words, including the Steam Linux Runtime entry
+/// point when the Proton manifest asks for one. A manually started game has to
+/// set the same `STEAM_COMPAT_*` variables Steam would set.
+fn steam_proton() -> Option<Vec<String>> {
+    let (root, libs) = steam_libraries()?;
+    let pdir = pick_proton(&libs)?;
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?
+        .join("EmblemWeave")
+        .join("proton");
+    std::fs::create_dir_all(&data).ok()?;
+    let mut runner = vec![
+        format!("STEAM_COMPAT_DATA_PATH={}", s(&data)),
+        format!("STEAM_COMPAT_CLIENT_INSTALL_PATH={}", s(&root)),
+    ];
+    let manifest = std::fs::read_to_string(pdir.join("toolmanifest.vdf")).unwrap_or_default();
+    if let Some(appid) = vdf_values(&manifest, "require_tool_appid").first() {
+        for lib in &libs {
+            let acf = std::fs::read_to_string(lib.join(format!("steamapps/appmanifest_{appid}.acf"))).unwrap_or_default();
+            let Some(dir) = vdf_values(&acf, "installdir").into_iter().next() else {
+                continue;
+            };
+            let entry = lib.join("steamapps/common").join(&dir).join("_v2-entry-point");
+            if entry.is_file() {
+                runner.extend([s(&entry), "--verb=waitforexitandrun".into(), "--".into()]);
+                break;
+            }
+        }
+    }
+    runner.extend([s(&pdir.join("proton")), "waitforexitandrun".into()]);
+    Some(runner)
+}
+
+/// The command words that start `fefw.exe` on this machine. An explicit setting
+/// wins; otherwise Steam's Proton, then `umu-run`, then `wine`.
+pub fn runner(setting: &str) -> Result<Vec<String>, String> {
+    let configured = words(setting);
+    if !configured.is_empty() {
+        return Ok(configured);
+    }
+    if let Some(proton) = steam_proton() {
+        return Ok(proton);
+    }
+    for name in ["umu-run", "wine"] {
+        if on_path(name) {
+            return Ok(vec![name.to_string()]);
+        }
+    }
+    Err("fefw.exe is a Windows program. On Linux it needs Proton, umu-run or Wine. Install Steam and Proton \
+         Experimental (Library → Tools), install umu-launcher, or install Wine; then press Play again."
+        .into())
+}
+
+fn is_umu(runner: &[String]) -> bool {
+    let (_, words) = split_assignments(runner);
+    words.first().is_some_and(|w| Path::new(w).file_name().is_some_and(|n| n == "umu-run"))
+}
+
+/// A host path written so the Windows runtime inside Wine can open it. Proton
+/// maps `/` to `Z:`, so every run-folder path is handed over in that form.
+pub fn wine_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("Z:{s}")
+    } else {
+        s
+    }
+}
+
+/// The reverse, for paths read out of an INI file.
+pub fn host_path(p: &str) -> Option<PathBuf> {
+    let p = p.trim().replace('\\', "/");
+    if let Some(rest) = p.strip_prefix("Z:").or_else(|| p.strip_prefix("z:")) {
+        return Some(PathBuf::from(rest));
+    }
+    p.starts_with('/').then(|| PathBuf::from(p))
+}
+
+/// Folders outside the Steam Linux Runtime container that the game reads. Proton
+/// 8 and newer share only the home folder, `/mnt`, `/media`, `/run/media` and
+/// Steam's libraries, so a dump kept elsewhere is invisible without
+/// `STEAM_COMPAT_MOUNTS`. A path containing `:` cannot be passed.
+pub fn container_mounts(dirs: &[PathBuf], home: Option<&Path>) -> Option<String> {
+    let shared = ["/mnt", "/media", "/run/media"];
+    let mut out: Vec<&Path> = Vec::new();
+    for d in dirs {
+        let s = d.to_string_lossy();
+        if !s.starts_with('/')
+            || s.contains(':')
+            || shared.iter().any(|p| d.starts_with(p))
+            || home.is_some_and(|h| d.starts_with(h))
+        {
+            continue;
+        }
+        // A folder already covered by a listed parent needs no second mount;
+        // a new parent replaces the children it covers.
+        if out.iter().any(|k| d.starts_with(k)) {
+            continue;
+        }
+        out.retain(|k| !k.starts_with(d));
+        out.push(d);
+    }
+    (!out.is_empty()).then(|| out.iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":"))
+}
+
+/// The host folders named by a run configuration.
+fn ini_dirs(ini: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(ini).unwrap_or_default();
+    let mut section = String::new();
+    let mut dirs = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let wanted = matches!(
+            (section.as_str(), key.as_str()),
+            ("fs", "exefs") | ("fs", "romfs") | ("fs", "romfs_overlay") | ("fs", "mods") | ("aoc", "dir")
+        );
+        if wanted {
+            if let Some(p) = host_path(value) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+// ---------------------------------------------------------------------------
+// Run configuration
+// ---------------------------------------------------------------------------
+
+/// Set one INI key, preserving every other line and section.
+fn set_ini_key(text: &str, section: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let header = format!("[{section}]");
+    let Some(start) = lines.iter().position(|l| l.trim().eq_ignore_ascii_case(&header)) else {
+        lines.push(String::new());
+        lines.push(header);
+        lines.push(format!("{key} = {value}"));
+        return lines.join("\n");
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .map(|n| start + 1 + n)
+        .unwrap_or(lines.len());
+    let prefix = format!("{key} =");
+    if let Some(line) = lines[start + 1..end]
+        .iter_mut()
+        .find(|l| l.trim_start().to_ascii_lowercase().starts_with(&prefix))
+    {
+        *line = format!("{key} = {value}");
+    } else {
+        lines.insert(end, format!("{key} = {value}"));
+    }
+    lines.join("\n")
+}
+
+/// Write the runtime's own `fefw.ini` when the folder has a Windows-built
+/// `fefw.exe` but no configuration yet. Linux releases carry a prebuilt engine;
+/// the player only chooses the dump, so the launcher can lay out the run folder
+/// without running the Windows build.
+pub fn ensure_run_config(
+    root: &Path,
+    dir: &Path,
+    config: &crate::config::Config,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let ini = dir.join("fefw.ini");
+    if ini.is_file() {
+        return rewrite_ini_paths(root, dir, config);
+    }
+    let exefs = PathBuf::from(config.paths.exefs.trim());
+    let romfs = PathBuf::from(config.paths.romfs.trim());
+    if !exefs.is_dir() || !romfs.is_dir() {
+        return Err("Choose your extracted game folder on Game Setup first: the run configuration needs ExeFS and RomFS."
+            .into());
+    }
+    let save = crate::config::Config::save_dir().ok_or(crate::platform::NO_DATA_DIR)?;
+    std::fs::create_dir_all(&save).map_err(|e| format!("creating {}: {e}", save.display()))?;
+    let mods = dir.join("mods");
+    std::fs::create_dir_all(&mods).map_err(|e| format!("creating {}: {e}", mods.display()))?;
+    let dlc = {
+        let p = PathBuf::from(config.paths.dlc.trim());
+        p.is_dir().then(|| wine_path(&p)).unwrap_or_default()
+    };
+    let text = format!(
+        "; Written by EmblemWeave on Linux. The Windows engine reads these paths inside Proton.\n\
+         [log]\npath = fefw.log\n\
+         [fs]\nexefs = {}\nromfs = {}\nsave_dir = {}\nmods = {}\n\
+         [aoc]\ndir = {}\n\
+         [nvn]\nshader_cache = {}\nbc7_cache = {}\n\
+         [upscale]\nmode = off\n\
+         [dlss]\nupscaler = auto\n\
+         [diag]\nwatchdog_seconds = 30\n\
+         [fefw]\nfps60 = 1\n\
+         [engine]\nbuilt_by = {}\n",
+        wine_path(&exefs),
+        wine_path(&romfs),
+        wine_path(&save),
+        wine_path(&mods),
+        dlc,
+        wine_path(&root.join("work").join("shaders").join("spirv")),
+        wine_path(&root.join("work").join("bc7_cache")),
+        env!("CARGO_PKG_VERSION"),
+    );
+    let tmp = dir.join("fefw.ini.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &ini).map_err(|e| format!("replacing {}: {e}", ini.display()))
+}
+
+/// Rewrite the path keys of an existing run configuration. A folder copied from
+/// Windows carries `C:/Users/...` and `D:/...` paths; they do not exist inside
+/// the Proton prefix. Host folders chosen in the launcher are authoritative, so
+/// they are written in `Z:` form before every launch.
+pub fn rewrite_ini_paths(
+    root: &Path,
+    dir: &Path,
+    config: &crate::config::Config,
+) -> Result<(), String> {
+    let ini = dir.join("fefw.ini");
+    let Ok(mut text) = std::fs::read_to_string(&ini) else {
+        return Ok(());
+    };
+    let exefs = PathBuf::from(config.paths.exefs.trim());
+    let romfs = PathBuf::from(config.paths.romfs.trim());
+    if exefs.is_dir() {
+        text = set_ini_key(&text, "fs", "exefs", &wine_path(&exefs));
+    }
+    if romfs.is_dir() {
+        text = set_ini_key(&text, "fs", "romfs", &wine_path(&romfs));
+    }
+    let dlc = PathBuf::from(config.paths.dlc.trim());
+    if dlc.is_dir() {
+        text = set_ini_key(&text, "aoc", "dir", &wine_path(&dlc));
+    }
+    if let Some(save) = crate::config::Config::save_dir() {
+        std::fs::create_dir_all(&save).ok();
+        text = set_ini_key(&text, "fs", "save_dir", &wine_path(&save));
+    }
+    let mods = dir.join("mods");
+    std::fs::create_dir_all(&mods).ok();
+    text = set_ini_key(&text, "fs", "mods", &wine_path(&mods));
+    text = set_ini_key(
+        &text,
+        "nvn",
+        "shader_cache",
+        &wine_path(&root.join("work").join("shaders").join("spirv")),
+    );
+    text = set_ini_key(
+        &text,
+        "nvn",
+        "bc7_cache",
+        &wine_path(&root.join("work").join("bc7_cache")),
+    );
+    std::fs::write(&ini, text).map_err(|e| format!("writing {}: {e}", ini.display()))
+}
+
+// ---------------------------------------------------------------------------
+// Launch
+// ---------------------------------------------------------------------------
+
+/// Build the command that starts `fefw.exe` through `runner`. Leading
+/// `NAME=value` words become environment variables; the first other word is the
+/// program.
+pub fn exe_command(
+    exe: &Path,
+    dir: &Path,
+    runner: &[String],
+    extra_env: &[(String, String)],
+) -> Command {
+    let (assignments, words) = split_assignments(runner);
+    let mut cmd = match words.split_first() {
+        None => Command::new(exe),
+        Some((program, args)) => {
+            let mut c = Command::new(program);
+            c.args(args).arg(exe);
+            c
+        }
+    };
+    cmd.envs(assignments);
+    cmd.envs(extra_env.iter().map(|(k, v)| (k, v)));
+    cmd.current_dir(dir);
+    cmd
+}
+
+/// Start the game. The caller keeps the returned child so the existing
+/// first-frame watcher in `engine::play` can report a black window or a crash.
+pub fn start(
+    exe: &Path,
+    dir: &Path,
+    launcher_root: &Path,
+    _config: &crate::config::Config,
+) -> Result<Child, String> {
+    let setting = std::env::var("EMBLEMWEAVE_LINUX_RUNNER").unwrap_or_default();
+    let runner = runner(&setting)?;
+    let ini = dir.join("fefw.ini");
+    let mut cmd = exe_command(exe, dir, &runner, &[]);
+    cmd.arg("--ini").arg(wine_path(&ini));
+    cmd.env("NXRT_LAUNCHER_DIR", wine_path(launcher_root))
+        .env("NXRT_DIAG_WATCHDOG_SECONDS", "30")
+        .env("NXRT_GFX_LOG_FPS", "1")
+        .env("DISABLE_VK_LAYER_reshade_1", "1")
+        .env("DISABLE_VK_LAYER_reshade", "1");
+    if is_umu(&runner) && std::env::var_os("GAMEID").is_none() {
+        cmd.env("GAMEID", "0");
+    }
+    if std::env::var_os("STEAM_COMPAT_MOUNTS").is_none() {
+        let mut dirs = ini_dirs(&ini);
+        dirs.push(dir.to_path_buf());
+        dirs.push(launcher_root.to_path_buf());
+        if let Some(mounts) = container_mounts(&dirs, std::env::var_os("HOME").map(PathBuf::from).as_deref()) {
+            cmd.env("STEAM_COMPAT_MOUNTS", mounts);
+        }
+    }
+    cmd.stdin(Stdio::null());
+    cmd.spawn().map_err(|e| {
+        format!(
+            "starting {} through {}: {e}. Install Proton, umu-run or Wine, or set EMBLEMWEAVE_LINUX_RUNNER to the runner command.",
+            exe.display(),
+            runner.join(" ")
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Steam shortcuts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Node {
+    Map(Vec<(Vec<u8>, Node)>),
+    Str(Vec<u8>),
+    Int(u32),
+    Float([u8; 4]),
+    U64(u64),
+}
+
+fn cstr<'a>(d: &'a [u8], i: &mut usize) -> Result<&'a [u8], String> {
+    let end = d[*i..].iter().position(|&b| b == 0).ok_or("shortcuts.vdf: unterminated string")? + *i;
+    let s = &d[*i..end];
+    *i = end + 1;
+    Ok(s)
+}
+
+fn take<const N: usize>(d: &[u8], i: &mut usize) -> Result<[u8; N], String> {
+    let b: [u8; N] = d.get(*i..*i + N).ok_or("shortcuts.vdf: cut short")?.try_into().unwrap();
+    *i += N;
+    Ok(b)
+}
+
+fn parse_map(d: &[u8], i: &mut usize) -> Result<Vec<(Vec<u8>, Node)>, String> {
+    let mut out = Vec::new();
+    loop {
+        let t = *d.get(*i).ok_or("shortcuts.vdf: cut short")?;
+        *i += 1;
+        if t == 0x08 {
+            return Ok(out);
+        }
+        let key = cstr(d, i)?.to_vec();
+        let value = match t {
+            0x00 => Node::Map(parse_map(d, i)?),
+            0x01 => Node::Str(cstr(d, i)?.to_vec()),
+            0x02 => Node::Int(u32::from_le_bytes(take::<4>(d, i)?)),
+            0x03 => Node::Float(take::<4>(d, i)?),
+            0x07 => Node::U64(u64::from_le_bytes(take::<8>(d, i)?)),
+            other => return Err(format!("shortcuts.vdf: unknown field type 0x{other:02x}")),
+        };
+        out.push((key, value));
+    }
+}
+
+pub fn parse(d: &[u8]) -> Result<Vec<(Vec<u8>, Node)>, String> {
+    let mut i = 0;
+    let top = parse_map(d, &mut i)?;
+    if i != d.len() {
+        return Err("shortcuts.vdf: data after the end".into());
+    }
+    Ok(top)
+}
+
+fn write_map(out: &mut Vec<u8>, map: &[(Vec<u8>, Node)]) {
+    for (key, value) in map {
+        let kind = match value {
+            Node::Map(_) => 0x00,
+            Node::Str(_) => 0x01,
+            Node::Int(_) => 0x02,
+            Node::Float(_) => 0x03,
+            Node::U64(_) => 0x07,
+        };
+        out.push(kind);
+        out.extend_from_slice(key);
+        out.push(0);
+        match value {
+            Node::Map(m) => write_map(out, m),
+            Node::Str(s) => {
+                out.extend_from_slice(s);
+                out.push(0);
+            }
+            Node::Int(n) => out.extend_from_slice(&n.to_le_bytes()),
+            Node::Float(b) => out.extend_from_slice(b),
+            Node::U64(n) => out.extend_from_slice(&n.to_le_bytes()),
+        }
+    }
+    out.push(0x08);
+}
+
+pub fn write(top: &[(Vec<u8>, Node)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_map(&mut out, top);
+    out
+}
+
+fn get<'a>(map: &'a [(Vec<u8>, Node)], key: &str) -> Option<&'a Node> {
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key.as_bytes()))
+        .map(|(_, v)| v)
+}
+
+fn set(map: &mut Vec<(Vec<u8>, Node)>, key: &str, value: Node) {
+    match map.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key.as_bytes())) {
+        Some(e) => e.1 = value,
+        None => map.push((key.as_bytes().to_vec(), value)),
+    }
+}
+
+fn string_of(map: &[(Vec<u8>, Node)], key: &str) -> String {
+    match get(map, key) {
+        Some(Node::Str(s)) => String::from_utf8_lossy(s).into_owned(),
+        _ => String::new(),
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// The id Steam derives for a non-Steam shortcut. It keys the shortcut's
+/// artwork and compatibility settings.
+pub fn shortcut_id(exe_quoted: &str, name: &str) -> u32 {
+    crc32(format!("{exe_quoted}{name}").as_bytes()) | 0x8000_0000
+}
+
+fn quoted(p: &Path) -> String {
+    format!("\"{}\"", p.display())
+}
+
+fn is_ours(entry: &[(Vec<u8>, Node)], exe: &Path) -> bool {
+    string_of(entry, "Exe").trim().trim_matches('"') == exe.to_string_lossy()
+}
+
+/// `%command% --ini fefw.ini`: the shortcut starts in the run folder, so the
+/// runtime finds its configuration without a Windows path in the launch options.
+pub fn shortcut_launch_options() -> String {
+    "%command% --ini fefw.ini".into()
+}
+
+fn upsert(top: &mut Vec<(Vec<u8>, Node)>, exe: &Path, start_dir: &Path) -> Result<bool, String> {
+    if top.is_empty() {
+        top.push((b"shortcuts".to_vec(), Node::Map(vec![])));
+    }
+    let Some(Node::Map(list)) = top
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(b"shortcuts"))
+        .map(|(_, v)| v)
+    else {
+        return Err("shortcuts.vdf has no shortcuts list".into());
+    };
+    let exe_q = quoted(exe);
+    let options = shortcut_launch_options();
+    if let Some((_, Node::Map(entry))) = list
+        .iter_mut()
+        .find(|(_, v)| matches!(v, Node::Map(e) if is_ours(e, exe)))
+    {
+        set(entry, "Exe", Node::Str(exe_q.into_bytes()));
+        set(entry, "StartDir", Node::Str(quoted(start_dir).into_bytes()));
+        set(entry, "LaunchOptions", Node::Str(options.into_bytes()));
+        return Ok(true);
+    }
+    let index = (0..)
+        .map(|n: usize| n.to_string())
+        .find(|n| !list.iter().any(|(k, _)| k == n.as_bytes()))
+        .unwrap();
+    let s = |v: &str| Node::Str(v.as_bytes().to_vec());
+    let entry = vec![
+        (b"appid".to_vec(), Node::Int(shortcut_id(&exe_q, APP_NAME))),
+        (b"AppName".to_vec(), s(APP_NAME)),
+        (b"Exe".to_vec(), s(&exe_q)),
+        (b"StartDir".to_vec(), s(&quoted(start_dir))),
+        (b"icon".to_vec(), s("")),
+        (b"ShortcutPath".to_vec(), s("")),
+        (b"LaunchOptions".to_vec(), s(&options)),
+        (b"IsHidden".to_vec(), Node::Int(0)),
+        (b"AllowDesktopConfig".to_vec(), Node::Int(1)),
+        (b"AllowOverlay".to_vec(), Node::Int(1)),
+        (b"OpenVR".to_vec(), Node::Int(0)),
+        (b"Devkit".to_vec(), Node::Int(0)),
+        (b"DevkitGameID".to_vec(), s("")),
+        (b"DevkitOverrideAppID".to_vec(), Node::Int(0)),
+        (b"LastPlayTime".to_vec(), Node::Int(0)),
+        (b"FlatpakAppID".to_vec(), s("")),
+        (b"tags".to_vec(), Node::Map(vec![])),
+    ];
+    list.push((index.into_bytes(), Node::Map(entry)));
+    Ok(false)
+}
+
+/// The Steam accounts on this computer.
+fn accounts(root: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(root.join("userdata"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n != "0" && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn steam_running() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()).is_some()
+            && std::fs::read_to_string(e.path().join("comm"))
+                .map(|c| c.trim() == "steam")
+                .unwrap_or(false)
+    })
+}
+
+fn steam_command(flatpak: bool) -> Command {
+    if flatpak {
+        let mut c = Command::new("flatpak");
+        c.args(["run", "com.valvesoftware.Steam"]);
+        c
+    } else {
+        Command::new("steam")
+    }
+}
+
+fn update_file(path: &Path, exe: &Path, start_dir: &Path) -> Result<bool, String> {
+    let old = std::fs::read(path).ok();
+    let mut top = match &old {
+        Some(d) => {
+            let top = parse(d)?;
+            if write(&top) != *d {
+                return Err(format!(
+                    "{} has a layout the launcher does not know; it was left unchanged.",
+                    path.display()
+                ));
+            }
+            top
+        }
+        None => vec![],
+    };
+    let existed = upsert(&mut top, exe, start_dir)?;
+    let backup = path.with_extension("vdf.emblemweave-backup");
+    if let (Some(d), false) = (&old, backup.exists()) {
+        std::fs::write(&backup, d).map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
+    }
+    let tmp = path.with_extension("vdf.tmp");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&tmp, write(&top)).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    Ok(existed)
+}
+
+/// Add `fefw.exe` to every Steam account as a non-Steam game. Steam starts a
+/// non-Steam Windows executable with Proton on Linux, which is what makes Game
+/// Mode work without a terminal. Steam holds `shortcuts.vdf` in memory, so it
+/// must be closed while the file changes; a running Steam is asked to quit.
+pub fn add_to_steam(exe: &Path, start_dir: &Path) -> Result<String, String> {
+    if !exe.is_file() {
+        return Err("the game is not built yet: there is no fefw.exe to add".into());
+    }
+    if [exe.to_string_lossy(), start_dir.to_string_lossy()]
+        .iter()
+        .any(|p| p.contains('"'))
+    {
+        return Err("The game's folder has a \" in its path, which a Steam shortcut cannot hold. Move it to a folder without one."
+            .into());
+    }
+    let (root, _) = steam_libraries().ok_or("Steam was not found (no ~/.steam/steam or ~/.local/share/Steam).")?;
+    let accts = accounts(&root);
+    if accts.is_empty() {
+        return Err("Steam has no signed-in account on this PC yet. Start Steam and sign in once, then press Add to Steam."
+            .into());
+    }
+    let flatpak = root.starts_with("/home") && root.to_string_lossy().contains(".var/app/");
+    let was_running = steam_running();
+    if was_running {
+        let _ = steam_command(flatpak)
+            .arg("-shutdown")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let started = Instant::now();
+        while steam_running() {
+            if started.elapsed() > Duration::from_secs(45) {
+                return Err("Steam did not close. Quit it from its menu and press Add to Steam again.".into());
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    let (mut updated, mut added, mut failed) = (0, 0, Vec::new());
+    for account in &accts {
+        match update_file(&account.join("config/shortcuts.vdf"), exe, start_dir) {
+            Ok(true) => updated += 1,
+            Ok(false) => added += 1,
+            Err(e) => failed.push(e),
+        }
+    }
+    if was_running && std::env::var_os("EMBLEMWEAVE_NO_STEAM_RESTART").is_none() {
+        let mut c = steam_command(flatpak);
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = c.spawn();
+    }
+    if !failed.is_empty() {
+        let done = updated + added;
+        let head = if done == 0 {
+            "Not added to Steam".to_string()
+        } else {
+            format!("Added for {done} of {} Steam accounts", accts.len())
+        };
+        return Err(format!("{head}: {}", failed.join(" ")));
+    }
+    if added == 0 {
+        Ok(format!(
+            "{APP_NAME} was already in Steam; its shortcut now starts fefw.exe in the run folder."
+        ))
+    } else {
+        Ok(format!(
+            "Added {APP_NAME} to Steam. Steam runs fefw.exe with Proton; it is now available in Desktop Mode and Game Mode."
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_runner_setting_is_split_into_words() {
+        assert_eq!(
+            words(r#"  env WINEPREFIX=/p  wine "#),
+            ["env", "WINEPREFIX=/p", "wine"]
+        );
+        assert_eq!(
+            words(r#""/s/Proton - Experimental/proton" waitforexitandrun"#),
+            ["/s/Proton - Experimental/proton", "waitforexitandrun"]
+        );
+        assert_eq!(words(r#"/a\ b/wine '' x"#), ["/a b/wine", "", "x"]);
+        assert_eq!(
+            words(r#""C:\games" "a\"b""#),
+            [r"C:\games", r#"a"b"#]
+        );
+    }
+
+    #[test]
+    fn host_paths_are_written_for_wine() {
+        assert_eq!(wine_path(Path::new("/home/deck/Games/fefw")), "Z:/home/deck/Games/fefw");
+        assert_eq!(host_path("Z:/home/deck/x").unwrap(), PathBuf::from("/home/deck/x"));
+        assert_eq!(host_path("z:\\home\\deck\\x").unwrap(), PathBuf::from("/home/deck/x"));
+        assert_eq!(host_path("C:/Users/x"), None);
+    }
+
+    #[test]
+    fn known_crc() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn a_shortcut_round_trips_and_is_not_duplicated() {
+        let exe = Path::new("/home/deck/Games/fefw.exe");
+        let mut top = vec![];
+        assert!(!upsert(&mut top, exe, Path::new("/home/deck/play")).unwrap());
+        let bytes = write(&top);
+        assert_eq!(&bytes[..14], b"\x00shortcuts\x00\x000\x00");
+        let mut back = parse(&bytes).unwrap();
+        assert_eq!(write(&back), bytes);
+        assert!(upsert(&mut back, exe, Path::new("/home/deck/other")).unwrap());
+        let Some(Node::Map(list)) = get(&back, "shortcuts") else {
+            panic!()
+        };
+        assert_eq!(list.len(), 1);
+        let Node::Map(entry) = &list[0].1 else {
+            panic!()
+        };
+        assert_eq!(string_of(entry, "StartDir"), "\"/home/deck/other\"");
+        assert_eq!(string_of(entry, "LaunchOptions"), "%command% --ini fefw.ini");
+        assert!(matches!(get(entry, "appid"), Some(Node::Int(id)) if id & 0x8000_0000 != 0));
+    }
+
+    #[test]
+    fn folders_outside_the_container_are_mounted() {
+        let p = |s: &str| PathBuf::from(s);
+        let home = p("/home/me");
+        let dirs = [
+            p("/home/me/fefw"),
+            p("/cracks/ROMs/FEFW/romfs"),
+            p("/cracks/ROMs/FEFW/exefs"),
+            p("/cracks/ROMs"),
+            p("/mnt/sd/x"),
+            p("/run/media/me/sd"),
+        ];
+        assert_eq!(container_mounts(&dirs, Some(&home)).as_deref(), Some("/cracks/ROMs"));
+        assert_eq!(container_mounts(&[p("/home/me/a"), p("/media/b"), p("/a:b")], Some(&home)), None);
+        assert_eq!(container_mounts(&[p("/games/r"), p("/srv/d")], None).as_deref(), Some("/games/r:/srv/d"));
+    }
+
+    #[test]
+    fn the_run_configuration_is_rewritten_for_wine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("engine");
+        let dump = dir.path().join("dump");
+        std::fs::create_dir_all(dump.join("exefs")).unwrap();
+        std::fs::create_dir_all(dump.join("romfs")).unwrap();
+        let run = dir.path().join("play");
+        std::fs::create_dir_all(&run).unwrap();
+        let ini = run.join("fefw.ini");
+        std::fs::write(&ini, "[fs]\nexefs = C:/old/exefs\nromfs = C:/old/romfs\nsave_dir = C:/old/save\nmods = mods\n").unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.exefs = dump.join("exefs").display().to_string();
+        config.paths.romfs = dump.join("romfs").display().to_string();
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("C:/old/exefs"));
+        rewrite_ini_paths(&root, &run, &config).unwrap();
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains(&format!("exefs = Z:{}", dump.join("exefs").display())));
+        assert!(!text.contains("C:/old/exefs"));
+        assert!(text.contains("mods = Z:"));
+    }
+}

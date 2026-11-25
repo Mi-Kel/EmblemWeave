@@ -1,0 +1,174 @@
+# Linux and Steam Deck port status
+
+**Branch:** `linux/steam-deck` (isolated worktree, not merged)
+**Last updated:** 2026-11-25
+**Windows status:** unchanged production target; this branch does not alter the
+Windows launch command line.
+
+This page is the evidence log for the Linux workstream. A feature moves to
+*Implemented* when the code is in the branch, *Build verified* when a command in
+this repository passed, *Runtime verified* only after a real Linux desktop run,
+and *Steam Deck verified* only after a run on Deck hardware. WSL is used for
+compilation and unit tests; it is not a runtime verification.
+
+## Status summary
+
+| Area | Status | Evidence |
+|---|---|---|
+| Native Linux launcher build | Build verified | `cargo check -p emblemweave --target x86_64-unknown-linux-gnu` exits 0 under WSL Ubuntu (rustc 1.100.0) |
+| Linux runner tests | Build verified | `cargo test -p emblemweave --target x86_64-unknown-linux-gnu --bin EmblemWeave` — 438 passed, 0 failed, 7 ignored |
+| Proton discovery and launch | Implemented | `apps/emblemweave/src/linux.rs`: Steam libraries, Proton Experimental/newest, Steam Linux Runtime entry point, `STEAM_COMPAT_*` |
+| umu-run / Wine fallback | Implemented | same module; `GAMEID=0` for umu-run |
+| Linux run configuration | Implemented | `ensure_run_config` / `rewrite_ini_paths`; host paths written as `Z:` for the Windows runtime |
+| Add to Steam | Implemented | binary `shortcuts.vdf` parser/writer, backup, atomic replace, all signed-in accounts, Steam restart |
+| Steam Deck Game Mode path | Implemented, not verified | shortcut targets `fefw.exe`; Steam supplies Proton; no Deck hardware run |
+| Linux `.tar.gz` packaging | Build verified | synthetic archive test passes; a real 188-file archive built from the local engine and passed `tools/verify_archive.py` |
+| Linux CI job | Implemented | `.github/workflows/linux.yml` (launcher tests, POSIX self-test, archive checks) |
+| Native Linux engine (Milestone B) | Not implemented | POSIX platform layer exists and self-tests; full `nxrt`/graphics/lifted code still Windows-only |
+| Linux desktop gameplay | Not verified | No Linux desktop with Steam/Proton was used in this session |
+| Steam Deck gameplay | Not verified | No Deck hardware was available |
+
+## Milestone A — native launcher with Proton compatibility
+
+### What changed
+
+* `apps/emblemweave/src/linux.rs` (new)
+  * Detects Steam under `~/.local/share/Steam`, `~/.steam/steam`,
+    `~/.steam/root` and the Flatpak path; reads `libraryfolders.vdf` for extra
+    libraries.
+  * Picks Proton Experimental, else the newest numbered Proton, with
+    `PROTON_DIR` as an explicit override.
+  * Uses the Steam Linux Runtime `_v2-entry-point` when the Proton
+    `toolmanifest.vdf` requires it, then `proton waitforexitandrun`.
+  * Falls back to `umu-run` (with `GAMEID=0`) and then `wine`.
+  * Builds `STEAM_COMPAT_DATA_PATH` under
+    `$XDG_DATA_HOME/EmblemWeave/proton` and passes
+    `STEAM_COMPAT_CLIENT_INSTALL_PATH`.
+  * Computes `STEAM_COMPAT_MOUNTS` for dumps outside the home folder, `/mnt`,
+    `/media` and `/run/media`; a path containing `:` is refused.
+  * Writes/repairs `fefw.ini` with `Z:` paths, the launcher save folder and the
+    shader caches, so a game folder copied from Windows does not keep
+    `C:/Users/...` paths.
+  * Adds `fefw.exe` to every signed-in Steam account by editing binary
+    `shortcuts.vdf`; it refuses unknown layouts, keeps a
+    `.vdf.emblemweave-backup`, writes a temporary file and renames it, and asks
+    a running Steam to quit first.
+* `apps/emblemweave/src/engine.rs`
+  * `play` prepares the Linux run configuration, rewrites paths after the save
+    reconciliation, and starts through `linux::start`.
+  * The Windows command construction is unchanged and remains in the
+    `#[cfg(not(target_os = "linux"))]` branch.
+  * `ready()` on Linux accepts a built `fefw.exe`; the run configuration is
+    written from the chosen dump on the first Play.
+* `apps/emblemweave/src/pages/overview.rs`
+  * Linux shows the Proton compatibility target and an **Add to Steam** button.
+* `apps/emblemweave/src/platform.rs`
+  * The unsupported-build message now names the prebuilt-engine/Proton route
+    instead of saying Linux is merely "planned".
+* `tools/package_linux.py` (new)
+  * Stages the native launcher, the prebuilt `fefw.exe` and its DLLs, shader
+    caches, ReShade presets and a Linux README into a deterministic `.tar.gz`.
+  * Sets the launcher executable bit, uses only `/` separators, and runs
+    `tools/verify_archive.py` before reporting success.
+* `tools/tests/test_package_linux.py` (new)
+  * Builds a synthetic archive and asserts POSIX names, the engine binary and
+    the executable bit.
+* `.github/workflows/linux.yml` (new)
+  * Runs the native launcher tests, the POSIX platform self-test, and the Linux
+    archive checks on Ubuntu. It does not publish a release.
+
+### Architectural decisions
+
+* The first release uses the **Windows engine through Proton**, matching the
+  reference project's model. This is not a native Linux engine and is not
+  described as one.
+* The launcher stays native Linux. Running the old Windows launcher under
+  Proton was not chosen: it still reaches Windows-only setup paths (`winget`,
+  `vcvars64.bat`) that cannot work in a Proton prefix.
+* The Steam shortcut targets `fefw.exe`, not the launcher. Steam then applies
+  its own Proton compatibility tool, which is the path that works in Game Mode;
+  the launcher's own Play path uses the detected Proton for Desktop Mode.
+* `Z:` paths are generated at launch. The runtime is a Windows program and
+  expects Windows path syntax even when the host is Linux.
+
+### Tests executed in this session
+
+| Command | Result |
+|---|---|
+| `cargo check -p emblemweave --target x86_64-unknown-linux-gnu` (WSL Ubuntu) | exit 0 |
+| `cargo test -p emblemweave --target x86_64-unknown-linux-gnu --bin EmblemWeave` | 438 passed, 0 failed, 7 ignored |
+| `cargo test -p emblemweave --bin EmblemWeave` (Windows) | 443 passed, 0 failed, 13 ignored |
+| `cargo check -p emblemweave` (Windows) | exit 0 |
+| `python3 -m unittest tools.tests.test_package_linux -v` | 1 passed |
+| `tools/package_linux.py --version 0.1.42 --launcher <Linux ELF> --engine <built checkout>` | archive created; `tools/verify_archive.py` reports 188 files in 23 folders |
+| CMake POSIX platform build + `ctest` | 1/1 `platform` passed |
+
+The launcher test suite as a whole was not run on Linux in this session; the
+filtered runner/VDF/path tests were. The full Windows suite was run after these
+changes and passed.
+
+### Not verified
+
+* No real Linux desktop launch: no Steam installation, Proton prefix, Vulkan
+  driver or game dump was exercised in this environment.
+* No Proton compatibility run; WSL does not provide the Steam Linux Runtime.
+* No Steam shortcut was written to a real `shortcuts.vdf`; the parser and
+  writer are tested against synthetic binary data and a byte-for-byte round
+  trip.
+* No Steam Deck, Game Mode, gamescope, suspend/resume, controller, audio or
+  shader-cache verification.
+* No native Linux engine build. The POSIX platform layer is still the only part
+  of `nxrt` that builds on Linux.
+
+### Known limitations
+
+* The Linux package must contain a prebuilt `fefw.exe`. There is no Linux-side
+  compiler for the Windows engine, and this branch does not add one.
+* Translated shaders are produced from the player's own dump, so a public
+  archive does not ship them. `tools/package_linux.py --include-caches` creates
+  a private archive with a Windows build's shader cache; without it the Linux
+  launcher still has no `Prepare shaders` step. That step is the next usability
+  gap before a fresh Deck install can play without copying a Windows folder.
+* Add to Steam writes the game executable, not the launcher. Changing launcher
+  settings after adding the shortcut does not change the shortcut; the runtime
+  reads `fefw.ini` from the run folder at every start.
+* Flatpak Steam needs filesystem overrides for folders outside its sandbox;
+  the status message does not yet print the exact `flatpak override` command.
+* The shortcut writer requires Steam to be closed. The launcher asks it to
+  quit and restarts it, but a Steam that takes longer than 45 seconds is
+  reported rather than forced.
+* AppImage packaging is not implemented. The tar.gz is the reproducible format
+  in this branch.
+
+## Milestone B — native Linux engine
+
+Not started in this branch. Existing evidence from the earlier audit:
+
+* `runtime/src/platform/posix` implements the host interface and
+  `tests/platform_selftest.cpp` passes on Linux.
+* The full runtime still includes `<windows.h>` in dozens of call sites and the
+  lifted libraries are MSVC objects.
+* Audio is XAudio2; graphics is SDL3 + Vulkan, so the window/surface layer is
+  the closest part to portable, but the runtime around it is not.
+
+The next engine task is to move the remaining thread, synchronisation, memory,
+file and time call sites onto `nxrt::platform`, then attempt a full `nxrt`
+compile on Linux before touching the recompiler or audio.
+
+## Blockers requiring intervention
+
+1. **A real Linux desktop with Steam and Proton.** Needed to verify Play,
+   prefix creation, Vulkan presentation, audio, and the Add to Steam flow.
+2. **A Steam Deck or Bazzite installation.** Needed for Game Mode, gamescope,
+   controller, suspend/resume and performance claims. WSL cannot stand in.
+3. **A prebuilt engine artifact in CI.** The Linux package needs `fefw.exe`;
+   the current Windows release workflow packages sources, not a built engine.
+   Producing that artifact is a release-engineering decision.
+
+## Next concrete task
+
+Run the native launcher on a Linux desktop with Steam + Proton Experimental and
+a real dump, capture `fefw.ini`, the launcher log and the first-frame line from
+`fefw.log`, then repeat from Game Mode through the generated shortcut. Any
+failure in runner discovery, `STEAM_COMPAT_MOUNTS` or `shortcuts.vdf` should be
+fixed on this branch before the package is called release-ready.

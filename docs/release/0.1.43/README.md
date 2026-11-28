@@ -9,6 +9,7 @@ This folder groups the release-facing material for 0.1.43:
 | [0.1.43 changelog](../../changelog/0.1.43.md) | The user-facing release notes and the verification table. |
 | [Issue map](ISSUE_MAP.md) | What 0.1.43 changes for each open issue, with commit references and an explicit status. |
 | [Publication checklist](PUBLICATION_CHECKLIST.md) | The ordered steps for tag, release assets, site, mirrors, fallback and issue replies. |
+| [Publication evidence](PUBLICATION_EVIDENCE.md) | Final asset hashes, live URLs, mirror commits and verification timestamps. |
 | [Launcher guide](../../LAUNCHER_GUIDE.md) | First run, build, play, saves, mods and updates. |
 | [F1 menu guide](../../F1_MENU_GUIDE.md) | The engine's settings overlay, tab by tab. |
 | [Save recovery](../../SAVE_RECOVERY_GUIDE.md) | Adopting an orphan save, profiles and stamped slots. |

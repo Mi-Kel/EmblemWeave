@@ -1,0 +1,106 @@
+# Validating Play on a real Steam desktop
+
+Everything else in this port has been exercised on the machine that built it: the
+launcher opens a window, writes settings, and packages reproducibly. **Play
+through Proton has not.** It needs a Steam installation, a Proton prefix and a
+real GPU driver, and none of those exist in the build environment. This page is
+the test that closes that gap: one person, one desktop, one recorded run.
+
+`tools/proton_validation.sh` does the mechanical half — it sets up an isolated
+copy of the launcher, starts it, and afterwards pulls out the three pieces of
+evidence below into a report you can attach to the issue. You do the GUI part:
+choosing the folder, pressing Play, saving in game.
+
+## What the harness does, and does not do
+
+- **It never touches your real saves.** The launcher is copied into a scratch
+  folder with a `portable.txt` marker, so its settings, run folder (`play/`) and
+  saves (`save/`) all live inside that scratch folder. Your own
+  `~/.config/EmblemWeave` (or the install's `data/`) is not read or written.
+- The engine is read from the install you point at, through `EW_ENGINE`, and is
+  not copied. Its shader caches are shared with that install, as they would be
+  in a normal run.
+- It does **not** click anything. Pressing Play, playing, and saving are yours.
+
+## What you need
+
+- A Linux desktop session (X11 or Wayland) with Steam installed, and a working
+  Proton — Proton Experimental is what the launcher prefers.
+- A Vulkan-capable GPU with a real driver; software rendering will not present a
+  frame in useful time.
+- The **engine-backed** build, i.e. an archive made with
+  `python3 tools/package_linux.py --engine`, or an extracted release folder whose
+  `engine/fefw-recomp/game-build/fefw/build/release/fefw.exe` exists. The
+  `…-linux-x64-launcher.tar.gz` asset from CI contains no engine and **cannot
+  play**; the preflight step says so if you point it at one.
+- Your own extracted game folder (the one holding `exefs/`, `romfs/` and
+  `control.nacp`), already working on Windows.
+
+## Steps
+
+The script needs only bash and coreutils. Run it from a checkout, or copy
+`tools/proton_validation.sh` next to an extracted archive and point it at that
+folder — the archives ship `docs/` but not `tools/`:
+
+```sh
+./tools/proton_validation.sh preflight                    # expect "preflight: ready."
+./tools/proton_validation.sh --install /path/to/EmblemWeave-v0.1.43-linux-x64
+```
+
+The second command prints where its scratch install and report live, then opens
+the launcher. In the window:
+
+1. **Game Setup** — choose the folder holding `exefs/`, `romfs/` and
+   `control.nacp`.
+2. **Overview → Play.** The game should open through Proton. First launch may
+   take a while: Proton is creating the prefix.
+3. **In game** — load a route (or start one), save to a slot, return to the
+   title, then quit the game.
+4. **Close the launcher window.** The terminal then writes the report.
+
+Leave the terminal open until it does; Ctrl-C aborts without a report.
+
+To force a specific runner (GE-Proton, a Wine build, umu), set
+`EMBLEMWEAVE_LINUX_RUNNER` before running, as described in
+[LINUX.md](LINUX.md). The harness records the runner lines the launcher printed
+in `launcher-runner.txt`.
+
+## What the report contains
+
+`report.md` gives a verdict per check, then the evidence. The bundle
+(`<dir>.tar.gz`) holds the report, a copy of `fefw.ini`, the compressed
+`fefw.log`, the save manifests before and after with their diff, and the
+launcher's output.
+
+| Evidence | Pass looks like | What a pass means |
+|---|---|---|
+| `fefw.ini` | The launcher wrote it, `[fs] save_dir` points at the scratch `save/`, `[engine] built_by` names the version | Play got far enough to build the run configuration for the game |
+| `fefw.log` | A line containing `gfx: first frame presented: <W>x<H>, format <n>, present mode <name>, frame 1` | The swapchain was created and the first `vkQueuePresentKHR` succeeded — something actually appeared on screen |
+| `save/` diff | At least one file added or changed under `data/save` | The save you made in game reached the folder the launcher manages |
+| `fefw.log` fps lines | One or more `gfx: fps …` lines | The present loop kept running rather than stalling after the first frame |
+
+The first-frame line is written by the present path itself, so it cannot appear
+unless a frame reached the compositor.
+
+## Reading a failure
+
+| What you see | Most likely cause |
+|---|---|
+| No `fefw.ini` | Play never ran: Game Setup paths wrong, or the launcher refused to start the game |
+| `fefw.ini` but no `fefw.log` | The runner started but the game did not: check `launcher-stdout.log`, prefix creation, and that `fefw.exe` exists |
+| `fefw.log` with no first-frame line | The device or driver: look at the error lines the report lists (`device lost`, `VK_ERROR…`) |
+| First frame but an empty save diff | Either `fs.save_dir` was not the folder the harness watched (the report says this outright), or the save did not complete before the game exited |
+
+## What a pass does not prove
+
+A pass covers Play, presentation and one save. It says nothing about audio,
+controller input, frame pacing over a long session, or **Steam Deck Game
+Mode** — the harness needs a terminal and a desktop session, and Deck support
+remains unclaimed and untested.
+
+## Before you attach it
+
+`fefw.ini`, `fefw.log`, `report.md` and the launcher output contain your local
+folder paths, and the log may contain your dump's path. Read the files once
+before posting them publicly; strip anything you would rather not share, and say
+if you did.

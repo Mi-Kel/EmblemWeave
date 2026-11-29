@@ -47,6 +47,12 @@ can be repeated.
    and `VK_EXT_full_screen_exclusive`; the latter is optional and Windows-only by nature, so a port must treat it
    as absent rather than required).
 
+One path is deliberately absent from that list: pressing **Play** and getting the game up through Proton. It needs
+Steam, a Proton prefix and a GPU driver, none of which the machine that built this port has. The test for it is
+written and repeatable — `tools/proton_validation.sh` on a Steam desktop records the run configuration, the
+`gfx: first frame presented` line and a save round-trip — but until someone runs it and attaches the report, Play
+stays unproven. [PROTON_VALIDATION.md](PROTON_VALIDATION.md) is the checklist.
+
 ## What blocks it
 
 1. **The engine's Win32 layer.** 69 files under `runtime/src` include `<windows.h>`. The heaviest use is the

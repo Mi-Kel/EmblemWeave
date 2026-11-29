@@ -188,7 +188,10 @@ Notes:
 * `PROTON_LOG=1` writes a log; `PROTON_LOG_DIR` chooses the directory.
 * Wine's XAudio2 and Media Foundation are what make audio and cinematics work in this mode. DXVK/VKD3D are not used by
   EmblemWeave's Vulkan renderer.
-* This path has **not** been verified in this workstream. See the test matrix.
+* This path has **not** been verified in this workstream: no run through a real Steam installation exists yet.
+  `tools/proton_validation.sh` is the test that closes it — one desktop session that records `fefw.ini`, the
+  first-frame line from `fefw.log` and a save round-trip. [PROTON_VALIDATION.md](PROTON_VALIDATION.md) is the
+  checklist a tester follows.
 
 ## 7. Troubleshooting
 

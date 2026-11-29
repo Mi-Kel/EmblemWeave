@@ -89,6 +89,7 @@ game code, no assets and no keys, and it only ever reads your files.
 | [Graphics](docs/GRAPHICS.md) | Upscalers, frame generation and ReShade. |
 | [Performance](docs/PERFORMANCE.md) | Measured performance and the hardware matrix. |
 | [Linux](docs/LINUX.md) | The Linux plan: what already works, and what is still to do. |
+| [Proton validation](docs/PROTON_VALIDATION.md) | The Steam-desktop test for Play through Proton, and the evidence it collects. |
 | [Security](docs/SECURITY.md) | What the launcher runs and reaches, and how to report a problem. |
 | 📁 **Project** |  |
 | [Legal](docs/LEGAL.md) | Not affiliated with Nintendo or Intelligent Systems; no game code, assets or keys. |

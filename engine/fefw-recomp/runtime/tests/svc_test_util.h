@@ -90,6 +90,18 @@ private:
     }
     // The console's guest limit, mirroring nxrt::ipc::hipc's kMaxAddr check: an address that fits needs no mirror.
     static bool ipc_ready(uint64_t addr) { return addr <= ((1ull << 39) - 1); }
+
+public:
+    // Copies the service's writes from the low mirrors back to the caller's buffers. Session::call does this before it returns,
+    // so a named Args (whose destructor can run much later) is already readable; the block's destructor is the safety net for a
+    // request that never reaches a call.
+    void sync_back() const {
+        for (const auto& blk : blocks_) {
+            if (blk && blk->back && blk->mem != nullptr && blk->orig != nullptr) std::memcpy(blk->orig, blk->mem, blk->n);
+        }
+    }
+
+private:
     std::vector<std::shared_ptr<NxtLowBlock>> blocks_;
 };
 
@@ -196,6 +208,7 @@ public:
             nxtest::fail(__FILE__, __LINE__, "hipc::parse(reply)", err);
             return rep;
         }
+        args.sync_back();   // the service has written its outputs; make them visible in the caller's buffers now
         const size_t base = domain_ ? 16 : 0;       // domain replies: CmifDomainOutHeader (object count + 12 reserved) first
         if (r.raw.size() >= base + 16) {
             std::memcpy(&rep.result, r.raw.data() + base + 8, 4);

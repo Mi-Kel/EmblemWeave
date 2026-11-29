@@ -165,11 +165,14 @@ Measured on Ubuntu 26.04, clang 21, Release: `ninja nxrt` links `libnxrt.a`; all
 with no undefined symbols, through one `*_posix.cpp` per Windows-only area (ftrace, gauge/hitch, diag/crash/watchdog/symbols,
 memguard, the FFmpeg movie backend, modapi/screenshot/XAudio2, test tooling, the HDR note); each states what works and what is
 absent. logfault is a real implementation on both platforms now (`platform::module_path` / `platform::process_exit`), so `lm`,
-`fatal:u` and `fatal:p` are served on Linux too. `ctest`: 55 entries, 52 pass, 3 fail (`svc_misc`, `svc_time`,
-`svc_timezone`); `tests/lift` is off on non-Windows because its guest ELFs need the Windows LLVM toolchain.
+`fatal:u` and `fatal:p` are served on Linux too. `ctest`: 55 entries, 53 pass, 2 fail (`svc_misc`, `svc_time`);
+`tests/lift` is off on non-Windows because its guest ELFs need the Windows LLVM toolchain.
 
-The three failures are one `svc_misc` case that saves a screenshot (album), `svc_time` (a shared-memory remap loop and two
-host-time conversions) and `svc_timezone` (host rules). Resolving them is the next step; the runtime and its test binary
+The two failures are one `svc_misc` case that saves a screenshot (album) and one `svc_time` case that maps a guest
+shared-memory block at `0x6000050000` (`MapSharedMemory` returns `0xD401`, `release_fixed` fails). `svc_timezone` now builds
+the host rule from the host zoneinfo database, sharing the table-packing and validity code with the Windows branch, and the
+two host-clock cases pass because the test client copies a service's buffer writes back when the call returns instead of
+waiting for the request object to die. Resolving the two remaining cases is the next step; the runtime and its test binary
 build, link and run on Linux. `loader` used to fail one page-protection case because the test-side `VirtualQuery` shim named
 protections in Windows `PAGE_*` values while the `PAGE_*` macros here are `PROT_*`; the loader itself applied the right flags.
 

@@ -211,10 +211,15 @@ Each phase ends with something that was built and run, not something that was de
    * `src/core/tt_posix.cpp`: test tooling disabled (`init()` false, host clock, OS entropy).
    * `src/core/extras_posix.cpp`: the HDR luminance note is a no-op (no swapchain).
 
-   `ctest` on that build: 55 entries, 52 pass. The three failing groups and their cause: `svc_misc` (1 of 15) saves a
-   screenshot, which is the absent album service; `svc_time` (3 of 30) fails on a shared-memory remap loop and on two
-   host-time conversions; `svc_timezone` (2 of 12) on host time-zone rules. `tests/lift` is off on non-Windows: its guest
-   ELFs are built by `tests/tools/guest_build.py`, which drives the Windows LLVM install.
+   `ctest` on that build: 55 entries, 53 pass. The two failing groups and their cause: `svc_misc` (1 of 15) saves a
+   screenshot, which is the absent album service; `svc_time` (1 of 30) cannot map a guest shared-memory block at
+   `0x6000050000` (`MapSharedMemory` returns `0xD401`, and `release_fixed` then fails). `tests/lift` is off on non-Windows:
+   its guest ELFs are built by `tests/tools/guest_build.py`, which drives the Windows LLVM install.
+
+   The host time-zone rule comes from the host's zoneinfo database on Linux (`$TZ`, else what `/etc/localtime` points at):
+   `localtime_r` is sampled every six hours over 1970..2038, each change of offset, DST flag or abbreviation is narrowed to
+   the second, and the transitions fill the same tzif-shaped rule the Windows branch gets from
+   `GetTimeZoneInformationForYear`. Both platforms share the packing, default-type and validity checks.
 
    The Win32 `VirtualQuery` shim reports platform `PROT_*` flags, not Windows' `PAGE_*` numbers: the loader applies the right
    protections on Linux, but the shim was naming them in the Windows vocabulary while this port's `PAGE_*` macros are

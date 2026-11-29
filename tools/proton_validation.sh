@@ -634,6 +634,35 @@ self_test() {
         ok=1
     fi
 
+    # A launcher that is already running must stop `run` before it creates anything: exit 2, no report directory. The fake is
+    # a copy of sh under the launcher's name running a slow loop, so /proc/<pid>/comm is what the guard looks for and it stays
+    # alive for the whole check; nothing here touches a real install or the real data folder.
+    local fake=$t/already-running
+    mkdir -p "$fake/install"
+    if [ ! -d /proc/1 ] || [ -z "$(command -v sh 2>/dev/null)" ]; then
+        say "self-test already-running: skipped (needs /proc and a shell)"
+    elif ! cp "$(command -v sh)" "$fake/EmblemWeave" 2>/dev/null; then
+        say "self-test already-running: skipped (cannot copy the shell binary)"
+    else
+        "$fake/EmblemWeave" -c 'while :; do sleep 1; done' &
+        local fake_pid=$!
+        local i
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            [ "$(cat "/proc/$fake_pid/comm" 2>/dev/null)" = EmblemWeave ] && break
+            sleep 0.1
+        done
+        bash "$0" run --install "$fake/install" --out "$fake/out" >"$fake/output.txt" 2>&1
+        local rc=$?
+        kill "$fake_pid" 2>/dev/null
+        wait "$fake_pid" 2>/dev/null
+        if [ "$rc" -eq 2 ] && [ ! -e "$fake/out" ] && grep -q 'already running' "$fake/output.txt"; then
+            say "self-test already-running: ok (exit 2, no report)"
+        else
+            say "self-test already-running: FAILED (exit $rc, report $([ -e "$fake/out" ] && echo written || echo absent), message $([ -s "$fake/output.txt" ] && echo present || echo missing))"
+            ok=1
+        fi
+    fi
+
     rm -rf -- "$t"
     return "$ok"
 }

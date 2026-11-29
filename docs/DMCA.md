@@ -8,7 +8,7 @@ data through its issue tracker or contributions.
 ## Where the project is hosted
 
 The canonical repository and releases are hosted on GitHub. Source mirrors are
-hosted on GitLab, GitGud and SourceCraft, and the project site has a static
+hosted on GitLab, GitGud, SourceCraft and GitFlic, and the project site has a static
 fallback page.
 Those providers control their own hosting and publish their own copyright and
 abuse processes.
@@ -20,7 +20,7 @@ or project page infringes it:
 
 1. **Use the hosting provider's process first.** For GitHub, use
    [GitHub's DMCA process](https://github.com/contact/dmca). For GitLab, GitGud
-   or SourceCraft, use the copyright or abuse process published by that host. The host
+   SourceCraft or GitFlic, use the copyright or abuse process published by that host. The host
    can remove or disable access to material it stores, and it is the correct
    recipient for a formal DMCA notice about hosted content.
 2. **Notify the maintainer as well**, through the repository's **Security** tab
@@ -55,7 +55,7 @@ process and applicable law; it does not decide ownership disputes.
 ## No safe-harbor claim
 
 EmblemWeave does not operate a service that hosts user-uploaded content and does
-not claim protection under 17 U.S.C. §512. GitHub, GitLab, GitGud and SourceCraft
+not claim protection under 17 U.S.C. §512. GitHub, GitLab, GitGud, SourceCraft and GitFlic
 operate the hosting services and handle notices for content they host. This page describes
 the project's own review policy; it is not legal advice, and it does not create
 rights or obligations beyond those in applicable law.

@@ -143,6 +143,15 @@ fn links(ui: &mut egui::Ui, p: &theme::Palette) {
             link_tile(
                 ui,
                 p,
+                "GF",
+                "GitFlic",
+                "mirror",
+                "https://gitflic.ru/project/xiondigital-mirror/emblemweave",
+                egui::Color32::from_rgb(64, 132, 255),
+            );
+            link_tile(
+                ui,
+                p,
                 "↗",
                 "Fallback",
                 "if the domain is blocked",

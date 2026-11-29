@@ -134,6 +134,15 @@ fn links(ui: &mut egui::Ui, p: &theme::Palette) {
             link_tile(
                 ui,
                 p,
+                "SC",
+                "SourceCraft",
+                "mirror",
+                "https://sourcecraft.dev/xiondigital/emblemweave",
+                egui::Color32::from_rgb(88, 166, 255),
+            );
+            link_tile(
+                ui,
+                p,
                 "↗",
                 "Fallback",
                 "if the domain is blocked",

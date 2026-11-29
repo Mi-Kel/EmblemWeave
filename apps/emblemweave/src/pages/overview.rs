@@ -108,6 +108,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         ("Ready to play. Saves are kept in EmblemWeave's save folder; RomFS mods go in the run folder's mods folder.".to_string(), p.ok)
                     } else if !missing.is_empty() {
                         (format!("To build the game, install: {}.", missing.join(", ")), p.warn)
+                    } else if app.last_pipeline.is_some() {
+                        // The recompilation card goes green when the code pipeline finishes; that is stage 3 of 8 of the game
+                        // build, not the executable. Say so instead of "Not built yet", which reads as if the work was lost.
+                        ("The game code is recompiled; the engine itself is not built yet. Press Build the game to produce fefw.exe, then Play.".to_string(), p.warn)
                     } else {
                         ("Not built yet: press Build the game. It runs once, on this PC, from your own dump.".to_string(), p.warn)
                     };

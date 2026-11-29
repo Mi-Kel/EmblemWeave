@@ -326,6 +326,23 @@ pub fn game_folder() -> Option<PathBuf> {
     game_exe(&root).parent().map(Path::to_path_buf)
 }
 
+/// A build is finished only when the executable `ready()` looks for is on disk. The build script can exit 0 without writing it
+/// (an up-to-date target whose output was deleted, a build folder cached for another configuration, an antivirus quarantine),
+/// and the old code then marked stage 5 done, wrote `fefw.ini`, reported "the game is built and ready to play" and left Play
+/// disabled for ever with no reason given (issue #120).
+fn verify_game_exe(root: &Path) -> Result<(), String> {
+    let exe = game_exe(root);
+    if exe.is_file() {
+        return Ok(());
+    }
+    Err(format!(
+        "the build finished but {} does not exist, so the game cannot start. An antivirus quarantine or a build folder left by \
+         another configuration does this: press Rebuild (it starts the build folder over), or exclude the engine folder from your \
+         antivirus. Nothing else has to be done first.",
+        exe.display()
+    ))
+}
+
 /// What ReShade's Vulkan install looks like for this game. The layer itself is
 /// global; `ReShadeApps.ini` is the allowlist that decides which executables it
 /// loads for, and `ReShade.ini` beside the executable holds that game's shader
@@ -3209,6 +3226,11 @@ pub fn build(
     // The build writes the engine's own icon into fefw.exe; Windows draws the
     // taskbar button from that resource, so ours goes in before anything runs it.
     let _ = brand_game();
+    // Only a file the launcher can actually start counts as a built game.
+    if let Err(e) = verify_game_exe(&root) {
+        event_emitter.stage_failed("fefw_exe", "fefw.exe is missing").ok();
+        return Err(e);
+    }
     let detail = "fefw.exe built";
     event_emitter.stage_progress("fefw_exe", 1.0, detail).ok();
     event_emitter.stage_completed("fefw_exe", true, Some(detail.to_string())).ok();
@@ -3544,6 +3566,8 @@ pub fn build(
     }
     drop(consumer_handle);
 
+    // Nothing after the executable stage may turn a missing artifact into a successful build.
+    verify_game_exe(&root)?;
     Ok(JobResult::Engine(dir))
 }
 
@@ -5634,6 +5658,19 @@ mod tests {
     fn the_last_error_is_the_newest_failure_line() {
         let text = "[1] E crash: old\n[2] I still running\n[3] E crash: last zstd error: (none)\n";
         assert_eq!(last_error_text(text).as_deref(), Some("[3] E crash: last zstd error: (none)"));
+    }
+
+    /// A build that reports success must have the executable `ready()` checks. A script exiting 0, a cached target whose output
+    /// was deleted, or a quarantine that took the file would otherwise look like a finished build while Play stayed disabled.
+    #[test]
+    fn a_build_is_verified_by_the_executable_it_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = verify_game_exe(dir.path()).unwrap_err();
+        assert!(err.contains("fefw.exe") && err.contains("Rebuild"), "{err}");
+        let exe = game_exe(dir.path());
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+        assert!(verify_game_exe(dir.path()).is_ok());
     }
 
     #[test]

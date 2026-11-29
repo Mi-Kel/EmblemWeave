@@ -384,6 +384,17 @@ fn exe_defect(path: &Path) -> Option<String> {
     if pe_at + 24 + optional > len {
         return Some(format!("is truncated at {len} bytes: its optional header is incomplete"));
     }
+    // The headers can be complete and still describe nothing: an image whose section table lies past the end cannot
+    // load, and one with no sections has no code to run. The table starts right after the optional header, 40 bytes
+    // per entry, so its end is a fixed offset into the file.
+    let sections = u16::from_le_bytes([coff[6], coff[7]]);
+    if sections == 0 {
+        return Some("has no sections, so it is not a linked image".to_string());
+    }
+    let table_end = pe_at + 24 + optional + u64::from(sections) * 40;
+    if table_end > len {
+        return Some(format!("is truncated at {len} bytes: its section table needs {table_end} bytes"));
+    }
     None
 }
 
@@ -5704,18 +5715,22 @@ mod tests {
         assert_eq!(last_error_text(text).as_deref(), Some("[3] E crash: last zstd error: (none)"));
     }
 
-    /// The smallest image `verify_game_exe` accepts: a DOS header pointing at a PE signature and a complete
-    /// optional header. Nothing runs it; it stands in for the linker's output.
+    /// The smallest image `verify_game_exe` accepts: a DOS header pointing at a PE signature, a complete optional
+    /// header and one section entry. Nothing runs it; it stands in for the linker's output.
     fn minimal_pe() -> Vec<u8> {
         const PE_AT: usize = 0x80;
         const OPTIONAL: usize = 0xF0; // sizeof(IMAGE_OPTIONAL_HEADER64)
-        let mut image = vec![0u8; PE_AT + 24 + OPTIONAL];
+        const SECTION: usize = 40; // sizeof(IMAGE_SECTION_HEADER)
+        let mut image = vec![0u8; PE_AT + 24 + OPTIONAL + SECTION];
         image[0..2].copy_from_slice(b"MZ");
         image[0x3c..0x40].copy_from_slice(&(PE_AT as u32).to_le_bytes());
         image[PE_AT..PE_AT + 4].copy_from_slice(b"PE\0\0");
         image[PE_AT + 4..PE_AT + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        image[PE_AT + 6..PE_AT + 8].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
         image[PE_AT + 20..PE_AT + 22].copy_from_slice(&(OPTIONAL as u16).to_le_bytes());
         image[PE_AT + 24..PE_AT + 26].copy_from_slice(&0x20Bu16.to_le_bytes());
+        let section = PE_AT + 24 + OPTIONAL;
+        image[section..section + 5].copy_from_slice(b".text");
         image
     }
 
@@ -5757,6 +5772,29 @@ mod tests {
         write_exe(dir.path(), &image[..cut]);
         let err = verify_game_exe(dir.path()).unwrap_err();
         assert!(err.contains("truncated") && err.contains("optional header") && err.contains("Rebuild"), "{err}");
+    }
+
+    /// The headers end exactly where the section table should begin, so every earlier check passes: only the
+    /// table's own bound catches this cut.
+    #[test]
+    fn an_executable_cut_just_past_its_optional_header_is_not_a_finished_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = minimal_pe();
+        let cut = 0x80 + 24 + 0xF0; // the optional header is complete, the section table is missing
+        write_exe(dir.path(), &image[..cut]);
+        let err = verify_game_exe(dir.path()).unwrap_err();
+        assert!(err.contains("truncated") && err.contains("section table") && err.contains("Rebuild"), "{err}");
+    }
+
+    /// Headers that describe no sections are not a linked image either: there would be nothing to run.
+    #[test]
+    fn an_image_without_sections_is_not_a_finished_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = minimal_pe();
+        image[0x80 + 6..0x80 + 8].copy_from_slice(&0u16.to_le_bytes());
+        write_exe(dir.path(), &image);
+        let err = verify_game_exe(dir.path()).unwrap_err();
+        assert!(err.contains("no sections") && err.contains("Rebuild"), "{err}");
     }
 
     #[test]

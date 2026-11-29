@@ -231,6 +231,12 @@ def main(argv: list[str] | None = None) -> int:
             if src.is_file():
                 stage_file(src, stage / "engine" / "fefw-recomp" / rel)
 
+        # The Proton Play test rides along with the only archive that can run it: the harness looks one folder up for
+        # `EmblemWeave` and `engine/fefw-recomp`, which is exactly this archive's root, so `./tools/proton_validation.sh`
+        # works from an extracted copy with no arguments. A launcher-only package cannot play, so a Play test there would
+        # only reach preflight's "no fefw.exe" and does not ship it.
+        stage_file(ROOT / "tools" / "proton_validation.sh", stage / "tools" / "proton_validation.sh", 0o755)
+
     if args.translator:
         copy_tree(args.translator.resolve(), stage / "engine" / "fefw-recomp" / "tools" / "shaders" / "prebuilt" / "win-x64")
 
@@ -257,6 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     required = [f"{top}/EmblemWeave", f"{top}/README-LINUX.txt", f"{top}/LICENSE"]
     if engine is not None:
         required.append(f"{top}/engine/fefw-recomp/game-build/fefw/build/release/fefw.exe")
+        required.append(f"{top}/tools/proton_validation.sh")
     command = [sys.executable, str(VERIFY), str(archive)]
     for name in required:
         command += ["--require", name]

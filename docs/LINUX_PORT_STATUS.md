@@ -22,7 +22,7 @@ compilation and unit tests; it is not a runtime verification.
 | Linux run configuration | Implemented | `ensure_run_config` / `rewrite_ini_paths`; host paths written as `Z:` for the Windows runtime |
 | Add to Steam | Implemented | binary `shortcuts.vdf` parser/writer, backup, atomic replace, all signed-in accounts, Steam restart |
 | Steam Deck Game Mode path | Implemented, not verified | shortcut targets `fefw.exe`; Steam supplies Proton; no Deck hardware run |
-| Linux `.tar.gz` packaging | Release verified | 141 files in 23 folders, 110 MB, `verify_archive.py` clean, `sha256sum -c` OK, two runs gave one digest |
+| Linux `.tar.gz` packaging | Release verified | 213 files in 29 folders, 110 MB, `verify_archive.py` clean, `sha256sum -c` OK, two runs gave one digest; an engine-backed archive carries the required `tools/proton_validation.sh` |
 | Linux launcher on a desktop | Runtime verified (WSLg) | 1440x900 window, `WM_DELETE_WINDOW` close exits 0, `data/config.json` with 24 keys |
 | Linux CI job | Builds and packages | `.github/workflows/linux.yml` builds the release ELF, packages it and uploads the archive; `release.yml` adds it to the release assets and `SHA256SUMS` |
 | Native Linux engine (Milestone B) | Not implemented | POSIX platform layer exists and self-tests; full `nxrt`/graphics/lifted code still Windows-only |
@@ -182,9 +182,9 @@ should carry.
 | Release launcher, Linux | `cargo build -p emblemweave --release --locked --target x86_64-unknown-linux-gnu` | 3m58s, 29 MB ELF |
 | Shared library closure | `ldd target/.../release/EmblemWeave` | `libc`, `libm`, `libgcc_s`; no unresolved entry |
 | Packaging tests | `python3 -m unittest tools.tests.test_package_linux` | 2 passed (engine and launcher-only forms) |
-| Archive | `tools/package_linux.py --engine …` | 141 files / 23 folders / 110 MB, `verify_archive.py` clean |
+| Archive | `tools/package_linux.py --engine …` | 213 files / 29 folders / 110 MB, `verify_archive.py` clean |
 | Checksums | `sha256sum -c SHA256SUMS` | OK |
-| Reproducibility | two independent packages | identical digest `d22ee410…` |
+| Reproducibility | two independent packages | identical digest `976ae8cb…` |
 | Fresh extraction | untar into a new folder, run it there | window opened, `data/engine.txt` found the bundled engine |
 | Shutdown | ICCCM `WM_DELETE_WINDOW` | exit 0; no abort |
 | Persistence | after that close | `data/config.json`, valid JSON, 24 keys |

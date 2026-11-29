@@ -38,14 +38,18 @@ choosing the folder, pressing Play, saving in game.
 
 ## Steps
 
-The script needs only bash and coreutils. Run it from a checkout, or copy
-`tools/proton_validation.sh` next to an extracted archive and point it at that
-folder — the archives ship `docs/` but not `tools/`:
+The script needs only bash and coreutils, and the engine-backed archive ships it
+at `tools/proton_validation.sh`. From the extracted folder it finds the launcher
+and the engine on its own:
 
 ```sh
 ./tools/proton_validation.sh preflight                    # expect "preflight: ready."
-./tools/proton_validation.sh --install /path/to/EmblemWeave-v0.1.43-linux-x64
+./tools/proton_validation.sh
 ```
+
+From a checkout, or from an archive without it (a launcher-only one carries no
+engine, so there is nothing to play), pass the folder explicitly:
+`./tools/proton_validation.sh --install /path/to/EmblemWeave-v0.1.43-linux-x64`.
 
 The second command prints where its scratch install and report live, then opens
 the launcher. If another EmblemWeave launcher is already open it stops first

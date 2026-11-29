@@ -59,6 +59,11 @@ class PackageLinuxTests(unittest.TestCase):
             self.assertFalse(any("\\" in n for n in names), names)
             self.assertTrue(all(not n.startswith("/") for n in names), names)
             self.assertTrue(modes["EmblemWeave-v9.9.9-linux-x64/EmblemWeave"] & 0o111)
+            # The Proton Play test ships with the engine-backed archive, exactly once and runnable: the harness's default
+            # install folder is the archive root, so `./tools/proton_validation.sh` needs no arguments there.
+            harness = "EmblemWeave-v9.9.9-linux-x64/tools/proton_validation.sh"
+            self.assertEqual(names.count(harness), 1, names)
+            self.assertTrue(modes[harness] & 0o111, oct(modes[harness]))
 
     def test_launcher_only_archive_says_the_engine_is_missing(self):
         """CI on Linux cannot build the Windows engine; that package must say so."""
@@ -93,6 +98,8 @@ class PackageLinuxTests(unittest.TestCase):
                 readme = tar.extractfile("EmblemWeave-v9.9.9-linux-x64/README-LINUX.txt").read().decode()
             self.assertIn("EmblemWeave-v9.9.9-linux-x64/EmblemWeave", names)
             self.assertFalse(any("fefw.exe" in n for n in names), names)
+            # No engine, so no Play test: the harness is only useful where the game can start.
+            self.assertFalse(any("proton_validation.sh" in n for n in names), names)
             self.assertIn("The Windows engine is not in this archive", readme)
             # The checksum file must name the artefact and its real digest.
             digest, name = sums.read_text(encoding="utf-8").split()

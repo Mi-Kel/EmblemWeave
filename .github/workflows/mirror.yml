@@ -1,12 +1,17 @@
 name: Mirror
 
 # GitGud is a GitLab instance, so its project can be updated by a normal git
-# push. This runs after every push to main or a release tag, and once a day in
-# case a push was missed. It mirrors main and the tags: origin/HEAD is a
-# symbolic ref and cannot be pushed as a branch. One-time setup: create a GitGud access token with
-# write_repository and add it to this repository's Actions secrets as
-# GITGUD_TOKEN. Without the secret the job explains what is missing and leaves
-# both repositories alone; it does not fail unrelated CI.
+# push. GitFlic and SourceCraft accept pushes over SSH. This runs after every
+# push to main or a release tag, and once a day in case a push was missed. It
+# mirrors main and every tag; origin/HEAD is a symbolic ref and cannot be
+# pushed as a branch. Branches other than main are not touched.
+#
+# One-time setup in this repository's Actions secrets:
+#   GITGUD_TOKEN          GitGud access token with write_repository
+#   GITFLIC_SSH_KEY       private SSH key registered on the GitFlic mirror account
+#   SOURCECRAFT_SSH_KEY   private SSH key registered on the SourceCraft mirror account
+# Without a target's secret its job explains what is missing and leaves that
+# repository alone; it does not fail unrelated CI.
 on:
   push:
     branches: [main]
@@ -18,9 +23,11 @@ on:
 permissions:
   contents: read
 
+# Queue mirror runs instead of cancelling one mid-push. A fixed group keeps a
+# scheduled run and a push run from updating the same remotes at once.
 concurrency:
-  group: mirror-gitgud
-  cancel-in-progress: true
+  group: mirror
+  cancel-in-progress: false
 
 jobs:
   gitgud:
@@ -64,7 +71,95 @@ jobs:
           EOF
           chmod 700 "$askpass"
 
+          # No force refspecs: a diverged mirror is an error, not something to
+          # overwrite.
           GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
             git push gitgud \
-              '+refs/remotes/origin/main:refs/heads/main' \
-              '+refs/tags/*:refs/tags/*'
+              refs/remotes/origin/main:refs/heads/main \
+              'refs/tags/*:refs/tags/*'
+
+  gitflic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push main and tags to GitFlic
+        env:
+          GITFLIC_SSH_KEY: ${{ secrets.GITFLIC_SSH_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GITFLIC_SSH_KEY:-}" ]; then
+            echo "::warning title=GitFlic mirror not configured::Add a GITFLIC_SSH_KEY Actions secret to enable the mirror."
+            {
+              echo "### GitFlic mirror skipped"
+              echo
+              echo "Add a repository secret named GITFLIC_SSH_KEY containing the private SSH key registered on the GitFlic mirror account."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$GITFLIC_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/gitflic"
+          chmod 600 "$HOME/.ssh/gitflic"
+          cat .github/ssh_known_hosts >> "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+          git fetch --prune --tags origin \
+            '+refs/heads/*:refs/remotes/origin/*' \
+            '+refs/tags/*:refs/tags/*'
+          git remote add gitflic git@gitflic.ru:xiondigital-mirror/emblemweave.git
+
+          # No leading + on push refspecs: if GitFlic diverged, fail instead of
+          # rewriting its history.
+          GIT_SSH_COMMAND="ssh -i '$HOME/.ssh/gitflic' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes" \
+            GIT_TERMINAL_PROMPT=0 \
+            git push gitflic \
+              refs/remotes/origin/main:refs/heads/main \
+              'refs/tags/*:refs/tags/*'
+
+  sourcecraft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push main and tags to SourceCraft
+        env:
+          SOURCECRAFT_SSH_KEY: ${{ secrets.SOURCECRAFT_SSH_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${SOURCECRAFT_SSH_KEY:-}" ]; then
+            echo "::warning title=SourceCraft mirror not configured::Add a SOURCECRAFT_SSH_KEY Actions secret to enable the mirror."
+            {
+              echo "### SourceCraft mirror skipped"
+              echo
+              echo "Add a repository secret named SOURCECRAFT_SSH_KEY containing the private SSH key registered on the SourceCraft mirror account."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SOURCECRAFT_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/sourcecraft"
+          chmod 600 "$HOME/.ssh/sourcecraft"
+          cat .github/ssh_known_hosts >> "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+          git fetch --prune --tags origin \
+            '+refs/heads/*:refs/remotes/origin/*' \
+            '+refs/tags/*:refs/tags/*'
+          git remote add sourcecraft ssh://git@ssh.sourcecraft.dev/xiondigital/emblemweave.git
+
+          # No leading + on push refspecs: if SourceCraft diverged, fail instead
+          # of rewriting its history.
+          GIT_SSH_COMMAND="ssh -i '$HOME/.ssh/sourcecraft' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes" \
+            GIT_TERMINAL_PROMPT=0 \
+            git push sourcecraft \
+              refs/remotes/origin/main:refs/heads/main \
+              'refs/tags/*:refs/tags/*'

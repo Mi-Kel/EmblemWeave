@@ -27,6 +27,7 @@
 #include "nxrt/services.h"
 #include "nxrt/svc.h"
 #include "test_framework.h"
+#include "test_win32.h"   // nxt_low_map / NxtLowBlock: guest-addressable buffers on POSIX
 
 namespace nxsvc {
 
@@ -62,11 +63,34 @@ struct Args {
     Args& hmove(uint32_t h) { move.push_back(h); return *this; }
     Args& with_pid() { pid = true; return *this; }
     // Buffers by Switchbrew type: A = send (service reads), B = receive (service writes), X = pointer (service reads), C = receive list.
-    Args& buf_a(const void* p, uint64_t n, uint32_t attr = 0) { a.push_back({reinterpret_cast<uint64_t>(p), n, attr}); return *this; }
-    Args& buf_b(void* p, uint64_t n, uint32_t attr = 0) { b.push_back({reinterpret_cast<uint64_t>(p), n, attr}); return *this; }
-    Args& buf_w(void* p, uint64_t n, uint32_t attr = 0) { w.push_back({reinterpret_cast<uint64_t>(p), n, attr}); return *this; }
-    Args& buf_x(const void* p, uint32_t n, uint32_t index = 0) { x.push_back({reinterpret_cast<uint64_t>(p), n, index}); return *this; }
-    Args& buf_c(void* p, uint32_t n) { c.push_back({reinterpret_cast<uint64_t>(p), n}); recv_flags = static_cast<uint32_t>(c.size()) + 2; return *this; }
+    // The descriptor address must fit the console's 39-bit guest space. A test's stack and heap do on Windows but not on Linux, so
+    // on a platform where they do not, the buffer is mirrored into a low arena and the service's writes are copied back when the
+    // request dies (see NxtLowBlock in test_win32.h). A and X are read-only to the service; B, W and C are written.
+    Args& buf_a(const void* p, uint64_t n, uint32_t attr = 0) { a.push_back({low(p, n, false), n, attr}); return *this; }
+    Args& buf_b(void* p, uint64_t n, uint32_t attr = 0) { b.push_back({low(p, n, true), n, attr}); return *this; }
+    Args& buf_w(void* p, uint64_t n, uint32_t attr = 0) { w.push_back({low(p, n, true), n, attr}); return *this; }
+    Args& buf_x(const void* p, uint32_t n, uint32_t index = 0) { x.push_back({low(p, n, false), n, index}); return *this; }
+    Args& buf_c(void* p, uint32_t n) { c.push_back({low(p, n, true), n}); recv_flags = static_cast<uint32_t>(c.size()) + 2; return *this; }
+
+private:
+    uint64_t low(const void* p, size_t n, bool write_back) {
+        uint64_t addr = reinterpret_cast<uint64_t>(p);
+        if (ipc_ready(addr)) return addr;
+        auto blk = std::make_shared<NxtLowBlock>();
+        blk->len = n;
+        blk->mem = nxt_low_map(n);
+        if (blk->mem == nullptr) return addr;   // out of low memory: send the real address and let the check report it
+        std::memcpy(blk->mem, p, n);
+        blk->orig = const_cast<void*>(p);
+        blk->n = n;
+        blk->back = write_back;
+        addr = reinterpret_cast<uint64_t>(blk->mem);
+        blocks_.push_back(std::move(blk));
+        return addr;
+    }
+    // The console's guest limit, mirroring nxrt::ipc::hipc's kMaxAddr check: an address that fits needs no mirror.
+    static bool ipc_ready(uint64_t addr) { return addr <= ((1ull << 39) - 1); }
+    std::vector<std::shared_ptr<NxtLowBlock>> blocks_;
 };
 
 struct Reply {

@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Diagnostics on POSIX platforms: what works, what is explicitly absent.
+//
+// The Windows implementations live in src/diag/{registry,crash,watchdog,stackwalk,symbols,sampler}.cpp and are built on Win32:
+// SetUnhandledExceptionFilter, RtlVirtualUnwind, SuspendThread/GetThreadContext, the MSVC linker map, Toolhelp snapshots.
+//
+// Real here, because they are portable and the rest of the runtime reads them:
+//   * the thread registry (diag_register_thread / diag_unregister_thread / diag_threads): names, host tid (gettid), guest tid and
+//     the Ctx pointer, so the F1 debug page and any report can list threads;
+//   * the recent-file ring (diag_note_file, 32 entries) that says what the game was loading;
+//   * the frame counter (diag_frame_count) and the freeze watchdog: it polls the counter and calls on_fire with a text dump when it
+//     stops advancing. The dump lists the registered threads and their guest contexts; it has no host stacks, because there is no
+//     portable unwind here (no frame pointers are guaranteed).
+//
+// Explicitly absent, each with the reason:
+//   * crash_install: no vectored/SEH chain exists. A POSIX signal handler (SEGV/BUS/ILL/FPE/ABRT) is installed instead; it writes
+//     "HOST EXCEPTION (signal N)" plus the hint and the recent files to the report path and exits with the configured code. It does
+//     not produce guest registers, host stacks or a symbolised frame chain.
+//   * symbols_load_map / symbols_map_path: the input is link.exe's /MAP format. Nothing produces it on Linux, so no map is loaded
+//     (0 symbols) and the path is "".
+//   * prof_sampler_*: the `[prof] sample_hz` profiler needs a stack walker; it does nothing, and prof_sampler_running stays false.
+//
+// docs/LINUX.md lists these with the other absent diagnostics.
+#ifndef _WIN32
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "nxrt/diag.h"
+#include "nxrt/symbols.h"
+
+namespace nxrt {
+namespace {
+
+uint32_t host_tid() {
+    return static_cast<uint32_t>(::syscall(SYS_gettid));
+}
+
+std::mutex& reg_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::map<size_t, ThreadRecord>& registry() {
+    static std::map<size_t, ThreadRecord> map;
+    return map;
+}
+
+size_t& next_id() {
+    static size_t id = 1;
+    return id;
+}
+
+thread_local size_t t_index = 0;
+
+std::mutex& files_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::vector<std::string>& files() {
+    static std::vector<std::string> ring;
+    return ring;
+}
+
+std::atomic<uint64_t> g_frames{0};
+
+// The crash report path and hint are read from a signal handler, so they are fixed buffers, written only by crash_install/set_hint.
+char g_report_path[1024] = {};
+char g_hint[512] = {};
+int g_exit_code = 4;
+bool g_terminate = true;
+std::atomic<uint32_t> g_reports{0};
+
+void write_all(int fd, const char* text, size_t n) {
+    while (n > 0) {
+        const ssize_t w = ::write(fd, text, n);
+        if (w <= 0) return;
+        text += w;
+        n -= static_cast<size_t>(w);
+    }
+}
+
+void on_signal(int sig) {
+    char buf[2048];
+    const int n = std::snprintf(buf, sizeof buf,
+                                "HOST EXCEPTION (POSIX signal %d)\n"
+                                "  no host stack: this build has no unwinder (docs/LINUX.md)\n"
+                                "LIKELY CAUSE: %s\n",
+                                sig, g_hint[0] != '\0' ? g_hint : "(none)");
+    if (n > 0) {
+        write_all(STDERR_FILENO, buf, static_cast<size_t>(n < static_cast<int>(sizeof buf) ? n : sizeof buf - 1));
+    }
+    if (g_report_path[0] != '\0' && n > 0) {
+        const int fd = ::open(g_report_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            write_all(fd, buf, static_cast<size_t>(n < static_cast<int>(sizeof buf) ? n : sizeof buf - 1));
+            ::close(fd);
+        }
+    }
+    g_reports.fetch_add(1, std::memory_order_relaxed);
+    if (g_terminate) _exit(g_exit_code);
+}
+
+std::thread g_watchdog;
+std::atomic<bool> g_watchdog_run{false};
+std::mutex g_watchdog_mu;
+WatchdogOptions g_watchdog_opt{};
+void (*g_on_fire)(const char*, void*) = nullptr;
+void* g_on_fire_user = nullptr;
+
+void watchdog_loop(unsigned poll_ms, double seconds) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+    uint64_t last = diag_frame_count();
+    auto last_change = std::chrono::steady_clock::now();
+    while (g_watchdog_run.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+        const uint64_t now = diag_frame_count();
+        if (now != last) {
+            last = now;
+            last_change = std::chrono::steady_clock::now();
+            continue;
+        }
+        const double stalled = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_change).count();
+        if (stalled < seconds) continue;
+        std::string dump = "freeze: no frame for " + std::to_string(static_cast<int>(stalled)) + " s\n";
+        dump += "threads (POSIX: names and guest contexts only, no host stacks):\n";
+        for (const ThreadRecord& r : diag_threads()) {
+            dump += "  " + r.name + " tid " + std::to_string(r.host_tid) + " guest " + std::to_string(r.guest_tid);
+            dump += r.ctx != nullptr ? " (has Ctx)\n" : "\n";
+        }
+        std::fprintf(stderr, "%s", dump.c_str());
+        if (g_on_fire != nullptr) g_on_fire(dump.c_str(), g_on_fire_user);
+        last_change = std::chrono::steady_clock::now();  // fires once per freeze
+    }
+}
+
+}  // namespace
+
+size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
+    std::lock_guard<std::mutex> lk(reg_mu());
+    const size_t id = next_id()++;
+    ThreadRecord rec;
+    rec.name = name != nullptr ? name : "";
+    rec.host_tid = host_tid();
+    rec.host_handle = nullptr;  // no foreign thread handles on POSIX
+    rec.ctx = ctx;
+    rec.guest_tid = guest_tid;
+    registry()[id] = std::move(rec);
+    t_index = id;
+    return id;
+}
+
+void diag_unregister_thread() {
+    if (t_index == 0) return;
+    std::lock_guard<std::mutex> lk(reg_mu());
+    registry().erase(t_index);
+    t_index = 0;
+}
+
+std::vector<ThreadRecord> diag_threads() {
+    std::lock_guard<std::mutex> lk(reg_mu());
+    std::vector<ThreadRecord> out;
+    out.reserve(registry().size());
+    for (auto& [id, rec] : registry()) {
+        ThreadRecord copy = rec;
+        copy.host_handle = nullptr;
+        out.push_back(std::move(copy));
+    }
+    return out;
+}
+
+void diag_note_file(const char* what, const char* path) {
+    if (what == nullptr && path == nullptr) return;
+    std::string line = "[" + std::to_string(host_tid()) + "] " + (what != nullptr ? what : "") + " " +
+                       (path != nullptr ? path : "");
+    std::lock_guard<std::mutex> lk(files_mu());
+    if (files().size() >= 32) files().erase(files().begin());
+    files().push_back(std::move(line));
+}
+
+uint64_t diag_frame_count() { return g_frames.load(std::memory_order_relaxed); }
+
+void crash_install(const CrashOptions& opt) {
+    g_terminate = opt.terminate;
+    g_exit_code = static_cast<int>(opt.exit_code);
+    g_report_path[0] = '\0';
+    if (opt.report_path != nullptr && opt.report_path[0] != '\0') {
+        std::snprintf(g_report_path, sizeof g_report_path, "%s", opt.report_path);
+    }
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+    struct sigaction sa {};
+    sa.sa_handler = on_signal;
+    sa.sa_flags = SA_RESETHAND;  // a fault inside the handler dies instead of looping
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) ::sigaction(sig, &sa, nullptr);
+}
+
+void crash_uninstall() {}
+
+void crash_set_hint(const char* text) {
+    std::snprintf(g_hint, sizeof g_hint, "%s", text != nullptr ? text : "");
+}
+
+std::string crash_report_path() { return g_report_path; }
+
+uint32_t crash_exceptions_reported() { return g_reports.load(std::memory_order_relaxed); }
+
+void prof_sampler_start() {}
+void prof_sampler_stop() {}
+bool prof_sampler_running() { return false; }
+
+void watchdog_start(const WatchdogOptions& opt) {
+    if (g_watchdog_run.exchange(true)) return;
+    const double seconds = opt.seconds > 0 ? opt.seconds : 10.0;
+    if (opt.seconds < 0) {
+        g_watchdog_run = false;
+        return;
+    }
+    g_on_fire = opt.on_fire;
+    g_on_fire_user = opt.user;
+    const unsigned poll_ms = opt.poll_ms != 0 ? opt.poll_ms : 250;
+    g_watchdog = std::thread(watchdog_loop, poll_ms, seconds);
+}
+
+void watchdog_stop() {
+    if (!g_watchdog_run.exchange(false)) return;
+    if (g_watchdog.joinable()) g_watchdog.join();
+}
+
+bool watchdog_running() { return g_watchdog_run.load(std::memory_order_relaxed); }
+
+size_t symbols_load_map(const char*) { return 0; }
+std::string symbols_map_path() { return ""; }
+
+}  // namespace nxrt
+
+#endif  // !_WIN32

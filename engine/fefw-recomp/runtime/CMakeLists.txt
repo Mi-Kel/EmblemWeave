@@ -328,9 +328,13 @@ if(NXRT_BUILD_TESTS)
     message(STATUS "nxrt test groups: ${NXRT_GROUPS}")
 
     # Lifted-code integration tests (tests/lift): need the recompiler, its Python environment and the AArch64 clang.
+    # WIN32 only: guest_build.py drives the Windows LLVM install (`llvm-objdump.exe`, build_prog.LLVM) and the venv it checks for is
+    # Scripts/python.exe, so on a Linux host the fixtures cannot be produced; the entries would be scheduled and fail to build.
     option(NXRT_BUILD_LIFT_TESTS "Lift test programs with nxrecomp and run them on the runtime (CTest entries lift_*)" ON)
-    if(NXRT_BUILD_LIFT_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../recomp/cmake/NxRecomp.cmake" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/.venv/Scripts/python.exe")
+    if(NXRT_BUILD_LIFT_TESTS AND WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../recomp/cmake/NxRecomp.cmake" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/.venv/Scripts/python.exe")
         add_subdirectory(tests/lift)
+    elseif(NXRT_BUILD_LIFT_TESTS AND NOT WIN32)
+        message(STATUS "nxrt: lifted-code integration tests (tests/lift) are off on this platform: their guest ELFs are built with the Windows LLVM toolchain (tests/tools/guest_build.py)")
     else()
         message(STATUS "nxrt: lifted-code integration tests (tests/lift) are off: ../recomp or ../tools/.venv not found")
     endif()

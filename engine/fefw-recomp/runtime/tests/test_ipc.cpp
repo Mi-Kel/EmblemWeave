@@ -294,18 +294,28 @@ NXTEST(buffers_round_trip_through_a_and_b) {
     fresh();
     const uint32_t h = get_service(connect("sm:"), "test:svc");
     REQUIRE(h != 0);
-    std::vector<char> src = {'h', 'e', 'l', 'l', 'o', ',', ' ', 'n', 'x', 'r', 't'};
-    std::vector<char> dst(src.size(), 0);
-    CHECK_MSG(reinterpret_cast<uint64_t>(src.data()) < kAddr39 && reinterpret_cast<uint64_t>(dst.data()) < kAddr39,
-              "host buffers above 39 bits cannot be described in a message");
+    const std::vector<char> src = {'h', 'e', 'l', 'l', 'o', ',', ' ', 'n', 'x', 'r', 't'};
+    // The message describes each buffer by address, and the console's guest space is 39 bits. A heap vector is above that on Linux,
+    // so the two buffers live in the test's low arena there (nxt_low_map is the plain allocation on Windows).
+    char* src_lo = static_cast<char*>(nxt_low_map(src.size()));
+    char* dst_lo = static_cast<char*>(nxt_low_map(src.size()));
+    REQUIRE(src_lo != nullptr);
+    REQUIRE(dst_lo != nullptr);
+    std::memcpy(src_lo, src.data(), src.size());
+    std::memset(dst_lo, 0, src.size());
+    CHECK_MSG(reinterpret_cast<uint64_t>(src_lo) < kAddr39 && reinterpret_cast<uint64_t>(dst_lo) < kAddr39,
+              "test buffers above 39 bits cannot be described in a message");
     Message m = cmif(6);
-    m.send.push_back(BufDesc{reinterpret_cast<uint64_t>(src.data()), src.size(), 0});
-    m.recv.push_back(BufDesc{reinterpret_cast<uint64_t>(dst.data()), dst.size(), 0});
+    m.send.push_back(BufDesc{reinterpret_cast<uint64_t>(src_lo), src.size(), 0});
+    m.recv.push_back(BufDesc{reinterpret_cast<uint64_t>(dst_lo), src.size(), 0});
     Buf b;
     CHECK_EQ(send_msg(b, h, m), 0u);
     Reply r = reply_of(b);
     CHECK_EQ(result_of(r), 0u);
-    CHECK(std::string(dst.begin(), dst.end()) == "HELLO, NXRT");
+    const std::string got(dst_lo, dst_lo + src.size());
+    nxt_low_unmap(src_lo, src.size());
+    nxt_low_unmap(dst_lo, src.size());
+    CHECK(got == "HELLO, NXRT");
 }
 
 NXTEST(returned_object_is_a_session_and_copy_handle_comes_back) {

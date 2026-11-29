@@ -11,6 +11,18 @@
 
 #ifdef _WIN32
 #include <windows.h>
+
+#include <cstring>
+
+// Guest-addressable scratch memory (see the POSIX side below). On Windows the test's own heap already sits below the 39-bit guest
+// limit, so this is the plain allocation; it exists so both platforms can name the same helper.
+inline void* nxt_low_map(size_t n) {
+    if (n == 0) n = 1;
+    return VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+inline void nxt_low_unmap(void* p, size_t) {
+    if (p != nullptr) VirtualFree(p, 0, MEM_RELEASE);
+}
 #else
 
 #include <cerrno>
@@ -65,14 +77,58 @@ inline DWORD GetCurrentProcessId() { return nxrt::platform::process_id(); }
 inline DWORD GetCurrentThreadId() { return nxrt::platform::thread_id(); }
 inline DWORD GetLastError() { return static_cast<DWORD>(errno); }
 
-// MSVC's aligned allocation. The platform has no wrapper of its own because nothing in the runtime allocates this way, and
-// posix_memalign is the POSIX spelling of exactly the same contract (free() releases it).
-inline void* _aligned_malloc(size_t size, size_t align) {
-    void* p = nullptr;
-    if (posix_memalign(&p, align, size) != 0) return nullptr;
-    return p;
+// Guest-addressable scratch memory. hipc checks that a descriptor address fits the console's 39-bit guest space, and on Windows a
+// test's own buffers do: the user stack and heap sit below 0x80'0000'0000. On x86-64 Linux they do not (0x7ffc... and 0x55...), so a
+// POSIX test that hands a buffer to hipc places it in this arena instead: a fixed reservation at a low address, taken through the
+// platform layer (which is MAP_FIXED_NOREPLACE here, so a busy address is skipped rather than clobbered).
+inline void nxt_low_unmap(void* p, size_t n);
+
+inline void* nxt_low_map(size_t n) {
+    if (n == 0) n = 1;
+    const size_t len = (n + 4095) & ~static_cast<size_t>(4095);
+    const uint32_t rw = nxrt::platform::PROT_READ | nxrt::platform::PROT_WRITE;
+    for (uintptr_t hint = 0x10000000; hint <= 0x40000000; hint += 0x10000000) {
+        void* p = nxrt::platform::reserve_fixed(reinterpret_cast<void*>(hint), len);
+        if (p == nullptr) continue;   // that low range is taken (or the platform cannot fix an address): try the next one
+        if (nxrt::platform::protect(p, len, rw)) return p;
+        nxrt::platform::release_fixed(p, len);
+    }
+    void* p = nxrt::platform::reserve(len);
+    if (p != nullptr && nxrt::platform::protect(p, len, rw)) return p;
+    return nullptr;
 }
-inline void _aligned_free(void* p) { std::free(p); }
+
+inline void nxt_low_unmap(void* p, size_t n) {
+    if (p != nullptr) nxrt::platform::release(p, (n + 4095) & ~static_cast<size_t>(4095));
+}
+
+// MSVC's aligned allocation, kept low for the same reason: the message buffer a test sends is a guest address. A small header in
+// front of the returned block records the mapping so the free can undo it.
+inline void* _aligned_malloc(size_t size, size_t align) {
+    if (align < 16) align = 16;
+    const size_t total = size + align + 64;
+    void* base = nxt_low_map(total);
+    if (base == nullptr) {
+        void* p = nullptr;
+        if (posix_memalign(&p, align, size) != 0) return nullptr;
+        return p;
+    }
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(base) + 64;
+    const uintptr_t aligned = (raw + align - 1) & ~static_cast<uintptr_t>(align - 1);
+    reinterpret_cast<void**>(aligned)[-2] = base;
+    reinterpret_cast<size_t*>(aligned)[-1] = total;
+    return reinterpret_cast<void*>(aligned);
+}
+inline void _aligned_free(void* p) {
+    if (p == nullptr) return;
+    void* base = reinterpret_cast<void**>(p)[-2];
+    const size_t total = reinterpret_cast<size_t*>(p)[-1];
+    if (base == nullptr) {
+        std::free(p);
+        return;
+    }
+    nxt_low_unmap(base, total);
+}
 
 // The directory for scratch files, with a trailing separator and no length limit: $TMPDIR, else /tmp.
 inline DWORD GetTempPathA(DWORD cap, char* buf) {
@@ -152,3 +208,18 @@ inline size_t VirtualQuery(const void* addr, MEMORY_BASIC_INFORMATION* out, size
 }
 
 #endif  // _WIN32
+
+// One low block (both platforms). It owns the mapping and, when `orig` is set, copies the service's writes back before unmapping:
+// the caller's own buffer (a std::vector, an array on the stack) stays the one the test reads. Shared between copies of the owning
+// request, so the copy-back runs once, when the request's last copy dies at the end of the statement that sent it.
+struct NxtLowBlock {
+    void* mem = nullptr;
+    size_t len = 0;
+    void* orig = nullptr;
+    size_t n = 0;
+    bool back = false;
+    ~NxtLowBlock() {
+        if (back && mem != nullptr && orig != nullptr) std::memcpy(orig, mem, n);
+        if (mem != nullptr) nxt_low_unmap(mem, len);
+    }
+};

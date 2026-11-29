@@ -161,11 +161,16 @@ The host-call move has started and the runtime library now compiles on Linux.
   20 test sources that drive `CreateProcess`, affinity masks, SEH, `CreateFileW`, or a Windows-only subject are listed in
   `CMakeLists.txt` and left out of the Linux build, with their CTest groups.
 
-Measured on Ubuntu 26.04, clang 21, Release: `ninja nxrt` links `libnxrt.a` (6.2 MB, 112 steps); all 64 test sources compile;
-`nxrt_tests` fails to link on 62 undefined symbols. They come from the modules that are still Windows-only — ftrace, gauge,
-hitch, diag, memguard, the sampling profiler, crash, watchdog, symbols, logfault, mods — plus the FFmpeg movie backend, the
-XAudio2 sink and testtools. Giving those Linux implementations (an absent-module fallback where the feature is diagnostics)
-is the next step; the callers already build.
+Measured on Ubuntu 26.04, clang 21, Release: `ninja nxrt` links `libnxrt.a`; all 64 test sources compile; `nxrt_tests` links
+with no undefined symbols, through one `*_posix.cpp` per Windows-only area (ftrace, gauge/hitch, diag/crash/watchdog/symbols,
+memguard, the FFmpeg movie backend, logfault/modapi/screenshot/XAudio2, test tooling, the HDR note); each states what works and
+what is absent. `ctest`: 55 entries, 49 pass, 6 fail (`svc_logfault`, `svc_boot_flow`, `svc_misc`, `loader`, `svc_time`,
+`svc_timezone`); `tests/lift` is off on non-Windows because its guest ELFs need the Windows LLVM toolchain.
+
+The six failures are the absent modules meeting their tests: `svc_logfault` and one `svc_boot_flow` case need the `lm` /
+`fatal:u` services (logfault), one `svc_misc` case saves a screenshot (album), and `svc_time` / `svc_timezone` cover host
+rules and a shared-memory remap loop. `loader` compares `PAGE_*` constants with what the POSIX mapping reports. Resolving them
+is the next step; the runtime and its test binary now build and link on Linux.
 
 The lifted libraries are still MSVC objects, and audio is still XAudio2, so this is a compile milestone, not a playable one.
 

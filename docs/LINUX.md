@@ -192,12 +192,30 @@ Each phase ends with something that was built and run, not something that was de
    `platform::smbios_string` (the registry's BIOS key on Windows, `/sys/class/dmi/id` on POSIX) and the environment
    through `std::getenv`, so it has no `_WIN32` branch left at all.
 
-   Measured on Ubuntu 26.04 with clang 21, Release: `ninja nxrt` links `libnxrt.a` (6.2 MB, 112 build steps), so the whole
-   runtime library now compiles on Linux, and all 64 test sources compile. `nxrt_tests` does not link yet: 62 symbols are
-   undefined because the modules that define them are still Windows-only (ftrace, gauge, hitch, diag, memguard, the
-   sampling profiler, crash, watchdog, symbols, logfault, mods), plus the FFmpeg movie backend, the XAudio2 sink and
-   testtools. Those modules, not the files that call them, are what is left of this phase, together with `nxrt_gfx_tests`.
-   Done when `nxrt_tests` and `nxrt_gfx_tests` build and pass on Linux (they are the existing, game-independent tests).
+   Measured on Ubuntu 26.04 with clang 21, Release: `ninja nxrt` links `libnxrt.a`, all 64 test sources compile, and
+   `nxrt_tests` links with no undefined symbols. The Windows-only modules are answered by one `*_posix.cpp` per area, each
+   stating what is real and what is absent:
+
+   * `src/diag/ftrace_posix.cpp`: real monotonic clock and zone names, no recorder (`NXRT_PROF_TRACE` writes nothing).
+   * `src/diag/gauge_posix.cpp`: real gauge registry, hitch phase timers and ticks; no soak CSV and no hitch log.
+   * `src/diag/diag_posix.cpp`: real thread registry, recent-file ring, frame counter and freeze watchdog (no host stacks);
+     crash_install is a POSIX signal handler that writes a text report (no unwinding, no symbols); the MSVC map loader and
+     the sampling profiler are absent.
+   * `src/diag/memguard_posix.cpp`: absent, because Linux has no per-process commit figure to compare with the limit.
+   * `src/media/movie_absent_posix.cpp`: FFmpeg answers unavailable, `install_movie_hle()` false, the NVN fence reports
+     `serial_done()` true (nothing to wait for), and the dav1d thread hook is a null pointer.
+   * `src/services/services_posix.cpp`: logfault, mod file edits, the screenshot app and the XAudio2 sink are absent.
+   * `src/core/tt_posix.cpp`: test tooling disabled (`init()` false, host clock, OS entropy).
+   * `src/core/extras_posix.cpp`: the HDR luminance note is a no-op (no swapchain).
+
+   `ctest` on that build: 55 entries, 49 pass. The six failing groups and their cause: `svc_logfault` (12 cases) and
+   `svc_boot_flow` (1) need the `lm` / `fatal:u` services, which are the absent logfault module; `svc_misc` (1 of 15) saves
+   a screenshot, which is the absent album service; `loader` (1 of 15) compares page protections, and the POSIX mapping
+   reports different values than the `PAGE_*` constants the test names; `svc_time` (3 of 30) and `svc_timezone` (2 of 12)
+   fail on host time-zone rules and on a shared-memory remap loop. `tests/lift` is off on non-Windows: its guest ELFs are
+   built by `tests/tools/guest_build.py`, which drives the Windows LLVM install.
+   Done when `nxrt_gfx_tests` builds and passes on Linux, and the six groups above are resolved (they are the existing,
+   game-independent tests).
 3. **Lifted code for Linux.** The recompiler emits C++ that clang links for ELF; `fefw_*.lib` becomes
    `libfefw_*.a`. Done when `fefw` boots to its first frame with the test dump.
 4. **Play on Linux.** Input, audio, saves, mods, screenshots, the F1 menu. Done when a full play session happens

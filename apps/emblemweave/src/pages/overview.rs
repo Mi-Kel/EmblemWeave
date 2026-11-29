@@ -262,6 +262,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         (app.game.exefs.is_some() && app.game.romfs.is_some(), "Choose your game folder", "Game Setup finds ExeFS, RomFS and control.nacp", Page::Setup),
         (app.game.bootable_inputs(), "Decode the main module", "One-time decode of the ZBIC-compressed executable", Page::Setup),
         (app.last_pipeline.is_some(), "Run the recompilation pipeline", "Lift, emit, compile and verify the game's code", Page::Recompile),
+        // The pipeline only produces the game's code. The executable Play runs comes from the game build, so a green
+        // pipeline card must not read as the last step while Play is still disabled (issue #120).
+        (crate::engine::ready(), "Build the game", "Compile the engine and write fefw.exe from your dump", Page::Overview),
         (app.last_boot.is_some(), "Run the boot test", "Execute the game through startup and see where it stops", Page::Overview),
     ];
     if steps.iter().any(|s| !s.0) {

@@ -586,10 +586,26 @@ fn unpack(archive: &Path, to: &Path) -> Result<(), String> {
     let out = hidden(Command::new(system_tool("tar.exe")).arg("-xf").arg(archive).arg("-C").arg(to))
         .output()
         .map_err(|e| format!("running tar: {e}"))?;
-    if !out.status.success() {
+    if !out.status.success() && !only_unreadable_names(&String::from_utf8_lossy(&out.stderr)) {
         return Err(format!("could not unpack {}: {}", archive.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
+}
+
+/// Windows' `tar.exe` (bsdtar) cannot create an entry whose name it cannot read
+/// (the Chinese README and bug-report files in a zip packed on a CJK system) and
+/// exits 1 after extracting everything else. When that is all it complains about,
+/// the unpack succeeded: the skipped entries have no usable name anyway.
+fn only_unreadable_names(stderr: &str) -> bool {
+    let mut skipped = 0;
+    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.contains("Archive entry has empty or unreadable filename") && line.ends_with("skipping") {
+            skipped += 1;
+        } else if !line.contains("Error exit delayed from previous errors") {
+            return false;
+        }
+    }
+    skipped > 0
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
@@ -676,6 +692,11 @@ pub struct Prepared {
     pub unusable_exefs: bool,
     pub patch_only: bool,
     pub exefs_only: bool,
+    /// Pairs of choices that ship a file at the same path with different content
+    /// (light/dark variants of one file): they replace each other. Pairs that
+    /// share only byte-identical files (two map packs carrying the same textures)
+    /// do not: both can be on.
+    pub clashes: Vec<(usize, usize)>,
 }
 
 impl Prepared {
@@ -739,9 +760,38 @@ impl Prepared {
         if named_platforms(chosen.iter().copied()) >= 2 {
             return true;
         }
-        let mut seen = std::collections::HashSet::new();
-        chosen.iter().any(|c| c.paths.iter().any(|p| !seen.insert(p.as_str())))
+        self.clashes.iter().any(|(a, b)| picks.contains(a) && picks.contains(b))
     }
+}
+
+/// Which pairs of choices ship a file at one path with different bytes.
+fn find_clashes(choices: &[Choice]) -> Vec<(usize, usize)> {
+    let file_of = |c: &Choice, rel: &str| -> Option<PathBuf> {
+        // `paths` are lower case; find the real file by walking the same folder.
+        let (top, rest) = rel.split_once('/')?;
+        let base = if top == "romfs" { c.romfs.as_ref()? } else { c.exefs.as_ref()? };
+        let mut cur = base.clone();
+        for part in rest.split('/') {
+            let hit = std::fs::read_dir(&cur).ok()?.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == part)?;
+            cur = hit.path();
+        }
+        Some(cur)
+    };
+    let mut out = Vec::new();
+    for a in 0..choices.len() {
+        for b in a + 1..choices.len() {
+            let (pa, pb) = (&choices[a].paths, &choices[b].paths);
+            let shared: Vec<&String> = pa.iter().filter(|p| pb.binary_search(p).is_ok()).collect();
+            let differ = shared.iter().any(|rel| match (file_of(&choices[a], rel), file_of(&choices[b], rel)) {
+                (Some(x), Some(y)) => std::fs::read(x).ok() != std::fs::read(y).ok(),
+                _ => true,
+            });
+            if differ {
+                out.push((a, b));
+            }
+        }
+    }
+    out
 }
 
 /// How many of these variants name a platform, by folder names.
@@ -786,7 +836,6 @@ pub fn fit(text: &str) -> i32 {
         ("sudachi", -3),
         ("citron", -3),
         ("nro", -2),
-        ("runtimepatcher", -3),
     ] {
         if has(w) {
             n += score;
@@ -1668,7 +1717,8 @@ pub fn install_from(staged: &Path, mods: &Path, info: &Info) -> Result<Installed
 
 fn prepare_dir(dir: &Path, stage: Option<PathBuf>, info: Info) -> Result<Prepared, String> {
     let (choices, unusable_exefs, patch_only, exefs_only) = analyse(dir)?;
-    Ok(Prepared { stage, info, choices, unusable_exefs, patch_only, exefs_only })
+    let clashes = find_clashes(&choices);
+    Ok(Prepared { stage, info, choices, unusable_exefs, patch_only, exefs_only, clashes })
 }
 
 fn staging() -> Result<PathBuf, String> {
@@ -2213,7 +2263,9 @@ mod tests {
         // Variants that replace the same files exclude each other: one on.
         let theme = root.join("theme");
         write(&theme.join("Light/romfs/Msg/a"));
-        write(&theme.join("Dark/romfs/Msg/a"));
+        // The same file with different content (a light and a dark version of it).
+        std::fs::create_dir_all(theme.join("Dark/romfs/Msg")).unwrap();
+        std::fs::write(theme.join("Dark/romfs/Msg/a"), "dark").unwrap();
         let p = prepare_dir(&theme, None, Info { title: "Theme".into(), ..Info::default() }).unwrap();
         assert!(!p.platform_builds());
         assert!(p.exclusive(&[0, 1]));
@@ -2434,6 +2486,79 @@ mod tests {
         let r = finish(&p, &[0], &mods).unwrap();
         assert_eq!(r.mods, vec!["Turn Control".to_string()]);
         assert!(r.exefs_only && !r.mods.is_empty(), "a code-only mod is installed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tar_complaints_about_unreadable_names_are_not_a_failed_unpack() {
+        let skip = "tar.exe: Archive entry has empty or unreadable filename ... skipping\r\n";
+        let late = "tar.exe: Error exit delayed from previous errors\r\n";
+        assert!(only_unreadable_names(&format!("{skip}{skip}{late}")));
+        assert!(!only_unreadable_names(""), "no complaint at all is not this case");
+        assert!(!only_unreadable_names(&format!("{skip}tar.exe: Truncated input file (needed 5 bytes, only 0 available)\r\n{late}")));
+        assert!(!only_unreadable_names("tar.exe: Error opening archive: Unrecognized archive format\r\n"));
+    }
+
+    #[test]
+    fn identical_shared_files_do_not_make_parts_exclusive() {
+        let root = temp("shared-identical");
+        let d = root.join("pack");
+        // Two map packs carry the same texture (byte-identical), two skill packs a different file of one name.
+        for m in ["MapsA", "MapsB"] {
+            std::fs::create_dir_all(d.join(m).join("romfs/Map")).unwrap();
+            std::fs::write(d.join(m).join("romfs/Map/tex.bin"), "same").unwrap();
+            std::fs::write(d.join(m).join(format!("romfs/Map/{m}.bin")), m).unwrap();
+        }
+        for m in ["ThemeLight", "ThemeDark"] {
+            std::fs::create_dir_all(d.join(m).join("romfs/Layout")).unwrap();
+            std::fs::write(d.join(m).join("romfs/Layout/skin.bin"), m).unwrap();
+        }
+        let p = prepare_dir(&d, None, Info { title: "Pack".into(), ..Info::default() }).unwrap();
+        let at = |n: &str| p.choices.iter().position(|c| c.label == n).unwrap();
+        assert!(!p.exclusive(&[at("MapsA"), at("MapsB")]), "identical shared files: both can be on");
+        assert!(p.exclusive(&[at("ThemeLight"), at("ThemeDark")]), "same path, different bytes: they replace each other");
+        let mods = root.join("mods");
+        let r = finish(&p, &[at("MapsA"), at("MapsB")], &mods).unwrap();
+        assert!(r.parts);
+        assert!(list(&mods).iter().all(|m| m.enabled));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Real archive (RNC_ZIP = the content zip): bsdtar skips its four non-ASCII-named entries and exits 1.
+    #[test]
+    #[ignore]
+    fn unpack_real_rnc_zip() {
+        let Ok(zip) = std::env::var("RNC_ZIP") else { return };
+        let root = temp("rnc-zip");
+        unpack(Path::new(&zip), &root.join("u")).unwrap();
+        assert!(root.join("u/FEFW_Edelgard_Mod/romfs").is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Repro of the RNC FEFW Mod Pack 2.6.1 install (set RNC_CONTENT / RNC_RECOMP to the unpacked zips).
+    #[test]
+    #[ignore]
+    fn repro_rnc_pack_install() {
+        let (Ok(content), Ok(recomp)) = (std::env::var("RNC_CONTENT"), std::env::var("RNC_RECOMP")) else { return };
+        let root = temp("rnc-repro");
+        let mods = root.join("mods");
+        for (dir, title, file_name) in [(&recomp, "RNC FEFW Mod Pack - fefw runtimepatcher", "fefw_runtimepatcher_v261_recomp.zip"), (&content, "RNC FEFW Mod Pack - rnc fefw mod pack", "rnc_fefw_mod_pack_v261_content_mods.zip")] {
+            let info = Info { title: title.into(), gamebanana_id: Some(747352), file_name: file_name.into(), ..Info::default() };
+            let p = prepare_dir(Path::new(dir), None, info).unwrap();
+            println!("{file_name}: {} choice(s), platform_builds={}, recommended={}", p.choices.len(), p.platform_builds(), p.recommended());
+            for c in &p.choices {
+                println!("  label={:?} fit={} files={} romfs={} exefs={}", c.label, c.fit, c.files, c.romfs.is_some(), c.exefs.is_some());
+            }
+            let all: Vec<usize> = (0..p.choices.len()).collect();
+            println!("  exclusive(all)={}", p.exclusive(&all));
+            let r = finish(&p, &all, &mods).unwrap();
+            println!("  installed {:?} parts={} off_for={:?}", r.mods, r.parts, r.off_for);
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&mods).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        for n in names {
+            println!("FOLDER {n}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

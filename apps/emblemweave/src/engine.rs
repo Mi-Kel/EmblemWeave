@@ -330,6 +330,10 @@ pub fn game_folder() -> Option<PathBuf> {
 /// (an up-to-date target whose output was deleted, a build folder cached for another configuration, an antivirus quarantine),
 /// and the old code then marked stage 5 done, wrote `fefw.ini`, reported "the game is built and ready to play" and left Play
 /// disabled for ever with no reason given (issue #120).
+///
+/// The artifact is a Windows PE on every platform that produces it, so the header checks below need no platform gate: the build
+/// uses the Windows toolchain and says so off Windows (`platform::build_supported`), while the Linux release ships that same
+/// `fefw.exe` and runs it through Proton, umu-run or Wine. `game_exe()` names it `.exe` everywhere for that reason.
 fn verify_game_exe(root: &Path) -> Result<(), String> {
     let exe = game_exe(root);
     let Some(defect) = exe_defect(&exe) else {

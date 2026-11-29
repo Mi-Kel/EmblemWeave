@@ -163,14 +163,14 @@ The host-call move has started and the runtime library now compiles on Linux.
 
 Measured on Ubuntu 26.04, clang 21, Release: `ninja nxrt` links `libnxrt.a`; all 64 test sources compile; `nxrt_tests` links
 with no undefined symbols, through one `*_posix.cpp` per Windows-only area (ftrace, gauge/hitch, diag/crash/watchdog/symbols,
-memguard, the FFmpeg movie backend, logfault/modapi/screenshot/XAudio2, test tooling, the HDR note); each states what works and
-what is absent. `ctest`: 55 entries, 49 pass, 6 fail (`svc_logfault`, `svc_boot_flow`, `svc_misc`, `loader`, `svc_time`,
+memguard, the FFmpeg movie backend, modapi/screenshot/XAudio2, test tooling, the HDR note); each states what works and what is
+absent. logfault is a real implementation on both platforms now (`platform::module_path` / `platform::process_exit`), so `lm`,
+`fatal:u` and `fatal:p` are served on Linux too. `ctest`: 55 entries, 51 pass, 4 fail (`svc_misc`, `loader`, `svc_time`,
 `svc_timezone`); `tests/lift` is off on non-Windows because its guest ELFs need the Windows LLVM toolchain.
 
-The six failures are the absent modules meeting their tests: `svc_logfault` and one `svc_boot_flow` case need the `lm` /
-`fatal:u` services (logfault), one `svc_misc` case saves a screenshot (album), and `svc_time` / `svc_timezone` cover host
-rules and a shared-memory remap loop. `loader` compares `PAGE_*` constants with what the POSIX mapping reports. Resolving them
-is the next step; the runtime and its test binary now build and link on Linux.
+The four failures are one `svc_misc` case that saves a screenshot (album), one `loader` case that compares `PAGE_*` constants
+with what the POSIX mapping reports, `svc_time` (a shared-memory remap loop and two host-time conversions) and `svc_timezone`
+(host rules). Resolving them is the next step; the runtime and its test binary build, link and run on Linux.
 
 The lifted libraries are still MSVC objects, and audio is still XAudio2, so this is a compile milestone, not a playable one.
 

@@ -143,7 +143,7 @@ if(NOT WIN32)
         src/diag/symbols.cpp src/diag/watchdog.cpp src/diag/cpu_info.cpp src/diag/gauge.cpp src/diag/stackwalk.cpp
         src/media/movie_mf.cpp src/media/movie_ffmpeg.cpp
         src/services/album.cpp src/services/audio_devices.cpp src/services/audio_xaudio2.cpp
-        src/services/logfault.cpp src/services/mods_dll.cpp
+        src/services/mods_dll.cpp
         src/testtools/tt_core.cpp src/testtools/tt_game.cpp src/testtools/tt_runner.cpp src/testtools/tt_script.cpp
     )
     foreach(_s ${_nxrt_windows_only_sources})

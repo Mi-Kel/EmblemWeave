@@ -134,11 +134,7 @@ void watchdog_loop(unsigned poll_ms, double seconds) {
         const double stalled = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_change).count();
         if (stalled < seconds) continue;
         std::string dump = "freeze: no frame for " + std::to_string(static_cast<int>(stalled)) + " s\n";
-        dump += "threads (POSIX: names and guest contexts only, no host stacks):\n";
-        for (const ThreadRecord& r : diag_threads()) {
-            dump += "  " + r.name + " tid " + std::to_string(r.host_tid) + " guest " + std::to_string(r.guest_tid);
-            dump += r.ctx != nullptr ? " (has Ctx)\n" : "\n";
-        }
+        dump += diag_thread_dump();
         std::fprintf(stderr, "%s", dump.c_str());
         if (g_on_fire != nullptr) g_on_fire(dump.c_str(), g_on_fire_user);
         last_change = std::chrono::steady_clock::now();  // fires once per freeze
@@ -187,6 +183,20 @@ void diag_note_file(const char* what, const char* path) {
     std::lock_guard<std::mutex> lk(files_mu());
     if (files().size() >= 32) files().erase(files().begin());
     files().push_back(std::move(line));
+}
+
+std::vector<std::string> diag_recent_files() {
+    std::lock_guard<std::mutex> lk(files_mu());
+    return files();
+}
+
+std::string diag_thread_dump() {
+    std::string dump = "threads (POSIX: names and guest contexts only, no host stacks):\n";
+    for (const ThreadRecord& r : diag_threads()) {
+        dump += "  " + r.name + " tid " + std::to_string(r.host_tid) + " guest " + std::to_string(r.guest_tid);
+        dump += r.ctx != nullptr ? " (has Ctx)\n" : "\n";
+    }
+    return dump;
 }
 
 uint64_t diag_frame_count() { return g_frames.load(std::memory_order_relaxed); }

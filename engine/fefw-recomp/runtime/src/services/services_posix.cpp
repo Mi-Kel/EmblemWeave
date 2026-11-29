@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Service stubs on POSIX platforms, each an explicit absence rather than a silent gap.
+// Service stubs on POSIX platforms, each an explicit absence rather than a silent gap. logfault is not one of them: it is portable
+// and builds from src/services/logfault.cpp on every platform.
 //
-//   * logfault (src/services/logfault.cpp): the "lm" service's fatal/error hooks are a Windows log-file facility. Registering it
-//     does nothing, resetting does nothing, and the destination mask reads 0 (no channel). Nothing in the runtime reads it on a
-//     successful run; the test that asserts its default is Windows-only.
 //   * modapi file edits (src/services/mods_dll.cpp): loading code mods means LoadLibrary on an exefs/*.dll and a guest-table ABI.
 //     On Linux no mod is loaded, so no edit is registered: file_edit_wanted answers false and file_edit_run false, which lets the
 //     RomFS image build without the per-file lookup.
@@ -26,10 +24,6 @@
 #include "services_internal.h"
 
 namespace nxrt::services {
-
-void register_logfault() {}
-void logfault_reset() {}
-uint32_t logfault_destination() { return 0; }
 
 std::shared_ptr<ipc::Service> make_screenshot_app() { return nullptr; }
 

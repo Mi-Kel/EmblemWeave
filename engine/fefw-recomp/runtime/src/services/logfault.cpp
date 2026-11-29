@@ -14,8 +14,6 @@
 // fatal: ThrowFatal / ThrowFatalWithPolicy / ThrowFatalWithCpuContext write a crash report (<exe>_fatal.txt next to the exe, or
 // [fatal] report_path), log it at Error, signal the fatal event of fatal:p and terminate the process with exit code 5 unless
 // [fatal] terminate is false.
-#include <windows.h>
-
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -26,6 +24,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/ipc.h"
+#include "nxrt/platform.h"
 #include "nxrt/log.h"
 #include "nxrt/services.h"
 #include "services_internal.h"
@@ -283,9 +282,7 @@ uint64_t rd64(const uint8_t* p, size_t off) {
 
 // <exe path without extension>_fatal.txt, the way the crash handler names its file.
 std::string default_report_path() {
-    char exe[1024] = {};
-    const DWORD n = GetModuleFileNameA(nullptr, exe, sizeof exe);
-    std::string p(exe, n < sizeof exe ? n : sizeof exe - 1);
+    std::string p = platform::module_path();   // UTF-8, empty when the host cannot tell
     const size_t slash = p.find_last_of("\\/");
     const size_t dot = p.find_last_of('.');
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.erase(dot);
@@ -389,7 +386,7 @@ uint32_t throw_fatal(uint64_t code, uint32_t policy, uint64_t pid, const uint8_t
         g.fatal_event.signal();
     }
     log_flush();
-    if (config_get_bool("fatal", "terminate", true)) TerminateProcess(GetCurrentProcess(), 5);
+    if (config_get_bool("fatal", "terminate", true)) platform::process_exit(5);
     return 0;
 }
 

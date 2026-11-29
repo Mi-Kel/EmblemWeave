@@ -204,16 +204,18 @@ Each phase ends with something that was built and run, not something that was de
    * `src/diag/memguard_posix.cpp`: absent, because Linux has no per-process commit figure to compare with the limit.
    * `src/media/movie_absent_posix.cpp`: FFmpeg answers unavailable, `install_movie_hle()` false, the NVN fence reports
      `serial_done()` true (nothing to wait for), and the dav1d thread hook is a null pointer.
-   * `src/services/services_posix.cpp`: logfault, mod file edits, the screenshot app and the XAudio2 sink are absent.
+   * `src/services/services_posix.cpp`: mod file edits, the screenshot app and the XAudio2 sink are absent. logfault is not a
+     fallback: `src/services/logfault.cpp` builds on every platform now (module path through `platform::module_path`, exit
+     through `platform::process_exit`), and the POSIX diagnostics supply the thread dump and the file ring its fatal report
+     prints.
    * `src/core/tt_posix.cpp`: test tooling disabled (`init()` false, host clock, OS entropy).
    * `src/core/extras_posix.cpp`: the HDR luminance note is a no-op (no swapchain).
 
-   `ctest` on that build: 55 entries, 49 pass. The six failing groups and their cause: `svc_logfault` (12 cases) and
-   `svc_boot_flow` (1) need the `lm` / `fatal:u` services, which are the absent logfault module; `svc_misc` (1 of 15) saves
-   a screenshot, which is the absent album service; `loader` (1 of 15) compares page protections, and the POSIX mapping
-   reports different values than the `PAGE_*` constants the test names; `svc_time` (3 of 30) and `svc_timezone` (2 of 12)
-   fail on host time-zone rules and on a shared-memory remap loop. `tests/lift` is off on non-Windows: its guest ELFs are
-   built by `tests/tools/guest_build.py`, which drives the Windows LLVM install.
+   `ctest` on that build: 55 entries, 51 pass. The four failing groups and their cause: `svc_misc` (1 of 15) saves a
+   screenshot, which is the absent album service; `loader` (1 of 15) compares page protections, and the POSIX mapping reports
+   different values than the `PAGE_*` constants the test names; `svc_time` (3 of 30) fails on a shared-memory remap loop and
+   on two host-time conversions; `svc_timezone` (2 of 12) on host time-zone rules. `tests/lift` is off on non-Windows: its
+   guest ELFs are built by `tests/tools/guest_build.py`, which drives the Windows LLVM install.
    Done when `nxrt_gfx_tests` builds and passes on Linux, and the six groups above are resolved (they are the existing,
    game-independent tests).
 3. **Lifted code for Linux.** The recompiler emits C++ that clang links for ELF; `fefw_*.lib` becomes

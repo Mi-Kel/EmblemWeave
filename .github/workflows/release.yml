@@ -237,14 +237,14 @@ jobs:
             --archive "dist/EmblemWeave-v${VERSION}-windows-x64.zip" \
             --manifest dist/release-manifest.json
           python tools/verify_archive.py "dist/EmblemWeave-v${VERSION}-shader-translator-linux-x64.tar.gz" --require linux-x64/spirv_harness
-          python tools/verify_archive.py "dist/EmblemWeave-v${VERSION}-linux-x64.tar.gz" \
+          python tools/verify_archive.py "dist/EmblemWeave-v${VERSION}-linux-x64-launcher.tar.gz" \
             --require "EmblemWeave-v${VERSION}-linux-x64/EmblemWeave" \
             --require "EmblemWeave-v${VERSION}-linux-x64/README-LINUX.txt" \
             --require "EmblemWeave-v${VERSION}-linux-x64/LICENSE"
           (cd dist && python ../tools/release_sums.py finalize \
             --sums SHA256SUMS \
             --artifact "EmblemWeave-v${VERSION}-windows-x64.zip" \
-            --artifact "EmblemWeave-v${VERSION}-linux-x64.tar.gz" \
+            --artifact "EmblemWeave-v${VERSION}-linux-x64-launcher.tar.gz" \
             --artifact "EmblemWeave-v${VERSION}-shader-translator-linux-x64.tar.gz" \
             --artifact release-manifest.json)
           cat dist/SHA256SUMS
@@ -258,7 +258,7 @@ jobs:
             --changelog "docs/changelog/$VERSION.md" \
             --zip "dist/EmblemWeave-v${VERSION}-windows-x64.zip" \
             --tar "dist/EmblemWeave-v${VERSION}-shader-translator-linux-x64.tar.gz" \
-            --linux "dist/EmblemWeave-v${VERSION}-linux-x64.tar.gz" \
+            --linux "dist/EmblemWeave-v${VERSION}-linux-x64-launcher.tar.gz" \
             --out "dist/release-notes-$VERSION.md"
       - name: Publish the release
         if: needs.prepare.outputs.dry_run != 'true'

@@ -248,7 +248,10 @@ def main(argv: list[str] | None = None) -> int:
         print(stage)
         return 0
 
-    archive = out_dir / f"EmblemWeave-v{args.version}-linux-x64.tar.gz"
+    # The name says "launcher", because that is all this archive is: the engine
+    # is the Windows build and a Linux runner cannot produce it. A download named
+    # like a game package would be the one thing this asset must not look like.
+    archive = out_dir / f"EmblemWeave-v{args.version}-linux-x64-launcher.tar.gz"
     pack(stage, args.version, archive)
     top = f"EmblemWeave-v{args.version}-linux-x64"
     required = [f"{top}/EmblemWeave", f"{top}/README-LINUX.txt", f"{top}/LICENSE"]

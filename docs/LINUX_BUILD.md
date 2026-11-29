@@ -137,7 +137,9 @@ python3 tools/package_linux.py \
 on Windows, and CI uses that form because no Linux runner can compile the engine. The archive always carries the
 native launcher, `LICENSE`, `README-LINUX.txt`, the docs and the upscaler presets.
 
-Verified for 0.1.43: 141 files in 23 folders, 110 MB; `ldd` lists only `libc`, `libm` and `libgcc_s` with no
+The archive's name ends in `-launcher` on purpose: a package built here without `--engine` is not a game, and the
+release asset is named so nobody downloads it expecting one. Verified for 0.1.43 with `--engine`: 141 files in 23
+folders, 110 MB; `ldd` lists only `libc`, `libm` and `libgcc_s` with no
 unresolved entries; the launcher extracts with mode `0755`; two independent runs produced the identical SHA-256
 `d22ee410ba37131f0533d09bc054a28093eef3ebf1f3162d6dc7d0ae088fd8b9`, because the tar is written with a fixed
 `SOURCE_DATE_EPOCH`. Packaging on a Windows filesystem is not equivalent: NTFS reports `0666` for the launcher and
@@ -146,7 +148,7 @@ the archive loses its executable bit, which is why `pack()` sets that entry's mo
 Test the archive from a fresh extraction, never from the build folder:
 
 ```bash
-mkdir -p ~/fresh && tar -xzf EmblemWeave-v0.1.43-linux-x64.tar.gz -C ~/fresh
+mkdir -p ~/fresh && tar -xzf EmblemWeave-v0.1.43-linux-x64-launcher.tar.gz -C ~/fresh
 ~/fresh/EmblemWeave-v0.1.43-linux-x64/EmblemWeave
 ```
 

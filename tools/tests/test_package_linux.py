@@ -44,8 +44,10 @@ class PackageLinuxTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            archive = out / "EmblemWeave-v9.9.9-linux-x64.tar.gz"
+            archive = out / "EmblemWeave-v9.9.9-linux-x64-launcher.tar.gz"
             self.assertTrue(archive.is_file())
+            # The download must say it is a launcher: this archive is never a game package.
+            self.assertTrue(archive.name.endswith("-linux-x64-launcher.tar.gz"), archive.name)
             with tarfile.open(archive) as tar:
                 names = tar.getnames()
                 modes = {m.name: m.mode for m in tar.getmembers()}
@@ -85,7 +87,7 @@ class PackageLinuxTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            archive = out / "EmblemWeave-v9.9.9-linux-x64.tar.gz"
+            archive = out / "EmblemWeave-v9.9.9-linux-x64-launcher.tar.gz"
             with tarfile.open(archive) as tar:
                 names = tar.getnames()
                 readme = tar.extractfile("EmblemWeave-v9.9.9-linux-x64/README-LINUX.txt").read().decode()

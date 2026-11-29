@@ -104,6 +104,19 @@ the asset into `engine/fefw-recomp/tools/shaders/prebuilt/` is all a Linux build
 Ubuntu runner by `.github/workflows/release.yml`, so the executable bit is recorded and checked by
 `tools/verify_archive.py`; if a copy somehow loses it, `chmod +x linux-x64/spirv_harness`.
 
+## The Linux launcher
+
+`EmblemWeave-vX.Y.Z-linux-x64-launcher.tar.gz` holds the native Linux launcher, the `docs/` folder, the upscaler
+presets and `README-LINUX.txt`. The name ends in `-launcher` because that is all it is: the game engine is the
+Windows build and no Linux runner can compile it, so the archive carries no `fefw.exe` and cannot play on its own.
+**Play** reports that the game is not built until an engine built on Windows is copied into
+`engine/fefw-recomp/game-build/fefw/build/release` inside the extracted folder. The release notes open the same way,
+so the asset is not mistaken for a playable Linux package.
+
+A build beside a local engine can be packaged with `tools/package_linux.py --engine …`; that archive is the larger,
+playable one, and it is not what CI publishes. CI has no Windows toolchain, so the asset it attaches is always the
+launcher-only form.
+
 ## Size
 
 The engine sources and the shader translator are most of the download; the translator is published as a single

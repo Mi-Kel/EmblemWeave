@@ -75,6 +75,8 @@ When a newer whole-save backup is also available, Play compares the date in the 
 name (when it was moved to `backups\`) with the backup's stamp. If the backup is newer, Play asks
 you to restore that backup instead of promoting the older file. Copying a file back changes its
 file date but not the date in its name, so an old autosave cannot look newer than the backup.
+Only `Auto` counts as the current autosave here: `Route_…` and chapter files beside it do not make
+a stale `Auto` current.
 
 ## If you move files yourself
 

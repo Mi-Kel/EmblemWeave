@@ -2910,20 +2910,22 @@ The game was not started on an empty save. Open Saves and load or restore one, o
 /// the newer playthrough (the #79 shape: the tutorial autosave came back while
 /// the four-hour save sat in `backups/`).
 ///
-/// Returns `None` when the account already has a game-named slot, when it has
-/// no stamped slot, or when no recoverable save is newer than the newest
+/// Returns `None` when the account already has a healthy `Auto` slot, when it
+/// has no stamped slot, or when no recoverable save is newer than the newest
 /// stamped file's archive stamp. The stamp comes from the file name, not its
 /// mtime, because copying a file back into `000` changes the mtime. A player
 /// who deliberately moves the only copy back can still Play; the guard only
-/// asks for a choice when the launcher knows of a newer copy.
+/// asks for a choice when the launcher knows of a newer copy. Other game-named
+/// files (`Route_*`, chapters) are not `Auto` and cannot make a stale copied
+/// autosave look current.
 pub fn backup_named_blocker(save_dir: &Path, recoverable: &[Recoverable]) -> Option<String> {
     backup_named_blocker_inner(save_dir, recoverable, true)
 }
 
 /// The Saves page's cheap form of [`backup_named_blocker`]: it reports the
-/// account that has no game-named slot at all, without reading and hashing
-/// every current slot on each frame. Play uses the full form, which also
-/// notices an old stamped file that a previous Play already copied to `Auto`.
+/// account that has no `Auto` slot at all, without reading and hashing the
+/// current autosave on each frame. Play uses the full form, which also notices
+/// an old stamped file that a previous Play already copied to `Auto`.
 pub fn backup_named_blocker_preview(
     save_dir: &Path,
     recoverable: &[Recoverable],
@@ -2939,7 +2941,7 @@ fn backup_named_blocker_inner(
     let dir = account_dir(save_dir).join("000");
     let entries = std::fs::read_dir(&dir).ok()?;
     let mut stamped: Vec<(String, PathBuf, SystemTime)> = Vec::new();
-    let mut game_named: Vec<PathBuf> = Vec::new();
+    let mut game_autosave: Option<PathBuf> = None;
     for e in entries.flatten() {
         let path = e.path();
         if !is_slot_candidate(&path) {
@@ -2953,45 +2955,43 @@ fn backup_named_blocker_inner(
             if let Some(stamp_time) = stamped_slot_time(name).or(modified) {
                 stamped.push((name.to_owned(), path, stamp_time));
             }
-        } else {
-            game_named.push(path);
+        } else if name.eq_ignore_ascii_case("Auto") {
+            game_autosave = Some(path);
         }
     }
     let (stamped_name, _, stamped_at) = stamped.iter().max_by_key(|(_, _, t)| *t)?;
-    let mut promoted_copies = true;
-    if compare_copies {
+    let promoted_copy = if let Some(auto) = &game_autosave {
+        if !compare_copies {
+            return None;
+        }
         // A previous Play may already have copied the stamped tutorial save to
         // `Auto` (the Play repair) while leaving the stamped original beside it.
         // That `Auto` is still the old save, not a reason to let the tutorial
-        // start: compare the game-named slots with the stamped files. If every
-        // one is an exact copy, there is no newer game-named save in the account.
-        for path in &game_named {
-            let Some((size, digest)) = file_sha256(path).ok() else {
-                promoted_copies = false;
-                break;
-            };
-            let duplicate = stamped.iter().any(|(_, stamped_path, _)| {
-                file_sha256(stamped_path)
-                    .map(|(s, d)| s == size && d == digest)
-                    .unwrap_or(false)
-            });
-            if !duplicate {
-                promoted_copies = false;
-                break;
-            }
+        // start: compare it with the stamped files. Only `Auto` counts here;
+        // `Route_*` and chapter files are not what Continue opens.
+        let Some((size, digest)) = file_sha256(auto).ok() else {
+            return None;
+        };
+        let duplicate = stamped.iter().any(|(_, stamped_path, _)| {
+            file_sha256(stamped_path)
+                .map(|(s, d)| s == size && d == digest)
+                .unwrap_or(false)
+        });
+        if !duplicate {
+            return None;
         }
-    }
-    if !game_named.is_empty() && (!compare_copies || !promoted_copies) {
-        return None;
-    }
+        true
+    } else {
+        false
+    };
     let newer = recoverable
         .iter()
         .filter(|r| r.modified.is_some_and(|t| t > *stamped_at))
         .max_by(|a, b| a.modified.cmp(&b.modified))?;
-    let promoted = if game_named.is_empty() {
-        ""
-    } else {
+    let promoted = if promoted_copy {
         " (or the game-named copy made from it)"
+    } else {
+        ""
     };
     Some(format!(
         "The current save holds only the backup-named file {stamped_name}{promoted}, which is not a newer save. \
@@ -5047,6 +5047,36 @@ mod tests {
         let note = backup_named_blocker(&save, &recoverable_saves(&save))
             .expect("the older copy must not hide the newer backup");
         assert!(note.contains("1795325701-Auto"), "{note}");
+        assert!(note.contains("1795393583"), "{note}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Finishing a route leaves a `Route_*` file beside the autosave. That file
+    /// is not what Continue opens, so it must not make a stale copied `Auto`
+    /// look like a healthy current save and let Play skip the newer backup
+    /// (#79, the completed-route report).
+    #[test]
+    fn a_route_file_does_not_make_a_stale_copied_autosave_current() {
+        let root = temp("stamped-route-copy");
+        let save = root.join("save");
+        let dir = account_dir(&save).join("000");
+        let newer = save.join("backups").join("1795393583");
+        write_bytes(&newer.join("000").join("Auto"), &valid_slot(b"four hours"));
+        write_bytes(&newer.join("000").join("Global"), b"global data");
+        write_bytes(&dir.join("1795325701-Auto"), &valid_slot(b"tutorial"));
+        write_bytes(&dir.join("Route_Ism"), &valid_slot(b"route progress"));
+
+        let note = backup_named_blocker(&save, &recoverable_saves(&save))
+            .expect("Route_Ism is not the autosave Continue opens");
+        assert!(note.contains("1795325701-Auto"), "{note}");
+        assert!(note.contains("1795393583"), "{note}");
+
+        // A previous Play may already have made the stale `Auto` copy. The
+        // route file is still beside it, but only Auto decides whether the
+        // account holds a healthy current autosave.
+        assert_eq!(repair_backup_named_slots(&save).unwrap().len(), 1);
+        let note = backup_named_blocker(&save, &recoverable_saves(&save))
+            .expect("a copied Auto beside Route_Ism is still the old save");
         assert!(note.contains("1795393583"), "{note}");
         let _ = std::fs::remove_dir_all(root);
     }

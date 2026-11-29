@@ -2,7 +2,7 @@
 // The starvation guard (src/kernel/starvation_guard.cpp, debug note 422): a guest thread in the lowest priority band that the host leaves
 // ready on its pinned processor, because ordinary programs keep that processor busy, gets a time slice at top priority now and then.
 // Guest threads never run CHECK: results go through atomics and the test thread checks after the join.
-#include <windows.h>
+#include "test_win32.h"
 
 #include <atomic>
 #include <chrono>

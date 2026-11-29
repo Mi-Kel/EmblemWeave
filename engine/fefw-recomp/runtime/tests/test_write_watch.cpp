@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // S38: page write tracking (include/nxrt/write_watch.h).
-#include <windows.h>
+#include "test_win32.h"
 
 #include <algorithm>
 #include <atomic>

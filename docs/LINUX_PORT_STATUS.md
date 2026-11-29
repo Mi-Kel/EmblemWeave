@@ -143,18 +143,31 @@ changes and passed.
 
 ## Milestone B — native Linux engine
 
-Not started in this branch. Existing evidence from the earlier audit:
+### First pass — 2026-11-29
 
-* `runtime/src/platform/posix` implements the host interface and
-  `tests/platform_selftest.cpp` passes on Linux.
-* The full runtime still includes `<windows.h>` in dozens of call sites and the
-  lifted libraries are MSVC objects.
-* Audio is XAudio2; graphics is SDL3 + Vulkan, so the window/surface layer is
-  the closest part to portable, but the runtime around it is not.
+The host-call move has started and the runtime library now compiles on Linux.
 
-The next engine task is to move the remaining thread, synchronisation, memory,
-file and time call sites onto `nxrt::platform`, then attempt a full `nxrt`
-compile on Linux before touching the recompiler or audio.
+* `src/eh/unwind.cpp` and `src/host_device.cpp` are on `nxrt::platform`. The unwinder ends the process through
+  `platform::process_exit` instead of `TerminateProcess(GetCurrentProcess(), …)`; the handheld check reads SMBIOS through a
+  new `platform::smbios_string` (the registry's BIOS key on Windows, `/sys/class/dmi/id` on POSIX) and the environment through
+  `std::getenv`. Neither file has a `_WIN32` branch or a `windows.h` include left, and both compile and link on Linux.
+* `third_party/dav1d/config/config.h` had every aligned allocator switched off — it is a Windows-only generated config — so
+  `mem.h` stopped the build with `#error No aligned allocation functions are available`. POSIX builds use `posix_memalign` now.
+* `src/media/movie_vdec.cpp` uses `platform::tick_count_ms` and `platform::ThreadPriority` in place of `GetTickCount64` and
+  `THREAD_PRIORITY_*`; `src/media/movie_stats.cpp` answers with zeroed counters where no movie decoder is built, so
+  `timestep.cpp` links without the Windows-only movie backends.
+* `tests/test_win32.h` gives the test sources the eight Win32 names they use (sleep, process and thread ids, aligned malloc,
+  `VirtualAlloc`/`VirtualFree`/`VirtualProtect`/`VirtualQuery`, the environment, the temp path) in terms of the platform layer.
+  20 test sources that drive `CreateProcess`, affinity masks, SEH, `CreateFileW`, or a Windows-only subject are listed in
+  `CMakeLists.txt` and left out of the Linux build, with their CTest groups.
+
+Measured on Ubuntu 26.04, clang 21, Release: `ninja nxrt` links `libnxrt.a` (6.2 MB, 112 steps); all 64 test sources compile;
+`nxrt_tests` fails to link on 62 undefined symbols. They come from the modules that are still Windows-only — ftrace, gauge,
+hitch, diag, memguard, the sampling profiler, crash, watchdog, symbols, logfault, mods — plus the FFmpeg movie backend, the
+XAudio2 sink and testtools. Giving those Linux implementations (an absent-module fallback where the feature is diagnostics)
+is the next step; the callers already build.
+
+The lifted libraries are still MSVC objects, and audio is still XAudio2, so this is a compile milestone, not a playable one.
 
 ## Integration onto `main` — 2026-11-29
 

@@ -5,7 +5,7 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 
-#include <windows.h>
+#include "test_win32.h"
 
 #include <cstdint>
 #include <cstdio>

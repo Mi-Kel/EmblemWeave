@@ -3,7 +3,7 @@
 // has already started the watchdog, memory guard, starvation guard and samplers; those must not outlive the failed attempt.
 #include "test_framework.h"
 
-#include <windows.h>
+#include "test_win32.h"
 #include <tlhelp32.h>
 
 #include <atomic>

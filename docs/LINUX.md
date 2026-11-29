@@ -187,10 +187,17 @@ Each phase ends with something that was built and run, not something that was de
    moved: it no longer includes `<windows.h>`, and on Windows the tick and the sleep are the same calls as before.
    `tests/platform_selftest.cpp` exercises all five groups and builds and passes on Windows today; on Linux it builds
    from the same CMake file with `NXRT_PLATFORM_ONLY`.
+   `kernel/time.cpp`, `src/eh/unwind.cpp` and `src/host_device.cpp` are moved: none of them includes `<windows.h>` any more.
+   The unwinder terminates through `platform::process_exit`, and the handheld check reads SMBIOS through
+   `platform::smbios_string` (the registry's BIOS key on Windows, `/sys/class/dmi/id` on POSIX) and the environment
+   through `std::getenv`, so it has no `_WIN32` branch left at all.
 
-   What is left for the phase: the other 20-odd files with host calls (threads and sync in `kernel/`, files in `svc/`),
-   the exception and unwind path, `dlopen`-shaped loading, and `nxrt_gfx_tests`. Done when `nxrt_tests` and
-   `nxrt_gfx_tests` build and pass on Linux (they are the existing, game-independent tests).
+   Measured on Ubuntu 26.04 with clang 21, Release: `ninja nxrt` links `libnxrt.a` (6.2 MB, 112 build steps), so the whole
+   runtime library now compiles on Linux, and all 64 test sources compile. `nxrt_tests` does not link yet: 62 symbols are
+   undefined because the modules that define them are still Windows-only (ftrace, gauge, hitch, diag, memguard, the
+   sampling profiler, crash, watchdog, symbols, logfault, mods), plus the FFmpeg movie backend, the XAudio2 sink and
+   testtools. Those modules, not the files that call them, are what is left of this phase, together with `nxrt_gfx_tests`.
+   Done when `nxrt_tests` and `nxrt_gfx_tests` build and pass on Linux (they are the existing, game-independent tests).
 3. **Lifted code for Linux.** The recompiler emits C++ that clang links for ELF; `fefw_*.lib` becomes
    `libfefw_*.a`. Done when `fefw` boots to its first frame with the test dump.
 4. **Play on Linux.** Input, audio, saves, mods, screenshots, the F1 menu. Done when a full play session happens

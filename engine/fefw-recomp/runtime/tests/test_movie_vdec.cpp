@@ -2,7 +2,7 @@
 // media/movie_vdec.cpp: the bounds of its packet queue; the dav1d thread hook (third_party/dav1d/src/win32/thread.c) it uses to give the AV1
 // task threads their priority and register them for the diagnostics (#40), which runs on each task thread once as it starts and once before
 // it ends; and the frame handoff between the player's threads and the decode worker.
-#include <windows.h>
+#include "test_win32.h"
 
 #include <atomic>
 #include <mutex>

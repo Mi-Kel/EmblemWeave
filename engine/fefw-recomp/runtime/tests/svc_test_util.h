@@ -89,6 +89,8 @@ struct Reply {
     }
 };
 
+#include "test_win32.h"   // _aligned_malloc / _aligned_free for MsgBuf, over posix_memalign on POSIX
+
 // A 16-byte aligned 0x1000-byte message buffer, like the TLS region.
 struct MsgBuf {
     uint32_t* p;

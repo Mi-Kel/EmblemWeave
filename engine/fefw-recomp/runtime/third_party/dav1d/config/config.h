@@ -63,7 +63,14 @@
 
 #define HAVE_MEMALIGN 0
 
+// nxrt: the config this copy was generated with was Windows-only, so every aligned allocator was off and mem.h's
+// `#error No aligned allocation functions are available` stopped any Linux or SteamOS build. glibc, musl and the
+// Steam Runtime all have posix_memalign, and dav1d frees it with free() on that path.
+#if defined(_WIN32)
 #define HAVE_POSIX_MEMALIGN 0
+#else
+#define HAVE_POSIX_MEMALIGN 1
+#endif
 
 #define HAVE_PTHREAD_GETAFFINITY_NP 0
 

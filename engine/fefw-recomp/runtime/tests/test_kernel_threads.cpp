@@ -4,7 +4,7 @@
 // Every case starts from kernel_reset + fn_clear + svc_init + mem::shutdown/init and ends with a kernel_reset (which joins its threads).
 // Guest threads never run CHECK (the failure counter is thread-local): they store results in atomics and the test thread checks them
 // after the join. Every wait has a 20 s deadline: a hung guest thread ends the run with exit code 3 instead of hanging CTest.
-#include <windows.h>
+#include "test_win32.h"
 
 #include <atomic>
 #include <chrono>

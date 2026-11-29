@@ -2,7 +2,7 @@
 // fsp-srv at IPC level: RomFS storage, read-only data file system, save data (create / open / write / commit / drop), SD card, account
 // save API. Request bytes follow Switchbrew "Filesystem services" / libnx fs_service.c layouts.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
-#include <windows.h>
+#include "test_win32.h"
 
 #include <cstdio>
 #include <cstring>

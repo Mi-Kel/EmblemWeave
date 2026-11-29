@@ -2,7 +2,7 @@
 // nn::os::LockBusyMutex as host code (src/kernel/busy_mutex.cpp, debug note 240): it takes the lock the way the SDK does (lock word at +0x10,
 // disable count in TLS+0x100) and gives the processor away while it waits, so a waiter that outranks the holder on the same host
 // processor cannot starve it. Guest threads never run CHECK: results go through atomics and the test thread checks after the join.
-#include <windows.h>
+#include "test_win32.h"
 
 #include <atomic>
 #include <chrono>

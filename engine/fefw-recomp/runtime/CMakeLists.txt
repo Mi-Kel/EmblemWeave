@@ -144,7 +144,6 @@ if(NOT WIN32)
         src/media/movie_mf.cpp src/media/movie_ffmpeg.cpp
         src/services/album.cpp src/services/audio_devices.cpp src/services/audio_xaudio2.cpp
         src/services/logfault.cpp src/services/mods_dll.cpp
-        src/eh/unwind.cpp
         src/testtools/tt_core.cpp src/testtools/tt_game.cpp src/testtools/tt_runner.cpp src/testtools/tt_script.cpp
     )
     foreach(_s ${_nxrt_windows_only_sources})
@@ -246,6 +245,33 @@ if(NXRT_BUILD_TESTS)
     enable_testing()
     file(GLOB NXRT_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
     list(FILTER NXRT_TEST_SOURCES EXCLUDE REGEX "platform_selftest\\.cpp$")   # its own executable, below
+    # Test sources that drive a Win32 mechanism the platform layer has no equivalent for yet: CreateProcess children with
+    # StartProcess/WaitForSingleObject, thread group affinity, CreateFileW handles. They are the next piece of the test harness
+    # to port (a POSIX child-process helper plus a thread-query backend); until then a Linux build leaves them out. Their CTest
+    # groups drop out with them, because the group list below is read from the sources that are compiled.
+    if(NOT WIN32)
+        set(_nxrt_windows_only_test_sources
+            test_crash.cpp test_kernel_sync.cpp test_kernel_threads.cpp test_movie_vdec.cpp test_svc_fs_romfs.cpp
+            test_svc_fs_volume.cpp test_svc_info.cpp test_tt_core.cpp test_watchdog.cpp
+            # Windows scheduler semantics with no portable meaning: affinity masks, priority boost, per-thread times.
+            test_kernel_busy_mutex.cpp test_kernel_starvation.cpp
+            # WaitForMultipleObjects over pthread handles, and SEH (__try/__except) for the fault tests.
+            test_kernel_lightevent.cpp test_sync.cpp test_memory.cpp test_svc_memory.cpp test_soak.cpp
+            # Subjects the runtime builds only on Windows (diag/symbols, diag/memguard, media/movie_mf, testtools, the
+            # CreateFileW write-watch probe), so there is nothing for them to test here until those are ported.
+            test_symbols.cpp test_write_watch.cpp test_tt_live.cpp test_movie_mf.cpp test_runtime_lifecycle.cpp
+            # Tests of those same Windows-only subjects, which would have nothing to link against: the audio device list, the
+            # CPU sampler, the memory guard and the movie decoder's statistics.
+            test_audio_sink_opts.cpp test_cpu_info.cpp test_memguard.cpp test_diag_memory.cpp
+            # testtools (scripts, HID replay, input files) and the XAudio2 sink are Windows-only builds.
+            test_tt_hid.cpp test_tt_inputfile.cpp test_tt_script.cpp test_svc_xaudio2.cpp
+        )
+        foreach(_s ${_nxrt_windows_only_test_sources})
+            list(FILTER NXRT_TEST_SOURCES EXCLUDE REGEX "/${_s}$")
+        endforeach()
+        list(LENGTH _nxrt_windows_only_test_sources _nxrt_excluded_tests)
+        message(STATUS "nxrt: ${_nxrt_excluded_tests} Windows-only test sources are not part of this build (docs/LINUX.md)")
+    endif()
     # The tests of the test game's own runtime-side code (games/<id>/tests/core) run in the same executable.
     if(NXRT_TEST_GAME)
         file(GLOB NXRT_GAME_CORE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/games/${NXRT_TEST_GAME}/tests/core/*.cpp")

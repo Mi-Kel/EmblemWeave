@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // S34: gauges, the soak sampler, and the per-thread cache of the indirect-call dispatch.
-#include <windows.h>
+#include "test_win32.h"
 
 #include <atomic>
 #include <chrono>

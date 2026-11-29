@@ -4,7 +4,7 @@
 // memory-region hashing, the warp sequence (host functions registered at the guest addresses of the real functions) and @shot.
 #include "test_framework.h"
 
-#include <windows.h>
+#include "test_win32.h"
 
 #include <atomic>
 #include <cmath>

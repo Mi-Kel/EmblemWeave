@@ -12,7 +12,7 @@
 #include "nxrt/write_watch.h"
 #include <nxrecomp/cxx.h>
 
-#include <windows.h>
+#include "test_win32.h"
 
 #include <cstdint>
 #include <cstdio>

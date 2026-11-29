@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -353,6 +354,21 @@ bool file_mkdirs(const char* path_utf8) {
     }
     const DWORD a = GetFileAttributesW(w.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::string smbios_string(const char* registry_value, const char* dmi_file) {
+    char buf[256] = {};
+    DWORD n = sizeof buf;
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\BIOS", registry_value, RRF_RT_REG_SZ, nullptr, buf, &n) ==
+            ERROR_SUCCESS &&
+        n > 0)
+        return std::string(buf, n - 1);   // n counts the terminating NUL
+    // A Windows build run under Wine: wineboot normally copies SMBIOS into that key, but when it could not, the Linux DMI files are
+    // reachable through the Z: drive and are the same answer.
+    std::ifstream f(std::string("Z:\\sys\\class\\dmi\\id\\") + dmi_file);
+    std::string s;
+    if (f && std::getline(f, s)) return s;
+    return {};
 }
 
 int physical_core_count() {

@@ -4,7 +4,7 @@
 #include "nxrt/config.h"
 #include "nxrt/memory.h"
 
-#include <windows.h>
+#include "test_win32.h"
 
 #include <algorithm>
 #include <chrono>

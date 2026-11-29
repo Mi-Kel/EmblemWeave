@@ -175,6 +175,11 @@ bool file_mkdirs(const char* path_utf8);   // every missing component, like mkdi
 // Number of physical CPU cores (SMT siblings counted once). Used for auto-tuning spin waits.
 int physical_core_count();
 
+// One SMBIOS string, for the handheld check (src/host_device.cpp): `registry_value` is the name under
+// HKLM\HARDWARE\DESCRIPTION\System\BIOS, `dmi_file` the file under /sys/class/dmi/id. Each backend reads the one its host
+// has -- Windows the registry, POSIX the DMI file -- and returns an empty string when the machine does not report it.
+std::string smbios_string(const char* registry_value, const char* dmi_file);
+
 // Thread scheduling and affinity (for the console core model)
 enum class ThreadPriority { Lowest, BelowNormal, Normal, AboveNormal, Highest, TimeCritical };
 // Set the affinity mask of a thread (bit n = processor n). Returns false on failure.

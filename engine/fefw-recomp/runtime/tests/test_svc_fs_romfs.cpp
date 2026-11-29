@@ -5,7 +5,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "test_win32.h"
 #include <winioctl.h>
 
 #include <algorithm>

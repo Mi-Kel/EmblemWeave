@@ -4,7 +4,7 @@
 // a line that does not parse: it is skipped with a note in the status, and the run goes on.
 #include "test_framework.h"
 
-#include <windows.h>
+#include "test_win32.h"
 
 #include <cstdlib>
 #include <fstream>

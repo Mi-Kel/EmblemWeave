@@ -2,7 +2,7 @@
 // Cross-service checks: every service in the title's Service Access Control list (game/exefs/main.npdm) answers, and the start-up
 // sequence the real game performed (am launch parameter -> acc -> EnsureSaveData -> fsp-srv OpenSaveDataFileSystem) agrees on the user id.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
-#include <windows.h>
+#include "test_win32.h"
 
 #include <algorithm>
 #include <cstring>

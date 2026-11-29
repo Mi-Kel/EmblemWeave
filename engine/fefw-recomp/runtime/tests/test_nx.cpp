@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The native .nx reader used by the RomFS facade. The fixtures are NXFormat's synthetic conformance archives (MIT), shared with the
 // launcher's Rust reader under crates/ew-format/tests/nx-fixtures rather than copied into the engine.
-#include <windows.h>
+#include "test_win32.h"
 
 #include <algorithm>
 #include <array>

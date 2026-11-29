@@ -130,10 +130,21 @@ constexpr auto kTeardownPoll = std::chrono::milliseconds(50);
 bool g_log = false;
 int g_threads = 4;
 size_t g_ahead = 30;                        // decoded pictures held in host memory while no frame is free ([media] video_decode_ahead)
+// Of the decode worker and dav1d's task threads ([media] video_decoder_priority). It is the platform layer's scale, not the
+// Windows constants: the two hosts rank a thread differently and each backend applies its own.
+platform::ThreadPriority g_priority = platform::ThreadPriority::AboveNormal;
 #ifdef _WIN32
-int g_priority = THREAD_PRIORITY_ABOVE_NORMAL;   // of the decode worker and dav1d's task threads ([media] video_decoder_priority)
-#else
-int g_priority = 1;                             // > 0: raise them to the highest normal priority (nice -10 on Linux)
+int win_priority(platform::ThreadPriority p) {
+    switch (p) {
+        case platform::ThreadPriority::Lowest: return THREAD_PRIORITY_LOWEST;
+        case platform::ThreadPriority::BelowNormal: return THREAD_PRIORITY_BELOW_NORMAL;
+        case platform::ThreadPriority::Normal: return THREAD_PRIORITY_NORMAL;
+        case platform::ThreadPriority::AboveNormal: return THREAD_PRIORITY_ABOVE_NORMAL;
+        case platform::ThreadPriority::Highest: return THREAD_PRIORITY_HIGHEST;
+        case platform::ThreadPriority::TimeCritical: return THREAD_PRIORITY_TIME_CRITICAL;
+    }
+    return THREAD_PRIORITY_NORMAL;
+}
 #endif
 bool g_hwaccel = true;                      // FFmpeg's D3D11VA path ([media] movie_hwaccel)
 enum class Av1Backend { Dav1d, Ffmpeg };
@@ -145,9 +156,8 @@ std::atomic<int> g_dav1d_threads{0};        // dav1d task threads alive (numbers
 void decoder_thread_begin(const char* name) {
     log_set_thread_name(name);
     diag_register_thread(name, nullptr);
-    if (g_priority <= 0) return;
 #ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), g_priority);
+    SetThreadPriority(GetCurrentThread(), win_priority(g_priority));
     THREAD_POWER_THROTTLING_STATE st = {};
     st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
     st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
@@ -155,7 +165,7 @@ void decoder_thread_begin(const char* name) {
     SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st);
 #else
     // No power throttling knob; the priority is the platform's (see docs/LINUX.md).
-    platform::thread_set_priority(platform::thread_self(), platform::ThreadPriority::Highest);
+    platform::thread_set_priority(platform::thread_self(), g_priority);
 #endif
 }
 
@@ -199,7 +209,7 @@ double gap_percentile(double p) {
 // kMovieMaxQueuedPackets instead of growing without bound.
 void stats_tick() {
     static std::atomic<int64_t> last_ns{0};
-    const int64_t now = static_cast<int64_t>(GetTickCount64()) * 1000000;
+    const int64_t now = static_cast<int64_t>(platform::tick_count_ms()) * 1000000;
     int64_t prev = last_ns.load(std::memory_order_relaxed);
     if (prev && now - prev < 5'000'000'000ll) return;
     if (!last_ns.compare_exchange_strong(prev, now)) return;
@@ -1080,11 +1090,11 @@ bool install_movie_decoder_hle() {
         {
             std::string p = config_get_str("media", "video_decoder_priority", "above");
             for (char& ch : p) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            if (p == "normal") g_priority = THREAD_PRIORITY_NORMAL;
-            else if (p == "highest") g_priority = THREAD_PRIORITY_HIGHEST;
+            if (p == "normal") g_priority = platform::ThreadPriority::Normal;
+            else if (p == "highest") g_priority = platform::ThreadPriority::Highest;
             else {
                 if (p != "above" && p != "above_normal") NXLOG_W(kTag, "[media] video_decoder_priority = %s is not above, highest or normal: above", p.c_str());
-                g_priority = THREAD_PRIORITY_ABOVE_NORMAL;
+                g_priority = platform::ThreadPriority::AboveNormal;
             }
         }
         dav1d_nxrt_thread_hook = dav1d_thread_hook;
@@ -1093,7 +1103,9 @@ bool install_movie_decoder_hle() {
             module_override_symbol(im.name);
         }
         g_enabled = true;
-        const char* prio_name = g_priority == THREAD_PRIORITY_NORMAL ? "normal" : g_priority == THREAD_PRIORITY_HIGHEST ? "highest" : "above normal";
+        const char* prio_name = g_priority == platform::ThreadPriority::Normal    ? "normal"
+                                : g_priority == platform::ThreadPriority::Highest ? "highest"
+                                                                                  : "above normal";
         if (g_backend == Av1Backend::Ffmpeg) {
             NXLOG_I(kTag, "movie::VideoDecoder on the host: AV1 through FFmpeg %s (%s, %d threads at %s priority, %zu pictures ahead), %zu imports routed",
                     ffmpeg::version(), g_hwaccel ? "D3D11VA requested" : "software", g_threads, prio_name, g_ahead,

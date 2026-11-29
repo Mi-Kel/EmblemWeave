@@ -341,6 +341,13 @@ bool file_mkdirs(const char* path_utf8) {
     return stat(path_utf8, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+std::string smbios_string(const char*, const char* dmi_file) {
+    std::ifstream f(std::string("/sys/class/dmi/id/") + dmi_file);
+    std::string s;
+    if (f && std::getline(f, s)) return s;
+    return {};
+}
+
 int physical_core_count() {
 #if defined(__linux__)
     // Parse /proc/cpuinfo to count unique physical cores (by core id + physical id)

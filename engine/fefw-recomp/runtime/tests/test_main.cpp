@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
 #include "project_root.h"
+#include "test_win32.h"
 
 #include <cstdlib>
 #include <cstring>

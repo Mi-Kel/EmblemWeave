@@ -6,7 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <vector>
-#include <windows.h>
+#include "test_win32.h"
 
 #include "svc_test_util.h"
 

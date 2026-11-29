@@ -8,7 +8,7 @@
 //   manual-clear wait: sleeps while the state is 1; signal: 0 -> 2, or with state 1 SignalToAddress(SignalAndIncrementIfEqual, 1, count -1)
 // Every round trip must wake exactly the threads the protocol promises; a lost wake-up ends in the 20 s guard below. Worker threads never
 // CHECK: results go through atomics and the test thread checks after the join.
-#include <windows.h>
+#include "test_win32.h"
 
 #include <atomic>
 #include <chrono>

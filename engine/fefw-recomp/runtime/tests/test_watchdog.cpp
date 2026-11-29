@@ -9,7 +9,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/symbols.h"
 
-#include <windows.h>
+#include "test_win32.h"
 #include <intrin.h>
 
 #include <atomic>

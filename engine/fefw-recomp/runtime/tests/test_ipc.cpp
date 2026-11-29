@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // HIPC/CMIF service framework: sessions, sm:, stub services, domains, TIPC, control messages and the SVC entry points.
 #include "test_framework.h"
+#include "test_win32.h"
 
 #include <malloc.h>
 

@@ -2,7 +2,7 @@
 // Host-folder volumes (fs_volume.h): plain file operations, the journalled save semantics (copy on write, tombstones, two-phase commit,
 // recovery after a crash between the phases) and path hygiene.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
-#include <windows.h>
+#include "test_win32.h"
 
 #include <cstring>
 #include <filesystem>

@@ -6,7 +6,7 @@
 // threads never CHECK. They store results in atomics and the test thread checks them after joining.
 // Timing rule: sleeps and timeouts are only ever asserted as lower bounds (with 1 ms slack for the Windows timer) and upper bounds
 // that are generous enough for a loaded machine.
-#include <windows.h>
+#include "test_win32.h"
 
 #include <atomic>
 #include <chrono>

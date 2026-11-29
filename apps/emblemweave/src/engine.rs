@@ -751,15 +751,50 @@ fn allow_plain_shortcuts(ini: &Path) -> bool {
 }
 
 /// Whether the game has been built and configured, ready to play.
+///
+/// The executable is checked the way a build checks it (`exe_defect`), not by existence: a file that was
+/// quarantined, emptied or cut short after the build would leave Play enabled over a game Windows cannot start.
+/// The verdict is cached by size and modification time, so the headers are read when the file changes, not on the
+/// frame-by-frame calls from the Overview, the sidebar and the onboarding page.
+fn exe_is_startable(exe: &Path) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    #[derive(PartialEq)]
+    struct Seen {
+        path: PathBuf,
+        len: u64,
+        modified: Option<SystemTime>,
+    }
+
+    static CACHE: OnceLock<Mutex<Option<(Seen, bool)>>> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(exe) else {
+        // Nothing to cache: a file that is not there yet is re-statted next frame, which is what costs
+        // nothing, and the first frame after it appears reads its headers.
+        return false;
+    };
+    let seen = Seen { path: exe.to_path_buf(), len: meta.len(), modified: meta.modified().ok() };
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((last, ok)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *last == seen {
+            return *ok;
+        }
+    }
+    // A rebuild replaces the file, changing its size or its timestamp, so the next call reads it again.
+    let ok = exe_defect(exe).is_none();
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((seen, ok));
+    ok
+}
+
 pub fn ready() -> bool {
     match (root(), run_dir()) {
         #[cfg(target_os = "linux")]
         // Linux releases ship a prebuilt Windows engine. The run configuration
         // is written from the chosen dump on the first Play, so requiring it
         // here would leave Play disabled until the player found a hidden file.
-        (Some(r), Some(_)) => game_exe(&r).is_file(),
+        (Some(r), Some(_)) => exe_is_startable(&game_exe(&r)),
         #[cfg(not(target_os = "linux"))]
-        (Some(r), Some(d)) => game_exe(&r).is_file() && d.join("fefw.ini").is_file(),
+        (Some(r), Some(d)) => exe_is_startable(&game_exe(&r)) && d.join("fefw.ini").is_file(),
         _ => false,
     }
 }
@@ -5799,6 +5834,21 @@ mod tests {
         write_exe(dir.path(), &image);
         let err = verify_game_exe(dir.path()).unwrap_err();
         assert!(err.contains("no sections") && err.contains("Rebuild"), "{err}");
+    }
+
+    /// Play must follow the file, not only its name: a build that is damaged afterwards disables it, and a rebuild
+    /// enables it again without a restart. The cached verdict is keyed by size and mtime, so both directions are seen.
+    #[test]
+    fn a_damaged_executable_is_not_startable_until_it_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = write_exe(dir.path(), &minimal_pe());
+        assert!(exe_is_startable(&exe));
+        std::fs::write(&exe, b"").unwrap();
+        assert!(!exe_is_startable(&exe), "an emptied fefw.exe must disable Play");
+        std::fs::write(&exe, b"\x7fELF").unwrap();
+        assert!(!exe_is_startable(&exe), "an ELF at the path is not the game");
+        std::fs::write(&exe, minimal_pe()).unwrap();
+        assert!(exe_is_startable(&exe), "a rebuilt fefw.exe enables Play again");
     }
 
     #[test]

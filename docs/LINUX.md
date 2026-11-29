@@ -211,11 +211,14 @@ Each phase ends with something that was built and run, not something that was de
    * `src/core/tt_posix.cpp`: test tooling disabled (`init()` false, host clock, OS entropy).
    * `src/core/extras_posix.cpp`: the HDR luminance note is a no-op (no swapchain).
 
-   `ctest` on that build: 55 entries, 51 pass. The four failing groups and their cause: `svc_misc` (1 of 15) saves a
-   screenshot, which is the absent album service; `loader` (1 of 15) compares page protections, and the POSIX mapping reports
-   different values than the `PAGE_*` constants the test names; `svc_time` (3 of 30) fails on a shared-memory remap loop and
-   on two host-time conversions; `svc_timezone` (2 of 12) on host time-zone rules. `tests/lift` is off on non-Windows: its
-   guest ELFs are built by `tests/tools/guest_build.py`, which drives the Windows LLVM install.
+   `ctest` on that build: 55 entries, 52 pass. The three failing groups and their cause: `svc_misc` (1 of 15) saves a
+   screenshot, which is the absent album service; `svc_time` (3 of 30) fails on a shared-memory remap loop and on two
+   host-time conversions; `svc_timezone` (2 of 12) on host time-zone rules. `tests/lift` is off on non-Windows: its guest
+   ELFs are built by `tests/tools/guest_build.py`, which drives the Windows LLVM install.
+
+   The Win32 `VirtualQuery` shim reports platform `PROT_*` flags, not Windows' `PAGE_*` numbers: the loader applies the right
+   protections on Linux, but the shim was naming them in the Windows vocabulary while this port's `PAGE_*` macros are
+   `PROT_*`. That cost `loader` one case (page protections) until the shim translated them.
    Done when `nxrt_gfx_tests` builds and passes on Linux, and the six groups above are resolved (they are the existing,
    game-independent tests).
 3. **Lifted code for Linux.** The recompiler emits C++ that clang links for ELF; `fefw_*.lib` becomes

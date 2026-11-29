@@ -202,7 +202,20 @@ inline size_t VirtualQuery(const void* addr, MEMORY_BASIC_INFORMATION* out, size
     out->State = state == nxrt::platform::PageState::Commit ? MEM_COMMIT
                 : state == nxrt::platform::PageState::Reserve ? MEM_RESERVE
                                                              : MEM_FREE;
-    out->Protect = static_cast<DWORD>(protect);
+    // PageProtect is spelled in Windows' PAGE_* values (platform.h keeps them for the Windows build), while this port's PAGE_*
+    // macros above are platform PROT_* flags. Report the flags the mapping actually has, so a test can compare the two: a page
+    // the loader mapped read-only comes back as PROT_READ, not as PAGE_READONLY's 0x02.
+    const uint32_t pp = static_cast<uint32_t>(protect);
+    uint32_t flags = 0;
+    if (pp & static_cast<uint32_t>(nxrt::platform::PageProtect::ReadOnly)) flags |= nxrt::platform::PROT_READ;
+    if (pp & static_cast<uint32_t>(nxrt::platform::PageProtect::ReadWrite))
+        flags |= nxrt::platform::PROT_READ | nxrt::platform::PROT_WRITE;
+    if (pp & static_cast<uint32_t>(nxrt::platform::PageProtect::Execute)) flags |= nxrt::platform::PROT_EXEC;
+    if (pp & static_cast<uint32_t>(nxrt::platform::PageProtect::ExecuteRead))
+        flags |= nxrt::platform::PROT_READ | nxrt::platform::PROT_EXEC;
+    if (pp & static_cast<uint32_t>(nxrt::platform::PageProtect::ExecuteReadWrite))
+        flags |= nxrt::platform::PROT_READ | nxrt::platform::PROT_WRITE | nxrt::platform::PROT_EXEC;
+    out->Protect = static_cast<DWORD>(flags);
     out->Type = MEM_PRIVATE;
     return sizeof *out;
 }

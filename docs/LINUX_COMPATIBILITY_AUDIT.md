@@ -121,6 +121,12 @@ probe, not by flipping those booleans.
 | 5 | Available through Proton/Wine | Win32 process/window/audio/path behaviour for the Windows build |
 | 6 | Unsupported or substantial redesign | MSVC-lifted libraries, SEH guest exceptions, vendor upscaler DLLs, Steam Input integration on Deck |
 
+Read against the four categories the port tracks, the table maps like this: class 2 is **fully portable**;
+classes 3 and 4 are **portable with minor changes** and **needs a Linux-specific implementation** respectively;
+class 1 is **needs a Linux-specific implementation** too, because the replacement is a real backend rather than a
+flag; and classes 5 and 6 are **fundamentally Windows-dependent**, handled either through Proton (5) or documented
+as a limitation or a redesign (6). Nothing in class 6 is claimed as working on Linux.
+
 ## 5. Native Linux feasibility
 
 **Launcher: feasible, linked and opened.** `cargo check` for `x86_64-unknown-linux-gnu` passes with 0 errors under

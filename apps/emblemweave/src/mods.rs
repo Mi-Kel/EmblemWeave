@@ -764,6 +764,28 @@ impl Prepared {
     }
 }
 
+/// Whether two files hold the same bytes: sizes first, then fixed-size chunks,
+/// so a large shared game file is never read into memory whole.
+fn same_bytes(x: &Path, y: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mx), Ok(my)) = (std::fs::metadata(x), std::fs::metadata(y)) else { return false };
+    if mx.len() != my.len() {
+        return false;
+    }
+    let (Ok(mut fx), Ok(mut fy)) = (std::fs::File::open(x), std::fs::File::open(y)) else { return false };
+    let (mut bx, mut by) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let n = match fx.read(&mut bx) {
+            Ok(0) => return true,
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if fy.read_exact(&mut by[..n]).is_err() || bx[..n] != by[..n] {
+            return false;
+        }
+    }
+}
+
 /// Which pairs of choices ship a file at one path with different bytes.
 fn find_clashes(choices: &[Choice]) -> Vec<(usize, usize)> {
     let file_of = |c: &Choice, rel: &str| -> Option<PathBuf> {
@@ -782,9 +804,14 @@ fn find_clashes(choices: &[Choice]) -> Vec<(usize, usize)> {
         for b in a + 1..choices.len() {
             let (pa, pb) = (&choices[a].paths, &choices[b].paths);
             let shared: Vec<&String> = pa.iter().filter(|p| pb.binary_search(p).is_ok()).collect();
-            let differ = shared.iter().any(|rel| match (file_of(&choices[a], rel), file_of(&choices[b], rel)) {
-                (Some(x), Some(y)) => std::fs::read(x).ok() != std::fs::read(y).ok(),
-                _ => true,
+            // Two copies of one code mod would both load and register their hooks twice,
+            // so any shared exefs file keeps the pair exclusive, whatever its bytes.
+            let differ = shared.iter().any(|rel| {
+                rel.starts_with("exefs/")
+                    || match (file_of(&choices[a], rel), file_of(&choices[b], rel)) {
+                        (Some(x), Some(y)) => !same_bytes(&x, &y),
+                        _ => true,
+                    }
             });
             if differ {
                 out.push((a, b));
@@ -2513,9 +2540,15 @@ mod tests {
             std::fs::create_dir_all(d.join(m).join("romfs/Layout")).unwrap();
             std::fs::write(d.join(m).join("romfs/Layout/skin.bin"), m).unwrap();
         }
+        // Two code mods shipping the same (byte-identical) DLL: both on would load it twice.
+        for m in ["CodeA", "CodeB"] {
+            std::fs::create_dir_all(d.join(m).join("exefs")).unwrap();
+            std::fs::write(d.join(m).join("exefs/hook.dll"), "same").unwrap();
+        }
         let p = prepare_dir(&d, None, Info { title: "Pack".into(), ..Info::default() }).unwrap();
         let at = |n: &str| p.choices.iter().position(|c| c.label == n).unwrap();
         assert!(!p.exclusive(&[at("MapsA"), at("MapsB")]), "identical shared files: both can be on");
+        assert!(p.exclusive(&[at("CodeA"), at("CodeB")]), "a shared exefs file stays exclusive even when identical");
         assert!(p.exclusive(&[at("ThemeLight"), at("ThemeDark")]), "same path, different bytes: they replace each other");
         let mods = root.join("mods");
         let r = finish(&p, &[at("MapsA"), at("MapsB")], &mods).unwrap();
@@ -2556,9 +2589,14 @@ mod tests {
         }
         let mut names: Vec<String> = std::fs::read_dir(&mods).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
-        for n in names {
+        for n in &names {
             println!("FOLDER {n}");
         }
+        // The RuntimePatcher plus all ten content folders, every one switched on
+        // (a folder switched off is installed with a leading `_`).
+        assert_eq!(names.len(), 11, "{names:?}");
+        assert!(names.iter().all(|n| !n.starts_with('_')), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("fefw runtimepatcher")), "{names:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -16,8 +16,8 @@
   <a href="https://github.com/XiONDiGiTaL/EmblemWeave">GitHub</a> ·
   <a href="https://gitlab.com/XiONDiGiTaL/emblemweave">GitLab</a> ·
   <a href="https://gitgud.io/xiondigital/EmblemWeave">GitGud</a> ·
-  <a href="https://sourcecraft.dev/xiondigital/emblemweave">SourceCraft</a> ·
   <a href="https://gitflic.ru/project/xiondigital-mirror/emblemweave">GitFlic</a> ·
+  <a href="https://sourcecraft.dev/xiondigital/emblemweave">SourceCraft</a> ·
   <a href="https://emblemweave.xiondigital.workers.dev">Fallback</a>
 </p>
 

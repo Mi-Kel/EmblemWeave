@@ -332,15 +332,59 @@ pub fn game_folder() -> Option<PathBuf> {
 /// disabled for ever with no reason given (issue #120).
 fn verify_game_exe(root: &Path) -> Result<(), String> {
     let exe = game_exe(root);
-    if exe.is_file() {
+    let Some(defect) = exe_defect(&exe) else {
         return Ok(());
-    }
+    };
     Err(format!(
-        "the build finished but {} does not exist, so the game cannot start. An antivirus quarantine or a build folder left by \
-         another configuration does this: press Rebuild (it starts the build folder over), or exclude the engine folder from your \
-         antivirus. Nothing else has to be done first.",
+        "the build finished but {} {defect}, so the game cannot start. A linker that was killed, a full disk, an antivirus \
+         quarantine or a build folder left by another configuration all do this: press Rebuild (it starts the build folder over), \
+         or exclude the engine folder from your antivirus. Nothing else has to be done first.",
         exe.display()
     ))
+}
+
+/// What keeps Windows from starting `path`, phrased as the rest of a sentence; `None` when the file
+/// looks like a linked executable. Existence alone is not enough: a build script can create `fefw.exe`
+/// and exit 0 before the linker writes anything (0 bytes), and a full disk or an interrupted antivirus
+/// scan leaves a header cut in half. Only the headers are read, never the image itself.
+fn exe_defect(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let len = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => return Some("is not a file".to_string()),
+        Err(_) => return Some("does not exist".to_string()),
+    };
+    if len == 0 {
+        return Some("is empty".to_string());
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Some("cannot be read".to_string()),
+    };
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() {
+        return Some(format!("is truncated at {len} bytes: it has no complete DOS header"));
+    }
+    if &dos[0..2] != b"MZ" {
+        return Some("is not a Windows executable: it has no MZ header".to_string());
+    }
+    let pe_at = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]) as u64;
+    if pe_at + 24 > len || file.seek(SeekFrom::Start(pe_at)).is_err() {
+        return Some(format!("is truncated at {len} bytes: its PE header starts past the end of the file"));
+    }
+    let mut coff = [0u8; 24];
+    if file.read_exact(&mut coff).is_err() {
+        return Some(format!("is truncated at {len} bytes: its PE header is incomplete"));
+    }
+    if &coff[0..4] != b"PE\0\0" {
+        return Some("is not a Windows executable: it has no PE signature".to_string());
+    }
+    let optional = u16::from_le_bytes([coff[20], coff[21]]) as u64;
+    if pe_at + 24 + optional > len {
+        return Some(format!("is truncated at {len} bytes: its optional header is incomplete"));
+    }
+    None
 }
 
 /// What ReShade's Vulkan install looks like for this game. The layer itself is
@@ -3228,7 +3272,7 @@ pub fn build(
     let _ = brand_game();
     // Only a file the launcher can actually start counts as a built game.
     if let Err(e) = verify_game_exe(&root) {
-        event_emitter.stage_failed("fefw_exe", "fefw.exe is missing").ok();
+        event_emitter.stage_failed("fefw_exe", "fefw.exe is missing or damaged").ok();
         return Err(e);
     }
     let detail = "fefw.exe built";
@@ -5660,17 +5704,69 @@ mod tests {
         assert_eq!(last_error_text(text).as_deref(), Some("[3] E crash: last zstd error: (none)"));
     }
 
+    /// The smallest image `verify_game_exe` accepts: a DOS header pointing at a PE signature and a complete
+    /// optional header. Nothing runs it; it stands in for the linker's output.
+    fn minimal_pe() -> Vec<u8> {
+        const PE_AT: usize = 0x80;
+        const OPTIONAL: usize = 0xF0; // sizeof(IMAGE_OPTIONAL_HEADER64)
+        let mut image = vec![0u8; PE_AT + 24 + OPTIONAL];
+        image[0..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&(PE_AT as u32).to_le_bytes());
+        image[PE_AT..PE_AT + 4].copy_from_slice(b"PE\0\0");
+        image[PE_AT + 4..PE_AT + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        image[PE_AT + 20..PE_AT + 22].copy_from_slice(&(OPTIONAL as u16).to_le_bytes());
+        image[PE_AT + 24..PE_AT + 26].copy_from_slice(&0x20Bu16.to_le_bytes());
+        image
+    }
+
+    fn write_exe(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let exe = game_exe(dir);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, bytes).unwrap();
+        exe
+    }
+
     /// A build that reports success must have the executable `ready()` checks. A script exiting 0, a cached target whose output
     /// was deleted, or a quarantine that took the file would otherwise look like a finished build while Play stayed disabled.
     #[test]
     fn a_build_is_verified_by_the_executable_it_claims() {
         let dir = tempfile::tempdir().unwrap();
         let err = verify_game_exe(dir.path()).unwrap_err();
-        assert!(err.contains("fefw.exe") && err.contains("Rebuild"), "{err}");
-        let exe = game_exe(dir.path());
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, b"MZ").unwrap();
-        assert!(verify_game_exe(dir.path()).is_ok());
+        assert!(err.contains("fefw.exe") && err.contains("does not exist") && err.contains("Rebuild"), "{err}");
+        let exe = write_exe(dir.path(), &minimal_pe());
+        assert!(verify_game_exe(dir.path()).is_ok(), "{}", exe.display());
+    }
+
+    /// An existence check accepted the file a killed build leaves behind: `File::create` makes it, the linker
+    /// never writes a byte, and the build still exits 0.
+    #[test]
+    fn an_empty_executable_is_not_a_finished_build() {
+        let dir = tempfile::tempdir().unwrap();
+        write_exe(dir.path(), b"");
+        let err = verify_game_exe(dir.path()).unwrap_err();
+        assert!(err.contains("is empty") && err.contains("Rebuild"), "{err}");
+    }
+
+    /// A disk that filled up or an antivirus scan that was interrupted leaves the PE signature without the
+    /// headers that follow it; the launcher used to call that a finished build.
+    #[test]
+    fn a_truncated_executable_is_not_a_finished_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = minimal_pe();
+        let cut = 0x80 + 24; // the PE signature, none of the optional header
+        write_exe(dir.path(), &image[..cut]);
+        let err = verify_game_exe(dir.path()).unwrap_err();
+        assert!(err.contains("truncated") && err.contains("optional header") && err.contains("Rebuild"), "{err}");
+    }
+
+    #[test]
+    fn a_file_without_an_mz_header_is_not_a_finished_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = minimal_pe();
+        image[0..2].copy_from_slice(b"ZZ");
+        write_exe(dir.path(), &image);
+        let err = verify_game_exe(dir.path()).unwrap_err();
+        assert!(err.contains("no MZ header") && err.contains("Rebuild"), "{err}");
     }
 
     #[test]

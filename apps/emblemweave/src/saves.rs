@@ -2124,6 +2124,19 @@ pub fn stamped_slot_name(name: &str) -> Option<&str> {
     Some(slot)
 }
 
+/// When a launcher-stamped slot was archived, taken from the `<stamp>-<slot>`
+/// name. The file's mtime is not this time: copying the file back into `000`
+/// gives it the copy time, so comparing mtimes makes an older autosave look
+/// newer than a backup made after it (#79).
+fn stamped_slot_time(name: &str) -> Option<SystemTime> {
+    stamped_slot_name(name)?;
+    let (stamp, _) = name.split_once('-')?;
+    stamp
+        .parse::<u64>()
+        .ok()
+        .and_then(|s| SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)))
+}
+
 /// The game names its per-route file `Route_<id>`: same save container as the
 /// slots (the header and the native decode are checked like any other), but
 /// `kind_of` calls it `Other` because it is not one of the listed slots. A
@@ -2899,9 +2912,10 @@ The game was not started on an empty save. Open Saves and load or restore one, o
 ///
 /// Returns `None` when the account already has a game-named slot, when it has
 /// no stamped slot, or when no recoverable save is newer than the newest
-/// stamped file. A player who deliberately moves the only copy back can still
-/// Play; the guard only asks for a choice when the launcher knows of a newer
-/// copy.
+/// stamped file's archive stamp. The stamp comes from the file name, not its
+/// mtime, because copying a file back into `000` changes the mtime. A player
+/// who deliberately moves the only copy back can still Play; the guard only
+/// asks for a choice when the launcher knows of a newer copy.
 pub fn backup_named_blocker(save_dir: &Path, recoverable: &[Recoverable]) -> Option<String> {
     backup_named_blocker_inner(save_dir, recoverable, true)
 }
@@ -2935,8 +2949,9 @@ fn backup_named_blocker_inner(
             continue;
         };
         if stamped_slot_name(name).is_some() {
-            if let Ok(modified) = e.metadata().and_then(|m| m.modified()) {
-                stamped.push((name.to_owned(), path, modified));
+            let modified = e.metadata().and_then(|m| m.modified()).ok();
+            if let Some(stamp_time) = stamped_slot_time(name).or(modified) {
+                stamped.push((name.to_owned(), path, stamp_time));
             }
         } else {
             game_named.push(path);
@@ -5009,6 +5024,30 @@ mod tests {
             backup_named_blocker(&save, &recoverable_saves(&save)).is_none(),
             "the guard only speaks for an account with no game-named slot"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A player can copy an old autosave back after a newer whole-save backup
+    /// was made. The copy has today's modification time, but its name still
+    /// carries the older archive stamp. The guard must compare that stamp with
+    /// the backup's stamp, not the copy time, or the tutorial save wins (#79).
+    #[test]
+    fn an_older_autosave_copied_back_today_does_not_hide_a_newer_backup() {
+        let root = temp("stamped-copy-time");
+        let save = root.join("save");
+        let dir = account_dir(&save).join("000");
+        let newer = save.join("backups").join("1795393583");
+        write_bytes(&newer.join("000").join("Auto"), &valid_slot(b"four hours"));
+        write_bytes(&newer.join("000").join("Global"), b"global data");
+
+        // The old autosave is copied back into 000 after the backup was made,
+        // so its mtime is newer than the backup's name stamp.
+        write_bytes(&dir.join("1795325701-Auto"), &valid_slot(b"tutorial"));
+
+        let note = backup_named_blocker(&save, &recoverable_saves(&save))
+            .expect("the older copy must not hide the newer backup");
+        assert!(note.contains("1795325701-Auto"), "{note}");
+        assert!(note.contains("1795393583"), "{note}");
         let _ = std::fs::remove_dir_all(root);
     }
 

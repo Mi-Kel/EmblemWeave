@@ -58,6 +58,47 @@ class PackageLinuxTests(unittest.TestCase):
             self.assertTrue(all(not n.startswith("/") for n in names), names)
             self.assertTrue(modes["EmblemWeave-v9.9.9-linux-x64/EmblemWeave"] & 0o111)
 
+    def test_launcher_only_archive_says_the_engine_is_missing(self):
+        """CI on Linux cannot build the Windows engine; that package must say so."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            launcher = base / "EmblemWeave"
+            launcher.write_bytes(b"\x7fELF" + b"\0" * 60)
+            out = base / "out"
+            sums = out / "SHA256SUMS"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--version",
+                    "9.9.9",
+                    "--launcher",
+                    str(launcher),
+                    "--out-dir",
+                    str(out),
+                    "--sums",
+                    str(sums),
+                ],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            archive = out / "EmblemWeave-v9.9.9-linux-x64.tar.gz"
+            with tarfile.open(archive) as tar:
+                names = tar.getnames()
+                readme = tar.extractfile("EmblemWeave-v9.9.9-linux-x64/README-LINUX.txt").read().decode()
+            self.assertIn("EmblemWeave-v9.9.9-linux-x64/EmblemWeave", names)
+            self.assertFalse(any("fefw.exe" in n for n in names), names)
+            self.assertIn("The Windows engine is not in this archive", readme)
+            # The checksum file must name the artefact and its real digest.
+            digest, name = sums.read_text(encoding="utf-8").split()
+            self.assertEqual(name, archive.name)
+            import hashlib
+
+            self.assertEqual(digest, hashlib.sha256(archive.read_bytes()).hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()

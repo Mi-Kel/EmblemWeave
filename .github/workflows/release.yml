@@ -162,8 +162,43 @@ jobs:
           if-no-files-found: error
           path: dist/*.tar.gz
 
+  linux-launcher:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the launcher's desktop link dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxi-dev libxrandr-dev libegl1-mesa-dev \
+            wayland-protocols libvulkan-dev
+      - name: Build the release launcher
+        run: cargo build -p emblemweave --release --locked --target x86_64-unknown-linux-gnu
+      - name: Package and verify the Linux archive
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          # No --engine: CI on Linux cannot build the Windows engine. The archive
+          # is launcher-only and its README says so; release notes label it
+          # experimental rather than playable on its own.
+          python3 tools/package_linux.py \
+            --version "$VERSION" \
+            --launcher target/x86_64-unknown-linux-gnu/release/EmblemWeave \
+            --out-dir dist/linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-launcher
+          if-no-files-found: error
+          path: dist/linux/*.tar.gz
+
   publish:
-    needs: [prepare, windows, linux-translator, runtime-gate]
+    needs: [prepare, windows, linux-translator, linux-launcher, runtime-gate]
     runs-on: ubuntu-latest
     outputs:
       dry_run: ${{ needs.prepare.outputs.dry_run }}
@@ -202,9 +237,14 @@ jobs:
             --archive "dist/EmblemWeave-v${VERSION}-windows-x64.zip" \
             --manifest dist/release-manifest.json
           python tools/verify_archive.py "dist/EmblemWeave-v${VERSION}-shader-translator-linux-x64.tar.gz" --require linux-x64/spirv_harness
+          python tools/verify_archive.py "dist/EmblemWeave-v${VERSION}-linux-x64.tar.gz" \
+            --require "EmblemWeave-v${VERSION}-linux-x64/EmblemWeave" \
+            --require "EmblemWeave-v${VERSION}-linux-x64/README-LINUX.txt" \
+            --require "EmblemWeave-v${VERSION}-linux-x64/LICENSE"
           (cd dist && python ../tools/release_sums.py finalize \
             --sums SHA256SUMS \
             --artifact "EmblemWeave-v${VERSION}-windows-x64.zip" \
+            --artifact "EmblemWeave-v${VERSION}-linux-x64.tar.gz" \
             --artifact "EmblemWeave-v${VERSION}-shader-translator-linux-x64.tar.gz" \
             --artifact release-manifest.json)
           cat dist/SHA256SUMS
@@ -218,6 +258,7 @@ jobs:
             --changelog "docs/changelog/$VERSION.md" \
             --zip "dist/EmblemWeave-v${VERSION}-windows-x64.zip" \
             --tar "dist/EmblemWeave-v${VERSION}-shader-translator-linux-x64.tar.gz" \
+            --linux "dist/EmblemWeave-v${VERSION}-linux-x64.tar.gz" \
             --out "dist/release-notes-$VERSION.md"
       - name: Publish the release
         if: needs.prepare.outputs.dry_run != 'true'

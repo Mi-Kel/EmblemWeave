@@ -1,8 +1,9 @@
 # Linux, SteamOS and the Steam Deck
 
-**Status: not supported.** There is no Linux build of the engine and none is advertised. This page is the plan,
-with the parts that have already been built and run marked, so that "native Linux support" is a thing somebody
-finishes rather than a sentence in a README.
+**Status: native launcher, experimental; no native engine.** EmblemWeave builds and runs as a native Linux
+launcher and starts the Windows engine through Proton, `umu-run` or Wine. The engine is not ported, Steam Deck
+hardware has not been tested by the project, and the Linux archive is labelled experimental wherever it is offered.
+This page separates what has been built and run from what is still planned.
 
 > **The native Linux launcher is on `main`.** `apps/emblemweave/src/linux.rs` starts the existing Windows engine
 > through Proton, `umu-run` or Wine, and can add `fefw.exe` to Steam for Desktop Mode and Game Mode. The launcher
@@ -21,10 +22,13 @@ finishes rather than a sentence in a README.
 These are not plans: each was built or run on this machine while writing the page, and the command is here so it
 can be repeated.
 
-1. **The launcher compiles for Linux.** `cargo check -p emblemweave --target x86_64-unknown-linux-gnu` exits 0
-   after adding the Linux target (`rustup target add x86_64-unknown-linux-gnu`). Everything the launcher draws is
-   `eframe`/`egui`, which is portable; the Windows-only pieces are behind `cfg` and behind `src/platform.rs`
-   ([PLATFORMS.md](PLATFORMS.md) is the audit).
+1. **The launcher builds and runs for Linux.**
+   `cargo build -p emblemweave --release --locked --target x86_64-unknown-linux-gnu` produces a 29 MB
+   `ELF 64-bit LSB pie executable` that links only `libc`, `libm` and `libgcc_s`: X11, Wayland and the XDG portal
+   are opened at runtime, so the binary does not pin a desktop toolkit. On Ubuntu 26.04 under WSLg it opens a
+   1440x900 window, writes `data/config.json` with 24 keys on a normal close, and exits 0.
+   `python3 -m unittest tools.tests.test_package_linux` passes, and `tools/package_linux.py` produces a tar.gz that
+   `tools/verify_archive.py` accepts. The release workflow builds the same thing on `ubuntu-latest`.
 2. **The shader translator builds and runs for Linux.**
    `dotnet publish engine/fefw-recomp/tools/shaders/harness/SpirvHarness.csproj -c Release -r linux-x64
    --self-contained true -p:PublishSingleFile=true` produces a 78 MB self-contained ELF binary; run under WSL

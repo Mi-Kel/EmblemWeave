@@ -23,14 +23,18 @@ Linux host, and a tar.gz is the format the project can build reproducibly today.
 
 `--engine` is the engine checkout that holds
 `game-build/fefw/build/release/fefw.exe`; normally that is copied from a Windows
-machine (or a future Windows CI build artifact). The command refuses to make a
-package without it rather than shipping a launcher that cannot play.
+machine (or a future Windows CI build artifact). Without `--engine` the archive
+is a launcher-only package: it carries the Linux launcher and says in its README
+that the Windows engine has to be built separately, because CI on Linux cannot
+compile it. That package is honest about what it is and is labelled
+*experimental*; it is not a playable install on its own.
 """
 
 from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import io
 import os
 import shutil
@@ -50,7 +54,7 @@ README = """EmblemWeave {version} for Linux and Steam Deck
 This is the native Linux launcher. The game engine is the Windows build and is
 started through Proton (preferred), umu-run or Wine. Windows remains the
 reference platform; this archive is the Linux Milestone A deliverable.
-
+{engine_note}
 Requirements
 ------------
 * x86-64 Linux with a Vulkan 1.3 driver (Mesa RADV, NVIDIA or Intel).
@@ -132,6 +136,11 @@ def pack(stage: Path, version: str, out: Path) -> None:
             info.uid = info.gid = 0
             info.uname = info.gname = "root"
             info.mtime = epoch
+            # The archive's modes must not depend on the filesystem that built
+            # it: a Windows NTFS copy reports 0o666, and the launcher then
+            # extracts without its executable bit.
+            if rel == "EmblemWeave":
+                info.mode = 0o755
             if info.isfile():
                 with path.open("rb") as handle:
                     tar.addfile(info, handle)
@@ -147,8 +156,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--launcher", required=True, type=Path, help="native Linux EmblemWeave ELF")
-    parser.add_argument("--engine", required=True, type=Path, help="engine checkout with a built fefw.exe")
+    parser.add_argument(
+        "--engine",
+        type=Path,
+        help="engine checkout with a built fefw.exe; without it the archive is launcher-only and says so",
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("target/pkg-linux"))
+    parser.add_argument(
+        "--sums",
+        type=Path,
+        help="write a SHA256SUMS file for the archive here (the release workflow sums all assets at the end instead)",
+    )
     parser.add_argument("--translator", type=Path, help="optional tools/shaders/prebuilt/win-x64 folder")
     parser.add_argument(
         "--include-caches",
@@ -159,12 +177,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     launcher = args.launcher.resolve()
-    engine = args.engine.resolve()
-    exe = engine / "game-build" / "fefw" / "build" / "release" / "fefw.exe"
+    engine = args.engine.resolve() if args.engine else None
+    exe = engine / "game-build" / "fefw" / "build" / "release" / "fefw.exe" if engine else None
     if not launcher.is_file():
         fail(f"the Linux launcher was not found at {launcher}; build it with `cargo build -p emblemweave --release --target x86_64-unknown-linux-gnu`")
-    if not exe.is_file():
-        fail(f"no built engine at {exe}. Build the game on Windows and copy the engine checkout, or pass the engine folder that holds it")
+    if exe is not None and not exe.is_file():
+        fail(f"no built engine at {exe}. Build the game on Windows and copy the engine checkout, or omit --engine for a launcher-only package")
     if launcher.read_bytes()[:4] != b"\x7fELF":
         fail(f"{launcher} is not an ELF executable; the launcher must be built for Linux")
 
@@ -177,30 +195,41 @@ def main(argv: list[str] | None = None) -> int:
 
     stage_file(launcher, stage / "EmblemWeave", 0o755)
 
-    # The engine binary, its DLLs and the game's fonts. Build directories,
-    # .lib/.pdb files and the player's own pipeline cache are not release files.
-    release = exe.parent
-    for item in sorted(release.iterdir()):
-        if item.is_file() and (
-            item.name.lower() == "fefw.exe" or item.suffix.lower() in (".dll", ".json")
-        ):
-            stage_file(item, stage / "engine" / "fefw-recomp" / "game-build" / "fefw" / "build" / "release" / item.name)
-    copy_tree(
-        release / "fonts",
-        stage / "engine" / "fefw-recomp" / "game-build" / "fefw" / "build" / "release" / "fonts",
+    engine_note = (
+        "The Windows engine is not in this archive. It cannot be compiled on\n"
+        "Linux, so build it on a Windows machine with `Build the game`, then copy\n"
+        "engine/fefw-recomp/game-build/fefw/build/release from that machine into\n"
+        "the same path inside this folder. Until then Play reports that the game is\n"
+        "not built. Releases that do carry the engine are named the same way and\n"
+        "contain that folder already.\n"
     )
 
-    # Shader caches are optional: a full Windows build's spirv folder can be
-    # well over a gigabyte, and the runtime rebuilds what it needs. ReShade
-    # presets are small and are part of the launcher's Graphics page.
-    if args.include_caches:
-        for rel in ("work/shaders/spirv", "work/bc7_cache"):
-            copy_tree(engine / rel, stage / "engine" / "fefw-recomp" / rel)
-    copy_tree(engine / "reshade", stage / "engine" / "fefw-recomp" / "reshade")
-    for rel in ("runtime/docs/CONFIG.md", "runtime/third_party/renhdrum/renhdrum.dll"):
-        src = engine / rel
-        if src.is_file():
-            stage_file(src, stage / "engine" / "fefw-recomp" / rel)
+    if engine is not None:
+        engine_note = ""
+        # The engine binary, its DLLs and the game's fonts. Build directories,
+        # .lib/.pdb files and the player's own pipeline cache are not release files.
+        release = exe.parent
+        for item in sorted(release.iterdir()):
+            if item.is_file() and (
+                item.name.lower() == "fefw.exe" or item.suffix.lower() in (".dll", ".json")
+            ):
+                stage_file(item, stage / "engine" / "fefw-recomp" / "game-build" / "fefw" / "build" / "release" / item.name)
+        copy_tree(
+            release / "fonts",
+            stage / "engine" / "fefw-recomp" / "game-build" / "fefw" / "build" / "release" / "fonts",
+        )
+
+        # Shader caches are optional: a full Windows build's spirv folder can be
+        # well over a gigabyte, and the runtime rebuilds what it needs. ReShade
+        # presets are small and are part of the launcher's Graphics page.
+        if args.include_caches:
+            for rel in ("work/shaders/spirv", "work/bc7_cache"):
+                copy_tree(engine / rel, stage / "engine" / "fefw-recomp" / rel)
+        copy_tree(engine / "reshade", stage / "engine" / "fefw-recomp" / "reshade")
+        for rel in ("runtime/docs/CONFIG.md", "runtime/third_party/renhdrum/renhdrum.dll"):
+            src = engine / rel
+            if src.is_file():
+                stage_file(src, stage / "engine" / "fefw-recomp" / rel)
 
     if args.translator:
         copy_tree(args.translator.resolve(), stage / "engine" / "fefw-recomp" / "tools" / "shaders" / "prebuilt" / "win-x64")
@@ -211,7 +240,9 @@ def main(argv: list[str] | None = None) -> int:
     license_file = ROOT / "LICENSE"
     if license_file.is_file():
         stage_file(license_file, stage / "LICENSE")
-    (stage / "README-LINUX.txt").write_text(README.format(version=args.version), encoding="utf-8")
+    (stage / "README-LINUX.txt").write_text(
+        README.format(version=args.version, engine_note=engine_note), encoding="utf-8"
+    )
 
     if args.stage_only:
         print(stage)
@@ -219,22 +250,25 @@ def main(argv: list[str] | None = None) -> int:
 
     archive = out_dir / f"EmblemWeave-v{args.version}-linux-x64.tar.gz"
     pack(stage, args.version, archive)
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(VERIFY),
-            str(archive),
-            "--require",
-            f"EmblemWeave-v{args.version}-linux-x64/EmblemWeave",
-            "--require",
-            f"EmblemWeave-v{args.version}-linux-x64/engine/fefw-recomp/game-build/fefw/build/release/fefw.exe",
-            "--require",
-            f"EmblemWeave-v{args.version}-linux-x64/README-LINUX.txt",
-        ],
-        check=False,
-    )
+    top = f"EmblemWeave-v{args.version}-linux-x64"
+    required = [f"{top}/EmblemWeave", f"{top}/README-LINUX.txt", f"{top}/LICENSE"]
+    if engine is not None:
+        required.append(f"{top}/engine/fefw-recomp/game-build/fefw/build/release/fefw.exe")
+    command = [sys.executable, str(VERIFY), str(archive)]
+    for name in required:
+        command += ["--require", name]
+    result = subprocess.run(command, check=False)
     if result.returncode != 0:
         fail(f"archive verification failed for {archive}")
+
+    # A standalone build still needs a checksum a user can check by hand. The
+    # release workflow sums every asset at the end instead, so it does not pass
+    # this flag: two SHA256SUMS files merged into one folder would collide.
+    if args.sums:
+        args.sums.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        args.sums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+        print(args.sums)
     print(archive)
     return 0
 

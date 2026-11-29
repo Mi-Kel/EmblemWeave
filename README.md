@@ -31,6 +31,7 @@
   <a href="https://github.com/XiONDiGiTaL/EmblemWeave/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/XiONDiGiTaL/EmblemWeave/total?label=downloads&color=3F80FF"></a>
   <img alt="Status: playable" src="https://img.shields.io/badge/status-playable-2EA043">
   <img alt="Platform: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-121923">
+  <img alt="Platform: Linux x64 (experimental)" src="https://img.shields.io/badge/platform-Linux%20x64%20(experimental)-121923">
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-C9A227">
   <img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-252F3E">
   <img alt="Development: AI-assisted" src="https://img.shields.io/badge/development-AI--assisted-8957E5">
@@ -49,8 +50,10 @@ game code, no assets and no keys, and it only ever reads your files.
 
 > **Current release: 0.1.43.** The 0.1.43 package is the current public download. The
 > [0.1.43 changelog](docs/changelog/0.1.43.md) covers Windows SDK 10.0.19041 builds, the Obelisk
-> Chamber stall, and the 0.2.12-0.2.13 engine work. Linux and Steam Deck remain source-build work
-> and are not advertised as downloadable releases. Field limitations from 0.1.42 for #37, #41,
+> Chamber stall, and the 0.2.12-0.2.13 engine work. The launcher also builds and runs natively on
+> Linux and starts the Windows engine through Proton; that path is **experimental**, its package is
+> a launcher rather than a native engine, and Steam Deck has not been tested by the project. Read
+> [docs/LINUX.md](docs/LINUX.md) before using it. Field limitations from 0.1.42 for #37, #41,
 > #75, #77, #78 and #79 remain documented in the changelog, and the #117 replay chapter-select
 > back-out is still untested. The release material, including the
 > [issue map](docs/release/0.1.43/ISSUE_MAP.md) and [publication checklist](docs/release/0.1.43/PUBLICATION_CHECKLIST.md),

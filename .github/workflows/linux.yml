@@ -1,8 +1,9 @@
 name: Linux launcher and platform layer
 
-# Milestone A's build checks. This does not publish anything and does not claim
-# a Steam Deck run: it compiles the native launcher, runs its tests, builds the
-# POSIX platform self-test, and exercises the Linux packaging tool.
+# The Linux build checks: the native launcher, its test suite, the POSIX
+# platform self-test, the packaging tool, and a release ELF that is packaged and
+# verified the same way the release workflow does it. This workflow publishes
+# nothing; `release.yml` owns the assets.
 on:
   push:
   pull_request:
@@ -17,11 +18,19 @@ concurrency:
 
 jobs:
   launcher:
-    name: Native launcher tests
+    name: Native launcher build and tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      # Two tests compare the embedded Trinity manifests with Trinity/shared, at
+      # the commit the embedded copies were synced from. Same pin as
+      # launcher-rust-tests.yml so both platforms check the same thing.
+      - uses: actions/checkout@v4
+        with:
+          repository: XiONDiGiTaL/Trinity
+          ref: aa1f627104e7dd0cc317d31154b3e407006ec40c
+          path: Trinity
       - uses: dtolnay/rust-toolchain@stable
       - name: Install the launcher's desktop link dependencies
         run: |
@@ -32,7 +41,38 @@ jobs:
       - name: cargo test -p emblemweave
         env:
           RUST_BACKTRACE: 1
+          TRINITY_ROOT: ${{ github.workspace }}/Trinity
         run: cargo test -p emblemweave --locked
+      - name: Build the release launcher
+        run: cargo build -p emblemweave --release --locked --target x86_64-unknown-linux-gnu
+      - name: Check the ELF is native and self-describing
+        run: |
+          set -euo pipefail
+          bin=target/x86_64-unknown-linux-gnu/release/EmblemWeave
+          file "$bin"
+          # A native Linux binary, not a Windows one under a wrapper.
+          readelf -h "$bin" | grep -q 'ELF 64-bit'
+          test -x "$bin"
+          # Nothing may be linked that a stock desktop does not ship.
+          if ldd "$bin" | grep 'not found'; then
+            echo "the release launcher has unresolved shared libraries"
+            exit 1
+          fi
+      - name: Package the launcher and verify the archive
+        run: |
+          set -euo pipefail
+          python3 tools/package_linux.py \
+            --version "$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)" \
+            --launcher target/x86_64-unknown-linux-gnu/release/EmblemWeave \
+            --out-dir target/pkg-linux \
+            --sums target/pkg-linux/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-launcher
+          if-no-files-found: error
+          path: |
+            target/pkg-linux/*.tar.gz
+            target/pkg-linux/SHA256SUMS
 
   platform:
     name: POSIX platform self-test
@@ -61,5 +101,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Package and verify a synthetic Linux archive
+      - name: Package and verify synthetic Linux archives
         run: python3 -m unittest tools.tests.test_package_linux -v

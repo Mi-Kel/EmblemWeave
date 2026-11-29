@@ -115,7 +115,10 @@ that has to agree between the two.
 * Verified here: the packaged translator builds for Linux (`dotnet publish -r linux-x64`) as an ELF binary and
   runs under WSL Ubuntu 26.04 (`spirv_harness --help`prints its usage), and the release zip extracts under Linux
   with both `unzip` and Python's `zipfile` with every nested path intact (see [PACKAGE.md](PACKAGE.md)).
-* Not verified: the launcher running on Linux (no window toolkit test yet, and Game Setup's build path is
-  refused by design), the engine on Linux (it does not build), SteamOS and Steam Deck, and any Vulkan
-  presentation outside Windows.
+* Verified since: the release launcher builds natively on Ubuntu 26.04 and runs (a 1440x900 window, a normal
+  close, and `data/config.json` written); the Linux archive is packaged, checksum-verified, reproducibly built and
+  re-run from a fresh extraction. The Play path starts the Windows engine through Proton; the *engine* still does
+  not build for Linux.
+* Not verified: the engine on Linux (it does not build), a Proton session on a real Steam installation, SteamOS
+  and Steam Deck, and any Vulkan presentation outside Windows.
 * Not claimed: native Linux support. [LINUX.md](LINUX.md) is a plan with verified pieces in it, not a release.

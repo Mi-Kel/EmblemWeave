@@ -115,7 +115,47 @@ The launch test opened the first window only; it did not click through the UI. O
 **refuses Build the game** by design: the engine build path does not exist yet. That refusal is the correct current
 behaviour, not a bug to work around.
 
-## 5. Proton compatibility mode
+## 5. Release archive: build, package, verify
+
+The release build is the same command at `--release`; packaging is one script. Verified on Ubuntu 26.04
+(rustc 1.100.1, clang 21.1.8, CMake 4.2.3, Ninja 1.13.2):
+
+```bash
+cargo build -p emblemweave --release --locked --target x86_64-unknown-linux-gnu
+file target/x86_64-unknown-linux-gnu/release/EmblemWeave
+# ELF 64-bit LSB pie executable, x86-64 ... dynamically linked
+python3 tools/package_linux.py \
+  --version 0.1.43 \
+  --launcher target/x86_64-unknown-linux-gnu/release/EmblemWeave \
+  --engine /path/to/engine/fefw-recomp \
+  --out-dir target/pkg-linux \
+  --sums target/pkg-linux/SHA256SUMS
+(cd target/pkg-linux && sha256sum -c SHA256SUMS)
+```
+
+`--engine` is optional. Without it the archive is launcher-only, its README says the Windows engine has to be built
+on Windows, and CI uses that form because no Linux runner can compile the engine. The archive always carries the
+native launcher, `LICENSE`, `README-LINUX.txt`, the docs and the upscaler presets.
+
+Verified for 0.1.43: 141 files in 23 folders, 110 MB; `ldd` lists only `libc`, `libm` and `libgcc_s` with no
+unresolved entries; the launcher extracts with mode `0755`; two independent runs produced the identical SHA-256
+`d22ee410ba37131f0533d09bc054a28093eef3ebf1f3162d6dc7d0ae088fd8b9`, because the tar is written with a fixed
+`SOURCE_DATE_EPOCH`. Packaging on a Windows filesystem is not equivalent: NTFS reports `0666` for the launcher and
+the archive loses its executable bit, which is why `pack()` sets that entry's mode explicitly.
+
+Test the archive from a fresh extraction, never from the build folder:
+
+```bash
+mkdir -p ~/fresh && tar -xzf EmblemWeave-v0.1.43-linux-x64.tar.gz -C ~/fresh
+~/fresh/EmblemWeave-v0.1.43-linux-x64/EmblemWeave
+```
+
+A fresh extraction adopts portable mode on first run: it writes `portable.txt` and keeps `data/` (config, logs,
+saves) beside the launcher, so the folder can be moved as one piece. A normal window close exits 0 and leaves
+`data/config.json` behind; the extracted copy also writes `data/engine.txt` naming the bundled engine folder, which
+is how Play finds it without a build step.
+
+## 6. Proton compatibility mode
 
 The native Linux launcher now starts `fefw.exe` itself through the first runner it finds: Steam's Proton
 (Experimental, else the newest numbered Proton), then `umu-run`, then `wine`. The run configuration is written
@@ -148,7 +188,7 @@ Notes:
   EmblemWeave's Vulkan renderer.
 * This path has **not** been verified in this workstream. See the test matrix.
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
@@ -159,7 +199,7 @@ Notes:
 | Proton prefix hangs | Expected outside Steam; use a real Steam installation |
 | CMake picks up Windows flags | You are on the full runtime path; the Linux prototype builds only the platform layer today |
 
-## 7. What is deliberately not here
+## 8. What is deliberately not here
 
 No Proton fork, no bundled Wine, no DXVK/VKD3D dependency, no second engine, no launch script that hides a failure.
 The prototype is the platform layer, its test, the probe, and the launcher compile; everything else is in

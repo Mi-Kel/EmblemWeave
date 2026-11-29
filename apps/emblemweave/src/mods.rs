@@ -1177,13 +1177,18 @@ fn settings_files(folder: &Path) -> Vec<String> {
             files.push(e.file_name().to_string_lossy().into_owned());
         }
     }
-    files
+    let mut files: Vec<String> = files
         .into_iter()
         .filter(|rel| {
             let lower = rel.to_lowercase();
             !lower.starts_with("romfs/") && !lower.starts_with("src/") && is_settings(rel)
         })
-        .collect()
+        .collect();
+    // `read_dir` order is filesystem-defined: NTFS and ext4 list the same
+    // folder differently, and the update report and the settings list would
+    // then name a mod's files in a different order on each platform.
+    files.sort();
+    files
 }
 
 fn sha256_file(path: &Path) -> Option<String> {

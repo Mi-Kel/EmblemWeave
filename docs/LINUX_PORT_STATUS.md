@@ -1,7 +1,7 @@
 # Linux and Steam Deck port status
 
-**Branch:** `linux/steam-deck` (isolated worktree, not merged)
-**Last updated:** 2026-11-25
+**Branch:** `main` (integrated from `linux/steam-deck`)
+**Last updated:** 2026-11-29 (native release build, archive and desktop run verified)
 **Windows status:** unchanged production target; this branch does not alter the
 Windows launch command line.
 
@@ -15,17 +15,18 @@ compilation and unit tests; it is not a runtime verification.
 
 | Area | Status | Evidence |
 |---|---|---|
-| Native Linux launcher build | Build verified | `cargo check -p emblemweave --target x86_64-unknown-linux-gnu` exits 0 under WSL Ubuntu (rustc 1.100.0) |
-| Linux runner tests | Build verified | `cargo test -p emblemweave --target x86_64-unknown-linux-gnu --bin EmblemWeave` — 438 passed, 0 failed, 7 ignored |
+| Native Linux launcher build | Release verified | `cargo build -p emblemweave --release --locked --target x86_64-unknown-linux-gnu` on Ubuntu 26.04, rustc 1.100.1: 29 MB `ELF 64-bit LSB pie`, links only `libc`/`libm`/`libgcc_s` |
+| Linux launcher tests | Release verified | `cargo test -p emblemweave --locked --target x86_64-unknown-linux-gnu`: 605 passed, 0 failed, 10 ignored |
 | Proton discovery and launch | Implemented | `apps/emblemweave/src/linux.rs`: Steam libraries, Proton Experimental/newest, Steam Linux Runtime entry point, `STEAM_COMPAT_*` |
 | umu-run / Wine fallback | Implemented | same module; `GAMEID=0` for umu-run |
 | Linux run configuration | Implemented | `ensure_run_config` / `rewrite_ini_paths`; host paths written as `Z:` for the Windows runtime |
 | Add to Steam | Implemented | binary `shortcuts.vdf` parser/writer, backup, atomic replace, all signed-in accounts, Steam restart |
 | Steam Deck Game Mode path | Implemented, not verified | shortcut targets `fefw.exe`; Steam supplies Proton; no Deck hardware run |
-| Linux `.tar.gz` packaging | Build verified | synthetic archive test passes; a real 188-file archive built from the local engine and passed `tools/verify_archive.py` |
-| Linux CI job | Implemented | `.github/workflows/linux.yml` (launcher tests, POSIX self-test, archive checks) |
+| Linux `.tar.gz` packaging | Release verified | 141 files in 23 folders, 110 MB, `verify_archive.py` clean, `sha256sum -c` OK, two runs gave one digest |
+| Linux launcher on a desktop | Runtime verified (WSLg) | 1440x900 window, `WM_DELETE_WINDOW` close exits 0, `data/config.json` with 24 keys |
+| Linux CI job | Builds and packages | `.github/workflows/linux.yml` builds the release ELF, packages it and uploads the archive; `release.yml` adds it to the release assets and `SHA256SUMS` |
 | Native Linux engine (Milestone B) | Not implemented | POSIX platform layer exists and self-tests; full `nxrt`/graphics/lifted code still Windows-only |
-| Linux desktop gameplay | Not verified | No Linux desktop with Steam/Proton was used in this session |
+| Linux desktop gameplay | Not verified | No Steam installation with Proton and a game dump was used; WSLg has no GPU and no Proton |
 | Steam Deck gameplay | Not verified | No Deck hardware was available |
 
 ## Milestone A — native launcher with Proton compatibility
@@ -154,6 +155,51 @@ Not started in this branch. Existing evidence from the earlier audit:
 The next engine task is to move the remaining thread, synchronisation, memory,
 file and time call sites onto `nxrt::platform`, then attempt a full `nxrt`
 compile on Linux before touching the recompiler or audio.
+
+## Integration onto `main` — 2026-11-29
+
+The launcher half of this workstream is no longer a branch experiment. `linux.rs`, the `engine.rs` Linux launch
+path, the Overview integration, `tools/package_linux.py` and the Linux workflow were applied onto `main`; the
+stalled engine-side commits stayed on `linux/steam-deck`, because a half-ported `nxrt` is not something `main`
+should carry.
+
+| Check | Command | Result |
+|---|---|---|
+| Windows suite, after the merge | `cargo test -p emblemweave` (windows) | 614 passed, 0 failed, 22 ignored |
+| Release launcher, Linux | `cargo build -p emblemweave --release --locked --target x86_64-unknown-linux-gnu` | 3m58s, 29 MB ELF |
+| Shared library closure | `ldd target/.../release/EmblemWeave` | `libc`, `libm`, `libgcc_s`; no unresolved entry |
+| Packaging tests | `python3 -m unittest tools.tests.test_package_linux` | 2 passed (engine and launcher-only forms) |
+| Archive | `tools/package_linux.py --engine …` | 141 files / 23 folders / 110 MB, `verify_archive.py` clean |
+| Checksums | `sha256sum -c SHA256SUMS` | OK |
+| Reproducibility | two independent packages | identical digest `d22ee410…` |
+| Fresh extraction | untar into a new folder, run it there | window opened, `data/engine.txt` found the bundled engine |
+| Shutdown | ICCCM `WM_DELETE_WINDOW` | exit 0; no abort |
+| Persistence | after that close | `data/config.json`, valid JSON, 24 keys |
+
+The Linux suite also found a real portability bug: `settings_files` walked a folder with `read_dir` and kept the
+filesystem's order, so a mod update named the same two changed files in the opposite order on ext4 and on NTFS.
+It now sorts. The failing test is the regression test; the Windows suite stayed at 614 passed, 0 failed.
+
+Two findings from those runs are worth keeping:
+
+* Building the archive on a Windows filesystem loses the launcher's executable bit, because NTFS reports mode
+  `0666`. `pack()` now sets that entry's mode explicitly, so the archive is correct wherever it is built.
+* `xdotool windowclose` destroys the X window and winit 0.30.13 then panics on `TranslateCoordinates`; the ICCCM
+  client message a desktop sends exits cleanly. The abort was the test harness, not the launcher.
+
+### Distribution format
+
+`tar.gz` is the chosen format. It preserves POSIX modes, needs nothing beyond the distribution's libraries, works
+from any writable folder, and matches the Windows zip's unpack-and-run model. The alternatives were evaluated and
+rejected for now:
+
+* **AppImage** would add a FUSE runtime dependency and a per-launch extraction step, and it still cannot supply the
+  engine, because the engine is the Windows build started by Steam's Proton, which lives outside the image.
+* **Flatpak** is the strongest sandbox and the worst fit: the launcher must read a dump anywhere on disk, create a
+  Proton prefix, and write Steam's `shortcuts.vdf` under `~/.local/share/Steam`. Inside the sandbox that needs broad
+  filesystem overrides, and it needs a shared-module runtime build the project does not produce.
+* **`.deb`/`.rpm`** would suit a prebuilt engine; today the payload is a launcher plus an engine the player builds,
+  and a system package fights the portable first-run behaviour.
 
 ## Blockers requiring intervention
 

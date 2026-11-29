@@ -26,6 +26,11 @@ def main():
     ap.add_argument('--changelog', required=True)
     ap.add_argument('--zip', required=True)
     ap.add_argument('--tar', default='')
+    ap.add_argument(
+        '--linux',
+        default='',
+        help='the Linux launcher archive, when this release ships one',
+    )
     ap.add_argument('--out', required=True)
     args = ap.parse_args()
     version = args.version.lstrip('v')
@@ -65,6 +70,23 @@ def main():
             f'`sha256` of `{Path(args.tar).name}` (the shader translator for Linux, not needed on Windows): `{tar_sha}`',
             '',
             'The Linux tarball is built by CI on Linux, so its executable bit is recorded. Extract it in `engine/fefw-recomp/tools/shaders/prebuilt/` and run `./linux-x64/spirv_harness`.',
+        ]
+    if args.linux:
+        linux_name = Path(args.linux).name
+        text += [
+            '',
+            '## Linux (experimental)',
+            '',
+            f'`sha256` of `{linux_name}`: `{sha256(args.linux)}`',
+            '',
+            f'1. Download **{linux_name}** and extract it anywhere you can write.',
+            '2. Run `./EmblemWeave`.',
+            '3. On **Game Setup**, choose your dump. Play starts the Windows engine through Proton; install Proton',
+            '   Experimental through Steam, or `umu-launcher`, or Wine.',
+            '',
+            'This package is a native Linux launcher, not a native engine: the engine it starts is the Windows build.',
+            'Read `README-LINUX.txt` in the archive before reporting a problem. Steam Deck hardware has not been',
+            'tested by the project, so Deck support is not claimed. See [docs/LINUX.md](docs/LINUX.md).',
         ]
     text += ['', body, '']
     Path(args.out).write_text('\n'.join(text), encoding='utf-8')

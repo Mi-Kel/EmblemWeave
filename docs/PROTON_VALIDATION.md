@@ -48,7 +48,10 @@ folder — the archives ship `docs/` but not `tools/`:
 ```
 
 The second command prints where its scratch install and report live, then opens
-the launcher. In the window:
+the launcher. If another EmblemWeave launcher is already open it stops first
+and names it: the two would share the Proton prefix and the engine's cache
+folders, so a failure could belong to either run. Close it and start again — no
+report is written when it refuses. In the window:
 
 1. **Game Setup** — choose the folder holding `exefs/`, `romfs/` and
    `control.nacp`.

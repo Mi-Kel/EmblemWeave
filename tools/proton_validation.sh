@@ -50,6 +50,7 @@ OUT=''
 POSITIONAL=''
 
 die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
+warn() { printf '%s: %s\n' "$PROG" "$*" >&2; }
 say() { printf '%s\n' "$*"; }
 blank() { printf '\n'; }
 rule() { printf '%s\n' '------------------------------------------------------------------------'; }
@@ -187,6 +188,27 @@ find_protons() {
     done
 }
 
+# A launcher that is already open: its pid, the name the kernel has for it, and its image. The harness starts its own copy with
+# its own data folder, but a second instance would still share the Proton prefix and the engine's cache folders, so a failure
+# could belong to either run. Matches the Linux binary and the Windows one (under Proton the image is EmblemWeave.exe). Never
+# matches this script: its comm is bash, and $$ and $PPID are skipped.
+running_launchers() {
+    local d pid name exe
+    for d in /proc/[0-9]*; do
+        [ -d "$d" ] || continue
+        pid=${d#/proc/}
+        case "$pid" in "$$"|"$PPID") continue ;; esac
+        name=$(cat "$d/comm" 2>/dev/null) || continue
+        exe=$(readlink "$d/exe" 2>/dev/null)
+        case "$name" in
+            EmblemWeave|EmblemWeave.exe) printf '%s\t%s\t%s\n' "$pid" "$name" "$exe"; continue ;;
+        esac
+        case "${exe##*/}" in
+            EmblemWeave|EmblemWeave.exe) printf '%s\t%s\t%s\n' "$pid" "${exe##*/}" "$exe" ;;
+        esac
+    done
+}
+
 find_umu() {
     local c
     for c in "$(command -v umu-run 2>/dev/null)" "$HOME/.local/share/umu/umu-run" /usr/bin/umu-run; do
@@ -298,6 +320,18 @@ preflight() {
     else
         say "  ! no engine/fefw-recomp with game-build in $INSTALL"
         problems=$((problems + 1))
+    fi
+
+    say "running"
+    local running
+    running=$(running_launchers)
+    if [ -n "$running" ]; then
+        while IFS=$'\t' read -r pid name exe; do
+            say "  already open: pid $pid ($name) $exe"
+        done <<<"$running"
+        say "  ! the harness starts its own copy only once that one is closed"
+    else
+        say "  no other EmblemWeave launcher"
     fi
 
     say "space"
@@ -619,6 +653,19 @@ case "$MODE" in
         collect "$target"
         ;;
     run)
+        # Refuse before anything is created or collected: with another launcher open, a failure in this run could just as
+        # easily belong to that one, and a report saying Play failed would be wrong.
+        running=$(running_launchers)
+        if [ -n "$running" ]; then
+            warn "an EmblemWeave launcher is already running:"
+            while IFS=$'\t' read -r pid name exe; do
+                printf '  pid %s  %s  %s\n' "$pid" "$name" "$exe" >&2
+            done <<<"$running"
+            warn "close it and run this again. The harness would start a second copy with its own data folder, but the two"
+            warn "would share the Proton prefix and the engine's cache folders, so a failure could belong to either one."
+            warn "nothing was started and no report was written."
+            exit 2
+        fi
         prepare_out
         preflight >"$OUT/env.txt" 2>&1
         pf=$?

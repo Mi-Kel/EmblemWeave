@@ -34,6 +34,7 @@ mod memory;
 mod mods;
 mod onboarding;
 mod trinity_bundle;
+mod trinity_update;
 mod pad;
 mod pages;
 mod patches;
@@ -219,6 +220,7 @@ pub struct App {
     pub saves_ui: pages::saves::Ui,
     pub trouble_ui: pages::troubleshoot::Ui,
     pub mods_ui: pages::mods::Ui,
+    pub trinity_ui: pages::trinity::Ui,
     pub cheats_ui: pages::cheats::Ui,
     /// The game's `[pad]` settings as the Controls page last read them.
     pub tuning: Option<pad::Tuning>,
@@ -401,6 +403,7 @@ impl App {
             saves_ui: Default::default(),
             trouble_ui: Default::default(),
             mods_ui: Default::default(),
+            trinity_ui: Default::default(),
             cheats_ui: Default::default(),
             tuning: None,
             frames: Default::default(),

@@ -81,19 +81,28 @@ fn version_text(tag: &str) -> String {
         .unwrap_or_else(|| tag.trim().to_string())
 }
 
-fn system_tool(name: &str) -> PathBuf {
-    let sys = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let p = sys.join("System32").join(name);
-    if p.is_file() {
-        p
-    } else {
-        PathBuf::from(name)
+pub(crate) fn system_tool(name: &str) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        // A Unix launcher must use its own curl/tar. Under WSL, `curl.exe`
+        // resolves to the Windows binary, which cannot write a `/tmp` path.
+        return PathBuf::from(name.trim_end_matches(".exe"));
+    }
+    #[cfg(windows)]
+    {
+        let sys = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let p = sys.join("System32").join(name);
+        if p.is_file() {
+            p
+        } else {
+            PathBuf::from(name)
+        }
     }
 }
 
-fn hidden(cmd: &mut Command) -> &mut Command {
+pub(crate) fn hidden(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -103,28 +112,62 @@ fn hidden(cmd: &mut Command) -> &mut Command {
 }
 
 /// `curl` with the launcher's user agent; the output is the response body.
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let out = hidden(Command::new(system_tool("curl.exe")).args([
-        "-sSfL",
+/// The HTTP status is read so a rate limit or an unavailable release can be
+/// named instead of being reported as a transport failure.
+pub(crate) fn fetch_bytes(url: &str, accept: &str) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(system_tool("curl.exe"));
+    command.args([
+        "-sS",
+        "-L",
         "--max-time",
         "120",
+        "--retry",
+        "2",
+        "--retry-delay",
+        "1",
         "-A",
         concat!("EmblemWeave/", env!("CARGO_PKG_VERSION")),
         "-H",
-        "Accept: application/vnd.github+json",
-        url,
-    ]))
-    .output()
-    .map_err(|e| format!("running curl: {e}"))?;
+    ]);
+    command.arg(format!("Accept: {accept}"));
+    command.args(["-w", "\n%{http_code}", url]);
+    let out = hidden(&mut command)
+        .output()
+        .map_err(|e| format!("running curl: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.contains("404") {
-            "no release was found for this repository".into()
-        } else {
-            format!("GitHub answered: {err}")
-        });
+        return Err(format!("the request failed: {err}"));
     }
-    Ok(out.stdout)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (body, status) = stdout
+        .rsplit_once('\n')
+        .and_then(|(body, code)| code.trim().parse::<u16>().ok().map(|code| (body, code)))
+        .unwrap_or((stdout.as_ref(), 0));
+    if (200..300).contains(&status) {
+        return Ok(body.as_bytes().to_vec());
+    }
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned));
+    Err(match status {
+        404 => "no release was found for this repository".into(),
+        403 | 429 => format!(
+            "GitHub refused the request (HTTP {status}): rate limit or access denied{}. Try again later.",
+            message
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default()
+        ),
+        _ => format!(
+            "GitHub answered HTTP {status}{}",
+            message
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default()
+        ),
+    })
+}
+
+fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    fetch_bytes(url, "application/vnd.github+json")
 }
 
 /// The newest published release.
@@ -136,7 +179,7 @@ pub fn latest() -> Result<Release, String> {
 }
 
 /// One attached file from a GitHub release object. A missing download URL or name makes it unusable.
-fn asset_from_json(v: &serde_json::Value) -> Option<Asset> {
+pub(crate) fn asset_from_json(v: &serde_json::Value) -> Option<Asset> {
     Some(Asset {
         name: v.get("name")?.as_str()?.to_string(),
         url: v.get("browser_download_url")?.as_str()?.to_string(),
@@ -334,7 +377,7 @@ pub fn has_backup() -> bool {
 }
 
 /// The SHA-256 of a file, read in chunks so a release zip does not have to fit in memory.
-fn sha256_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 /// Kept in step with `assets/trinity/plugin.json` and the Trinity release.
-pub const BUNDLED_VERSION: &str = "0.2.0";
+pub const BUNDLED_VERSION: &str = "0.3.0";
 pub const MOD_FOLDER: &str = "TrinityCore";
 pub const DLL_NAME: &str = "Trinity.dll";
 

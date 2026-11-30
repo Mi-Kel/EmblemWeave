@@ -1444,7 +1444,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // Trinity's information belongs to the Mods page, not to a page of its own:
     // folded, so the installed mods stay the subject of the page.
-    crate::pages::trinity::section(ui, &p, &installed);
+    crate::pages::trinity::section(ui, &p, &installed, &mut app.trinity_ui);
+    if app.trinity_ui.take_refresh() {
+        app.mods_ui.invalidate_scan();
+    }
 
     widgets::section(ui, &p, "Conflicts", |ui| {
         let on = installed.iter().filter(|m| m.enabled).count();

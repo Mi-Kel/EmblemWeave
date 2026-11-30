@@ -212,6 +212,12 @@ pub mod process {
                 return false;
             }
             let cmdline = std::fs::read(dir.join("cmdline")).unwrap_or_default();
+            // Naming the game is not enough: the process must also be a compatibility runner. Otherwise an
+            // unrelated script that happens to mention fefw.exe would count as a running game.
+            let text = String::from_utf8_lossy(&cmdline).to_ascii_lowercase();
+            if !text.contains("proton") && !text.contains("wine") && !text.contains("umu-run") {
+                return false;
+            }
             cmdline.split(|b| *b == 0).any(|arg| names_exe(&String::from_utf8_lossy(arg), exe))
         })
     }
@@ -301,6 +307,8 @@ pub mod process {
             let root = proc_root("other");
             pid(&root, 3, "EmblemWeave", &["/opt/EmblemWeave"]);
             pid(&root, 4, "bash", &["bash", "-lc", "echo fefw.exe"]);
+            // A script that mentions the game is not the game unless it is a compatibility runner.
+            pid(&root, 5, "python3", &["python3", "tools/check.py", "/games/fefw.exe"]);
             std::fs::create_dir_all(root.join("not-a-pid")).unwrap();
             assert_eq!(find_in(&root, "fefw.exe"), None);
             let _ = std::fs::remove_dir_all(&root);

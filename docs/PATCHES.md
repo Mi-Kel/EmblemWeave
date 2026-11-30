@@ -32,6 +32,19 @@ The patch writer also refuses an NSO whose header still carries a compression
 bit (`0x87`, ZBIC or LZ4) and leaves it byte-for-byte unchanged. A compressed
 file at that point is a staging mistake, not a valid patch target.
 
+## A damaged staging copy repairs itself
+
+The launcher copies the ExeFS out of a `.nup`, `.nsp`, `.xci` or `.nx` into its
+own work folder (`data/work/<kind>/<name>/exefs`) and prepares `main` from that
+copy. A release that patched the compressed copy directly could leave those
+bytes damaged after the fact. Before using the copy, the build compares it with
+the package it came from (hashes for `.nup`, block checksums and bytes for
+`.nx`, plaintext ranges for `.nsp`/`.xci`). If they differ, or if preparation
+still fails, the launcher rebuilds **only that `exefs` folder** from the
+package and tries once more. The package and the player's own dump are opened
+read-only. If the rebuilt copy fails again, the build says the source is
+damaged instead of asking for another manual deletion.
+
 ### Finding the build ID
 
 The build ID is the 40-hex value printed by `prepare_exefs.py` and by the build
@@ -195,8 +208,8 @@ was last built; the launcher cannot change that from outside.
 | “both write ... with different bytes” | Two active patches disagree | Disable one, or edit them into one consistent patch |
 | “the file ends before its EOF marker” / “missing its two-byte length” / “zero run length” | Truncated or malformed IPS/RLE | Rebuild the patch with a correct IPS writer |
 | “patches for sdk are not supported” | The patch targets a module other than `main` | Only `main` patches are supported |
-| “is a compressed NSO ... left unchanged” | A caller tried to patch the compressed dump instead of `game/dump/exefs/main` | Rebuild with this version; the launcher patches only the uncompressed copy. If an older build already altered a staging copy, restore/re-copy that copy (see below) |
-| “cannot prepare ... segment ... could not be decompressed: Data corruption detected” | The staged ExeFS `main` is truncated, or an older build wrote uncompressed-NSO offsets into its compressed ZBIC/ExeFS data | If the path is under `data/work/nup/<title>-v<version>` (or another launcher work folder), close the launcher, delete that version's folder and let **Detect** copy it again from your `.nup`/`.nsp`/`.xci`. If it is your own extracted dump, restore `exefs/main` from a fresh copy of the same update. The original package is not modified |
+| “is a compressed NSO ... left unchanged” | A caller tried to patch the compressed dump instead of `game/dump/exefs/main` | Rebuild with this version; the launcher patches only the uncompressed copy. An older build that already altered a staging copy is repaired automatically on the next build |
+| “cannot prepare ... segment ... could not be decompressed: Data corruption detected” | The staged ExeFS `main` is truncated, or an older build wrote uncompressed-NSO offsets into its compressed ZBIC/ExeFS data | If the path is under `data/work/nup/<title>-v<version>` (or another launcher work folder), the build rebuilds that copy from your `.nup`/`.nsp`/`.xci` and retries once. If it fails again, the package itself is damaged or the Game Setup path points at a different file; the original package is still not modified. If it is your own extracted dump, restore `exefs/main` from a fresh copy of the same update |
 | “the installed ExeFS patches cannot be applied, so the build stopped before lifting” | The build refused an invalid or conflicting set | Read the named file and range in the build log; fix the set and build again |
 | “the active ExeFS patches have changed since the last build” | Play is correctly refusing a stale executable | Press **Build the game**, then **Play** |
 | The mod is installed and the build succeeds, but the game looks unchanged | The patch may target code that is not reached, or the game version may differ | Check `patch-audit.json` for the file, hash and ranges; confirm the build ID; 1.1.1 is unverified |

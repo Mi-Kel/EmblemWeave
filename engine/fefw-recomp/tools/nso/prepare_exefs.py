@@ -46,13 +46,14 @@ def _write_atomic(path, data):
 
 
 def _recovery(exefs):
-    """Say how to replace a damaged work copy without suggesting the original dump is disposable."""
+    """Say how a damaged work copy is replaced without suggesting the original dump is disposable."""
     parent = os.path.dirname(os.path.abspath(exefs))
     return (
         f'The source ExeFS was not modified. If {exefs} is a copy under EmblemWeave\'s work folder '
-        f'(for example .../data/work/nup/<title>-v<version>), close the launcher, delete {parent}, and let Detect/Game Setup '
-        'make the copy again from your .nup, .nsp or .xci. If it is your own extracted dump, restore its exefs/main from a fresh '
-        'copy of the same update; the rest of the dump does not need to be replaced.'
+        f'(for example .../data/work/nup/<title>-v<version>), the launcher rebuilds that copy from your .nup, .nsp or .xci '
+        'on the next build, so you do not have to delete it by hand. If the same error returns, the package the copy is '
+        'refilled from is damaged. If this is your own extracted dump, restore its exefs/main from a fresh copy of the same '
+        f'update ({parent}); the rest of the dump does not need to be replaced.'
     )
 
 

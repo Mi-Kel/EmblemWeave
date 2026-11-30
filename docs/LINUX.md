@@ -1,8 +1,9 @@
 # Linux, SteamOS and the Steam Deck
 
-**Status: native launcher, experimental; no native engine.** EmblemWeave builds and runs as a native Linux
-launcher and starts the Windows engine through Proton, `umu-run` or Wine. The engine is not ported, Steam Deck
-hardware has not been tested by the project, and the Linux archive is labelled experimental wherever it is offered.
+**Status: native launcher and native runtime library, experimental; no native game executable.** EmblemWeave
+builds and runs as a native Linux launcher and starts the Windows engine through Proton, `umu-run` or Wine. The
+runtime library builds and tests natively, but the graphics shell and the lifted game executable do not. Steam
+Deck hardware has not been tested by the project, and every Linux archive is labelled experimental.
 This page separates what has been built and run from what is still planned.
 
 > **The native Linux launcher is on `main`.** `apps/emblemweave/src/linux.rs` starts the existing Windows engine
@@ -13,9 +14,9 @@ This page separates what has been built and run from what is still planned.
 > [LINUX_COMPATIBILITY_AUDIT.md](LINUX_COMPATIBILITY_AUDIT.md),
 > [LINUX_ARCHITECTURE.md](LINUX_ARCHITECTURE.md) and [LINUX_IMPLEMENTATION_PLAN.md](LINUX_IMPLEMENTATION_PLAN.md).
 > Build commands are in
-> [LINUX_BUILD.md](LINUX_BUILD.md). As of that work, the POSIX platform layer builds and passes its self-test on
-> Linux, and the launcher links and opens a window under WSLg on X11 and Wayland; the engine still does not build
-> there and no gameplay has been tested.
+> [LINUX_BUILD.md](LINUX_BUILD.md). The POSIX platform layer builds and passes its self-test, the launcher's full
+> test suite runs on Linux, and the runtime library and its unit tests build with clang. The game executable does
+> not build, and no gameplay has been tested.
 
 ## What already works on Linux
 
@@ -46,6 +47,12 @@ can be repeated.
    Vulkan side is ordinary Vulkan 1.3 with no Windows-specific extensions in the required set (`VK_KHR_swapchain`
    and `VK_EXT_full_screen_exclusive`; the latter is optional and Windows-only by nature, so a port must treat it
    as absent rather than required).
+6. **The runtime library builds natively.** `cmake -S engine/fefw-recomp/runtime -B build -G Ninja
+   -DNXRT_PLATFORM_ONLY=OFF` configures with the POSIX platform layer and an explicit list of Windows-only
+   sources; `cmake --build build` builds 215 targets, including `libnxrt.a`, the game-core library and
+   `nxrt_tests`, with clang 21. `ctest` passes 51 of 55 groups. The four failures (`svc_audren_gen`,
+   `svc_audren_srva`, `svc_misc`, `svc_time`) are real port work, not build noise. The graphics shell and the
+   lifted game executable are not part of this build.
 
 6. **The runtime library builds natively.** `cmake -S engine/fefw-recomp/runtime -B build -G Ninja
    -DNXRT_PLATFORM_ONLY=OFF` configures with the POSIX platform layer and an explicit list of Windows-only
@@ -64,9 +71,9 @@ stays unproven. [PROTON_VALIDATION.md](PROTON_VALIDATION.md) is the checklist.
 
 
 1. **The remaining Win32-only runtime sources.** The platform layer itself is native POSIX (memory, threads,
-   synchronisation, clocks, files, page protection). `CMakeLists.txt` names the 19 sources still built only on
+   synchronisation, clocks, files, page protection). `CMakeLists.txt` names the 20 sources still built only on
    Windows: the Win32 diagnostics (crash handler, watchdog, symbols, sampler, stack walk, memguard, registry,
-   ftrace, cpu/gauge), the Media Foundation and FFmpeg movies, the audio-device and XAudio2 sinks, the mod
+   ftrace, cpu/gauge), the Media Foundation and FFmpeg movies, the album, audio-device and XAudio2 sinks, the mod
    DLL loader and the test tools. Each needs a POSIX implementation, not an `#ifdef`. The graphics shell is
    separate and is not built on Linux at all.
 2. **The lifted libraries are MSVC objects.** `recomp/scripts/build_game.cmd` produces `fefw_*.lib` with the same

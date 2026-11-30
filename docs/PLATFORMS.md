@@ -1,19 +1,20 @@
 # Platforms
 
-EmblemWeave runs on Windows. This page is the audit of what ties it there, what has been separated out so a
-build for another system cannot do the Windows thing by accident, and what is still Windows-only. The plan for
-Linux, including what has been built and run already and what has not, is [LINUX.md](LINUX.md).
+The supported EmblemWeave release runs on Windows. A native Linux launcher is experimental, and the runtime
+library now builds on Linux; the graphics shell and the game executable do not. This page is the audit of what
+ties the project to Windows, what has been separated out so a build for another system cannot do the Windows
+thing by accident, and what is still Windows-only. The plan for Linux, including what has been built and run
+already and what has not, is [LINUX.md](LINUX.md).
 
-The launcher now type-checks for Linux: `cargo check -p emblemweave --target x86_64-unknown-linux-gnu` exits 0
-(rustc 1.98.1, GPL crates and `eframe` included). That is a compile, not a running program, and it is not a claim
-that the game plays there. What it does prove is that the Windows-only pieces are behind `cfg` and behind the one
-module that decides.
+The launcher builds and its full test suite runs on Linux (`cargo test -p emblemweave --locked`, 658 passed on
+rustc 1.100.1). That is not a claim that the game plays there: the launcher's Play path starts the Windows engine
+through Proton, and the native engine still has no graphics shell or game executable.
 
 ## What the launcher asks the operating system for
 
 | Question | Windows answer | Where it lives now | Off Windows |
 | --- | --- | --- | --- |
-| Is the game running? | `CreateToolhelp32Snapshot` over the process list, `OpenProcess` for memory | `cheats::process` | no process list: `platform::game_running()` is always false, and the Cheats page finds no game and writes nothing (`cheats::process` has a stub `Process`) |
+| Is the game running? | `CreateToolhelp32Snapshot` over the process list, `OpenProcess` for memory | `cheats::process` | `/proc`: the game's `comm`, or a Wine/Proton wrapper whose arguments name `fefw.exe`. `platform::game_running()` works; the Cheats page still cannot read memory, because `ReadProcessMemory` has no equivalent here |
 | May the launcher install build tools? | `winget` lines run from an install `.cmd` | `engine::start_install_lines` guards with `platform::install_supported()` | refused, with a sentence naming the platform and pointing at the distribution's packages |
 | Can this platform build the game? | Visual Studio's `clang-cl` through `vcvars64.bat`, CMake, Ninja | `engine::build` guards with `platform::build_supported()` | refused before the job starts, not ninety steps later |
 | Where does the launcher keep its data? | `%APPDATA%\EmblemWeave` | `platform::data_root()`, used by `Config::dir()` | `$XDG_CONFIG_HOME/EmblemWeave`, else `$HOME/.config/EmblemWeave` |

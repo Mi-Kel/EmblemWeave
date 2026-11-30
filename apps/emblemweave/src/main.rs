@@ -217,6 +217,15 @@ pub struct App {
     screenshot: Option<(std::path::PathBuf, u32)>,
     /// `--scroll`: the page's vertical offset in a screenshot run, so a row below the fold can be captured.
     capture_scroll: f32,
+    /// `--hover TITLE`: a screenshot run puts the pointer on that mod's title,
+    /// so its information card is drawn without touching the mouse.
+    capture_hover: Option<String>,
+    /// `--hover-into-card`: once the card is shown, put the pointer on it.
+    capture_enter: bool,
+    /// Where the capture run's pointer is: the title's, then the card's.
+    capture_pointer: Option<egui::Pos2>,
+    /// The pointer moved onto the card: stop following the title.
+    capture_entered: bool,
     applied: theme::Scheme,
     pub saves_ui: pages::saves::Ui,
     pub trouble_ui: pages::troubleshoot::Ui,
@@ -402,6 +411,10 @@ impl App {
             allow_empty_play: false,
             screenshot: None,
             capture_scroll: 0.0,
+            capture_hover: None,
+            capture_enter: false,
+            capture_pointer: None,
+            capture_entered: false,
             saves_ui: Default::default(),
             trouble_ui: Default::default(),
             mods_ui: Default::default(),
@@ -475,6 +488,8 @@ impl App {
                 "--screenshot" => {
                     app.screenshot = args.get(i + 1).map(|p| (std::path::PathBuf::from(p), 0))
                 }
+                "--hover" => app.capture_hover = args.get(i + 1).cloned(),
+                "--hover-into-card" => app.capture_enter = true,
                 "--gpu-list" => {
                     if let Some(spec) = args.get(i + 1) {
                         match parse_capture_devices(spec) {
@@ -1614,6 +1629,17 @@ impl eframe::App for App {
         if !self.jobs.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
+    }
+
+    /// A capture run drives a hover card from `--hover` instead of the mouse:
+    /// the real page draws the real card, at the title's (then the card's)
+    /// position as the last frame laid it out.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.screenshot.is_none() || self.capture_hover.is_none() {
+            return;
+        }
+        let pos = self.capture_pointer.unwrap_or(egui::pos2(-1000.0, -1000.0));
+        raw_input.events.push(egui::Event::PointerMoved(pos));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

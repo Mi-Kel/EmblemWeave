@@ -129,6 +129,14 @@ pub struct Ui {
     hover: Option<HoverCard>,
 }
 
+/// How long the pointer (or keyboard focus) rests on a title before its card
+/// shows, so passing over a list does not flash cards.
+const SHOW_DELAY: std::time::Duration = std::time::Duration::from_millis(320);
+
+/// How long a card stays after the pointer and focus both leave it: enough to
+/// cross the gap from the title into the card.
+const GRACE: std::time::Duration = std::time::Duration::from_millis(220);
+
 /// The contextual card the pointer is over (or was, within the grace period).
 struct HoverCard {
     id: u64,
@@ -136,7 +144,33 @@ struct HoverCard {
     since: std::time::Instant,
     seen: std::time::Instant,
     area: Option<egui::Rect>,
-    focused: bool,
+    /// The height the card last drew at. It depends on the wrapped text, so
+    /// the on-screen clamp uses the measured height rather than a guess.
+    height: f32,
+    /// The title's widget id. Keyboard focus on it is read every frame, so a
+    /// card opened by the keyboard closes once focus tabs away instead of
+    /// staying open forever.
+    title: egui::Id,
+}
+
+impl HoverCard {
+    /// Whether the pointer, the card, or the title's keyboard focus holds the
+    /// card open this frame.
+    fn held(&self, ctx: &egui::Context, pointer: Option<egui::Pos2>) -> bool {
+        pointer.is_some_and(|pos| self.anchor.contains(pos))
+            || pointer.zip(self.area).is_some_and(|(pos, area)| area.contains(pos))
+            || ctx.memory(|m| m.has_focus(self.title))
+    }
+
+    /// The pointer has rested on the title long enough to show the card.
+    fn ready(&self, now: std::time::Instant) -> bool {
+        now.duration_since(self.since) >= SHOW_DELAY
+    }
+
+    /// Nothing has held the card for the grace period: it goes.
+    fn expired(&self, now: std::time::Instant) -> bool {
+        now.duration_since(self.seen) > GRACE
+    }
 }
 
 /// A pending Install again: which mod, and how much background work had
@@ -477,19 +511,41 @@ fn card_for(app: &App, id: u64) -> Option<(GbMod, bool)> {
     app.mods_ui.info.get(&id).cloned().map(|m| (m, false))
 }
 
+/// A mod's title, focusable so its information card can be opened from the
+/// keyboard. It wraps instead of running past the row: a long name used to be
+/// clipped at the window's edge.
+fn title_label(ui: &mut egui::Ui, text: RichText) -> egui::Response {
+    ui.add(egui::Label::new(text).sense(egui::Sense::click()).wrap())
+}
+
+/// The card's copy of a page description: a long one ends with an ellipsis
+/// rather than in the middle of a word, so the cut reads as a cut.
+fn summary(text: &str) -> String {
+    const LIMIT: usize = 420;
+    let mut out: String = text.chars().take(LIMIT).collect();
+    let mut rest = text.chars();
+    rest.by_ref().take(LIMIT).for_each(drop);
+    if rest.next().is_some() {
+        out = text.chars().take(LIMIT - 1).collect();
+        out.push('…');
+    }
+    out
+}
+
 fn draw_hover_card(app: &mut App, ctx: &egui::Context, p: &theme::Palette) {
     let Some(mut hover) = app.mods_ui.hover.take() else { return };
     let now = std::time::Instant::now();
-    let pointer = ctx.pointer_hover_pos();
-    let in_anchor = pointer.is_some_and(|pos| hover.anchor.contains(pos));
-    let in_area = pointer.zip(hover.area).is_some_and(|(pos, area)| area.contains(pos));
-    if in_anchor || in_area || hover.focused {
+    if hover.held(ctx, ctx.pointer_hover_pos()) {
         hover.seen = now;
+    } else {
+        // Nothing else redraws an idle window: wake once the grace is over so
+        // a card the keyboard left closes even if no input follows.
+        ctx.request_repaint_after(GRACE.saturating_sub(now.duration_since(hover.seen)));
     }
-    if now.duration_since(hover.seen) > std::time::Duration::from_millis(220) {
+    if hover.expired(now) {
         return;
     }
-    if now.duration_since(hover.since) < std::time::Duration::from_millis(320) {
+    if !hover.ready(now) {
         ctx.request_repaint_after(std::time::Duration::from_millis(60));
         app.mods_ui.hover = Some(hover);
         return;
@@ -500,9 +556,33 @@ fn draw_hover_card(app: &mut App, ctx: &egui::Context, p: &theme::Palette) {
     let screen = ctx.screen_rect();
     let mut pos = egui::pos2(hover.anchor.right() + 10.0, hover.anchor.top());
     if pos.x + 330.0 > screen.right() - 8.0 {
-        pos.x = (hover.anchor.left() - 340.0).max(screen.left() + 8.0);
+        let left = hover.anchor.left() - 340.0;
+        if left >= screen.left() + 8.0 {
+            pos.x = left;
+        } else {
+            // No room on either side: put the card under the title rather
+            // than over it (a long title at a narrow window).
+            pos.x = hover
+                .anchor
+                .left()
+                .min(screen.right() - 338.0)
+                .max(screen.left() + 8.0);
+            pos.y = hover.anchor.bottom() + 8.0;
+            if hover.height > 0.0 && pos.y + hover.height > screen.bottom() - 8.0 {
+                let above = hover.anchor.top() - 8.0 - hover.height;
+                if above >= screen.top() + 8.0 {
+                    pos.y = above;
+                }
+            }
+        }
     }
-    pos.y = pos.y.min(screen.bottom() - 220.0).max(screen.top() + 8.0);
+    // Lift the card by as much of its own measured height as hangs below the
+    // window. A fixed allowance cut a tall card (a long description, the
+    // Trinity logo) off at the bottom of a 720-high window.
+    if hover.height > 0.0 {
+        let lift = ((pos.y + hover.height) - (screen.bottom() - 8.0)).max(0.0);
+        pos.y = (pos.y - lift).max(screen.top() + 8.0);
+    }
     let texture = app.mods_ui.textures.get(&hover.id).cloned();
     let trinity_logo = if trinity { crate::pages::trinity::logo_texture(ctx) } else { None };
     let frame = egui::Frame::new()
@@ -545,8 +625,7 @@ fn draw_hover_card(app: &mut App, ctx: &egui::Context, p: &theme::Palette) {
             }
             if !m.description.is_empty() {
                 ui.add_space(3.0);
-                let text: String = m.description.chars().take(420).collect();
-                ui.label(RichText::new(text).size(12.0).color(p.body));
+                ui.label(RichText::new(summary(&m.description)).size(12.0).color(p.body));
             }
             if !trinity && m.url.starts_with("https://") {
                 ui.add_space(4.0);
@@ -559,6 +638,11 @@ fn draw_hover_card(app: &mut App, ctx: &egui::Context, p: &theme::Palette) {
             });
         });
     hover.area = Some(shown.response.rect);
+    hover.height = shown.response.rect.height();
+    if app.capture_enter && !app.capture_entered {
+        app.capture_entered = true;
+        app.capture_pointer = Some(shown.response.rect.center());
+    }
     if shown.response.hovered() {
         hover.seen = now;
     }
@@ -1545,14 +1629,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 ui.vertical(|ui| {
                     ui.horizontal_wrapped(|ui| {
-                        let title = ui.add(
-                            egui::Label::new(
-                                RichText::new(&m.info.title)
-                                    .font(theme::semibold(14.0))
-                                    .color(if m.enabled { p.ink } else { p.muted }),
-                            )
-                            .sense(egui::Sense::click()),
+                        let title = title_label(
+                            ui,
+                            RichText::new(&m.info.title)
+                                .font(theme::semibold(14.0))
+                                .color(if m.enabled { p.ink } else { p.muted }),
                         );
+                        // A capture run can put the pointer on this title, so
+                        // its card is drawn in a screenshot without a mouse.
+                        if !app.capture_entered
+                            && app
+                                .capture_hover
+                                .as_deref()
+                                .is_some_and(|want| want.eq_ignore_ascii_case(m.info.title.trim()))
+                        {
+                            app.capture_pointer = Some(title.rect.center());
+                        }
                         let card_id = if m.is_trinity_core() {
                             Some(0)
                         } else {
@@ -1561,20 +1653,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         if let Some(id) = card_id {
                             if title.hovered() || title.has_focus() {
                                 let now = std::time::Instant::now();
-                                let (since, area) = app
+                                // The measured height is kept across frames so
+                                // the card can clamp itself after its first
+                                // draw; a fresh 0 would never clamp.
+                                let (since, area, height) = app
                                     .mods_ui
                                     .hover
                                     .as_ref()
                                     .filter(|card| card.id == id)
-                                    .map(|card| (card.since, card.area))
-                                    .unwrap_or((now, None));
+                                    .map(|card| (card.since, card.area, card.height))
+                                    .unwrap_or((now, None, 0.0));
                                 app.mods_ui.hover = Some(HoverCard {
                                     id,
                                     anchor: title.rect,
                                     since,
                                     seen: now,
                                     area,
-                                    focused: title.has_focus(),
+                                    height,
+                                    title: title.id,
                                 });
                             }
                         }
@@ -2262,5 +2358,76 @@ mod tests {
         assert_eq!(Row::of(Some(&one)), Row::Again);
         let two = vec![gfile(1, "turncontrol-030-emblemweave.zip", "", 2), gfile(2, "turncontrol-030-emulator.zip", "", 2)];
         assert_eq!(Row::of(Some(&two)), Row::Another);
+    }
+
+    /// Keyboard focus on the title holds its card open, but only while it is
+    /// there: once focus moves on, the card starts its grace period instead of
+    /// staying open forever.
+    #[test]
+    fn the_card_lets_go_when_keyboard_focus_leaves_the_title() {
+        let ctx = egui::Context::default();
+        let mut ids = Vec::new();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for text in ["Turn Control", "Another Mod"] {
+                    ids.push(title_label(ui, RichText::new(text)).id);
+                }
+            });
+        });
+        let (first, second) = (ids[0], ids[1]);
+        let now = std::time::Instant::now();
+        let card = HoverCard {
+            id: 7,
+            anchor: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+            since: now,
+            seen: now,
+            area: None,
+            height: 0.0,
+            title: first,
+        };
+        // The pointer is nowhere near: only the title's focus can hold it.
+        ctx.memory_mut(|m| m.request_focus(first));
+        assert!(card.held(&ctx, None), "the focused title holds the card");
+        ctx.memory_mut(|m| m.request_focus(second));
+        assert!(!card.held(&ctx, None), "focus moved on: the card closes after the grace period");
+        // The pointer still holds it while it rests on the title.
+        ctx.memory_mut(|m| m.surrender_focus(second));
+        assert!(card.held(&ctx, Some(egui::pos2(5.0, 5.0))), "the pointer holds the card");
+        assert!(!card.held(&ctx, Some(egui::pos2(500.0, 500.0))), "away from the card: it closes");
+    }
+
+    /// The card waits 320 ms on the title, then stays 220 ms after the pointer
+    /// and focus leave, so the pointer can cross the gap into it.
+    #[test]
+    fn the_card_waits_before_showing_and_leaves_after_its_grace() {
+        let base = std::time::Instant::now();
+        let card = HoverCard {
+            id: 7,
+            anchor: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+            since: base,
+            seen: base,
+            area: None,
+            height: 0.0,
+            title: egui::Id::new("title"),
+        };
+        assert!(!card.ready(base + std::time::Duration::from_millis(319)));
+        assert!(card.ready(base + std::time::Duration::from_millis(320)));
+        assert!(!card.expired(base + std::time::Duration::from_millis(220)));
+        assert!(card.expired(base + std::time::Duration::from_millis(221)));
+    }
+
+    /// A long description ends with an ellipsis instead of mid-word, and stays
+    /// within the 420 characters the card documents.
+    #[test]
+    fn a_long_description_is_cut_with_an_ellipsis() {
+        assert_eq!(summary("short"), "short");
+        let exact = "a".repeat(420);
+        assert_eq!(summary(&exact), exact, "420 characters fit as they are");
+        let cut = summary(&"b".repeat(421));
+        assert_eq!(cut.chars().count(), 420, "{cut}");
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(cut.starts_with('b'));
     }
 }

@@ -33,8 +33,8 @@ GameBanana download.
   moves into it.
 - A short grace period avoids flicker when moving between neighbouring rows.
 - It is clamped to the launcher window, so it does not open off-screen.
-- Descriptions are truncated to 420 characters; long text never grows without
-  bound.
+- Descriptions are truncated to 420 characters; a cut ends with an ellipsis
+  rather than in the middle of a word, so long text never grows without bound.
 - Rows remain selectable and the card does not take focus.
 
 The keyboard path uses the same row hover/focus state. The launcher has no
@@ -46,5 +46,13 @@ required step for mod management.
 `mods::tests::gamebanana_page_details_become_a_readable_card` covers the API
 field mapping, HTML reduction, author link and 530 px image choice. The cache
 is best-effort; a deleted page or an offline network leaves the last known
-values in place. The card has not been exercised against a live GameBanana page
-in an automated test suite, and the visual layout has not been screenshot-tested.
+values in place. A stale cache entry was shown for a page id GameBanana does not
+serve, so the fallback is exercised by the same run.
+
+The layout has been checked in `--screenshot` runs at 1440x900 and 1120x720: a
+420-character description, a long title crossing the window's right edge (the
+card moves under the title when neither side has room), the Trinity card near
+the bottom of a 720-high window (kept fully on screen by its measured height),
+and the pointer moving from the title into the card. The timings are unit
+tested (`the_card_waits_before_showing_and_leaves_after_its_grace`), as is the
+keyboard path (`the_card_lets_go_when_keyboard_focus_leaves_the_title`).

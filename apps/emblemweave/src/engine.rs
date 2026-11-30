@@ -5771,6 +5771,24 @@ struct LaunchWatch {
     /// Follow a `fefw.exe` that outlived the process the launcher started. Off in
     /// the unit test so a game running beside the test cannot be adopted.
     follow_game: bool,
+    /// How long the wrapper's exit waits for the game process it started. The
+    /// unit tests shorten it; Play uses the production grace period.
+    follow_grace: std::time::Duration,
+    /// Test seam for the game process lookup. Production leaves this `None` and
+    /// the watcher finds `fefw.exe` itself; a test supplies a process it controls.
+    find_game: Option<Box<dyn Fn() -> Option<u32> + Send>>,
+}
+
+impl LaunchWatch {
+    /// The game process a wrapper started, never an older instance. Tests replace
+    /// the lookup so both adoption branches can be driven with a real child.
+    fn game_process(&self) -> Option<u32> {
+        if let Some(find) = self.find_game.as_ref() {
+            return find();
+        }
+        crate::cheats::process::find(crate::cheats::GAME_EXE)
+            .filter(|pid| crate::crash_report::process_started_after(*pid, self.launched))
+    }
 }
 
 /// Whether a crash/fatal file was written at or after the launch. The engine
@@ -5845,15 +5863,19 @@ fn watch_game(child: std::process::Child, input: LaunchWatch) -> crate::crash_re
                         // A launcher or compatibility wrapper can create the game and exit first.
                         // Follow a fefw.exe that started after this launch, never an older instance.
                         let adopted = if input.follow_game {
-                            crate::crash_report::follow_after_exit(child_pid, || {
-                                crate::cheats::process::find(crate::cheats::GAME_EXE)
-                                    .filter(|pid| crate::crash_report::process_started_after(*pid, input.launched))
-                            })
+                            crate::crash_report::follow_after_exit(
+                                child_pid,
+                                input.follow_grace,
+                                || input.game_process(),
+                            )
                         } else {
                             None
                         };
                         if let Some(pid) = adopted {
                             adopted_pid = Some(pid);
+                            // The wrapper's status describes the wrapper, not the game
+                            // that outlived it: the adopted process has no readable code.
+                            exit_code = None;
                             current = None;
                             continue;
                         }
@@ -6218,6 +6240,8 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
                 .unwrap_or_else(|| dir.join(crate::crash_report::DIR_NAME)),
             native_evidence: true,
             follow_game: true,
+            follow_grace: crate::crash_report::ADOPT_GRACE,
+            find_game: None,
         },
     );
     Ok(())
@@ -8552,6 +8576,8 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
             report_dir: dir.join("reports"),
             native_evidence: false,
             follow_game: false,
+            follow_grace: std::time::Duration::from_millis(150),
+            find_game: None,
         }
     }
 
@@ -8577,6 +8603,79 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         assert!(path.is_file());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("exited with code 7"), "{text}");
+        assert_eq!(crate::crash_report::reports_in(&dir.path().join("reports")).len(), 1);
+    }
+
+    /// A wrapper can exit before the process list shows the game it started. The
+    /// watcher must keep looking for the grace period, discard the wrapper's exit
+    /// code once it adopts the game, and still report the crash evidence the game
+    /// left behind.
+    #[cfg(windows)]
+    #[test]
+    fn the_watcher_adopts_a_game_that_appears_after_its_wrapper_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = std::process::Command::new("cmd").args(["/c", "exit", "7"]).spawn().unwrap();
+        // A real process for the watcher to follow once the lookup finds it. It is
+        // named cmd, not fefw.exe, because the lookup below is the test seam.
+        let mut game = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let game_pid = game.id();
+        let mut input = watched_child(dir.path());
+        input.follow_game = true;
+        input.follow_grace = std::time::Duration::from_secs(2);
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finder_probes = probes.clone();
+        input.find_game = Some(Box::new(move || {
+            let probe = finder_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The first lookup misses, as it can while the process list catches up.
+            (probe > 0).then_some(game_pid)
+        }));
+        // The crash file has to be newer than the launch stamp even when the
+        // filesystem rounds timestamps; a second of margin keeps it deterministic.
+        input.launched = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        std::fs::write(dir.path().join("fefw_crash.txt"), "engine crash\n").unwrap();
+
+        let result = watch_game(wrapper, input);
+        let _ = game.wait();
+
+        assert!(
+            probes.load(std::sync::atomic::Ordering::SeqCst) > 1,
+            "the watcher kept looking for the game during the grace period"
+        );
+        assert_eq!(result.verdict.outcome, crate::crash_report::Outcome::Unexpected);
+        assert!(result.verdict.reason.contains("crash evidence"), "{}", result.verdict.reason);
+        assert!(!result.verdict.reason.contains("code 7"), "{}", result.verdict.reason);
+        let path = result.written.expect("the watcher wrote a report").expect("the report path exists");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("launcher followed a re-launched game process: yes"), "{text}");
+        assert!(text.contains("exit code: (not available)"), "{text}");
+        assert!(!text.contains("7 (0x00000007)"), "{text}");
+    }
+
+    /// Without a game to adopt, the wrapper is the whole run: after the grace
+    /// period its own exit status is still what the report describes.
+    #[cfg(windows)]
+    #[test]
+    fn the_watcher_keeps_the_wrapper_exit_when_no_game_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new("cmd").args(["/c", "exit", "7"]).spawn().unwrap();
+        let mut input = watched_child(dir.path());
+        input.follow_game = true;
+        input.follow_grace = std::time::Duration::from_millis(100);
+        input.find_game = Some(Box::new(|| None));
+
+        let result = watch_game(child, input);
+
+        assert_eq!(result.verdict.outcome, crate::crash_report::Outcome::Unexpected);
+        assert!(result.verdict.reason.contains("exited with code 7"), "{}", result.verdict.reason);
+        let path = result.written.expect("the watcher wrote a report").expect("the report path exists");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("exited with code 7"), "{text}");
+        assert!(text.contains("launcher followed a re-launched game process: no"), "{text}");
         assert_eq!(crate::crash_report::reports_in(&dir.path().join("reports")).len(), 1);
     }
 }

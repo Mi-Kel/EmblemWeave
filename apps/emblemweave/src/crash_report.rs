@@ -21,6 +21,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Folder under the launcher's data directory that holds the reports.
 pub const DIR_NAME: &str = "crash-reports";
+/// How long the watcher waits for the game process a wrapper started after the
+/// wrapper itself exits. The wrapper's exit code belongs to the wrapper; only a
+/// run that never adopts a game is classified by it.
+pub const ADOPT_GRACE: Duration = Duration::from_secs(2);
 /// Every automatic report starts with this, so discovery cannot mistake a log
 /// the player saved by hand for one the launcher wrote.
 pub const FILE_PREFIX: &str = "EmblemWeave_Crash_";
@@ -1062,7 +1066,8 @@ fn secret_assignment() -> Option<&'static regex::Regex> {
 
 fn windows_user_path() -> Option<&'static regex::Regex> {
     static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"(?i)([A-Z]:\\Users\\)[^\\\s]+").ok()).as_ref()
+    // Logs write Windows paths with either separator, and sometimes mix them.
+    RE.get_or_init(|| regex::Regex::new(r"(?i)([A-Z]:[\\/]Users[\\/])[^\\/\s]+").ok()).as_ref()
 }
 
 fn unix_user_path() -> Option<&'static regex::Regex> {
@@ -1195,9 +1200,26 @@ pub fn launcher_closing() -> bool {
 }
 
 /// A `fefw.exe` another process started, when the launcher's own child exited
-/// first. `find` is passed in so this rule is testable without a game.
-pub fn follow_after_exit(child_pid: u32, find: impl FnOnce() -> Option<u32>) -> Option<u32> {
-    find().filter(|pid| *pid != child_pid)
+/// first. `find` is polled for `grace`: a wrapper can exit just before the
+/// process list shows the game it started. `find` is passed in so this rule is
+/// testable without a game. The wrapper's exit code must be discarded when this
+/// returns `Some`.
+pub fn follow_after_exit(
+    child_pid: u32,
+    grace: Duration,
+    find: impl Fn() -> Option<u32>,
+) -> Option<u32> {
+    let started = Instant::now();
+    loop {
+        if let Some(pid) = find().filter(|pid| *pid != child_pid) {
+            return Some(pid);
+        }
+        let waited = started.elapsed();
+        if waited >= grace {
+            return None;
+        }
+        std::thread::sleep((grace - waited).min(Duration::from_millis(250)));
+    }
 }
 
 #[cfg(windows)]
@@ -1624,9 +1646,24 @@ mod tests {
 
     #[test]
     fn a_stale_child_is_replaced_by_the_game_it_started() {
-        assert_eq!(follow_after_exit(100, || Some(200)), Some(200));
-        assert_eq!(follow_after_exit(200, || Some(200)), None);
-        assert_eq!(follow_after_exit(100, || None), None);
+        assert_eq!(follow_after_exit(100, Duration::ZERO, || Some(200)), Some(200));
+        assert_eq!(follow_after_exit(200, Duration::ZERO, || Some(200)), None);
+        assert_eq!(follow_after_exit(100, Duration::ZERO, || None), None);
+    }
+
+    #[test]
+    fn a_game_that_appears_after_its_wrapper_exits_is_adopted_within_the_grace() {
+        let probes = std::cell::Cell::new(0);
+        let found = follow_after_exit(100, Duration::from_secs(1), || {
+            let n = probes.get();
+            probes.set(n + 1);
+            (n > 0).then_some(200)
+        });
+        assert_eq!(found, Some(200));
+        assert!(
+            probes.get() > 1,
+            "the lookup must be retried; one immediate miss is the old bug"
+        );
     }
 
     #[test]
@@ -1796,6 +1833,13 @@ mod tests {
         assert!(!out.contains("abcdefghijkl"), "{out}");
         assert!(out.contains("C:\\Users\\<user>") || out.contains("%USERPROFILE%"), "{out}");
         assert!(out.contains("<redacted>"), "{out}");
+    }
+
+    #[test]
+    fn a_windows_user_path_with_forward_slashes_is_redacted() {
+        let out = redact("log: C:/Users/account-name/AppData/Roaming/EmblemWeave/fefw.log");
+        assert!(!out.contains("account-name"), "the account name leaked: {out}");
+        assert!(out.contains("C:/Users/<user>/AppData"), "{out}");
     }
 
     #[test]

@@ -2888,6 +2888,50 @@ pub(crate) fn patch_lifted_exefs(
     Ok((plan, applied))
 }
 
+/// Prepare the ExeFS, repairing the launcher's own copy first and once more if
+/// preparation still fails. A copy repaired before preparation gets one
+/// attempt, not two: failing again means the source is the problem, not the
+/// copy. `note` receives the repair message, or why the pre-flight repair
+/// could not run, so a build log says which step refilled the copy.
+fn prepare_with_repair(
+    mut prepare: impl FnMut() -> Result<(), String>,
+    mut repair: impl FnMut() -> Result<Option<String>, String>,
+    mut note: impl FnMut(String),
+) -> Result<(), String> {
+    let mut rebuilt = false;
+    match repair() {
+        Ok(Some(text)) => {
+            note(text);
+            rebuilt = true;
+        }
+        Ok(None) => {}
+        Err(why) => note(format!(
+            "the launcher's ExeFS copy could not be rebuilt before preparing it: {why}"
+        )),
+    }
+    match prepare() {
+        Ok(()) => Ok(()),
+        // A pre-flight repair already put the package's own bytes in place;
+        // failing again means the source is the problem, not the copy.
+        Err(first) if rebuilt => Err(first),
+        // A copy patched by an earlier build after the pre-flight check, or a
+        // package format whose compression only Python can validate, is caught
+        // here: rebuild from the package and prepare once more.
+        Err(first) => match repair() {
+            Ok(Some(text)) => {
+                note(text);
+                prepare().map_err(|again| {
+                    format!(
+                        "{first}\n\nThe launcher rebuilt its own ExeFS copy from the original package and tried once more, and preparation failed the same way. That points at the package or the dump, not at the copy; the original files were not modified.\n\n{again}"
+                    )
+                })
+            }
+            Ok(None) => Err(first),
+            Err(why) => Err(format!("{first}\n\n{why}")),
+        },
+    }
+}
+
 /// The build job's work: every step in order.
 pub fn build(
     ctx: &Ctx,
@@ -3171,17 +3215,6 @@ pub fn build(
     // release patched the compressed staging file, or a copy was cut short, the
     // package can refill it: the player does not have to delete the work folder
     // by hand, and the original dump is still only read.
-    let mut rebuilt = false;
-    match crate::gamedata::restore_work_exefs(&exefs, Some(&romfs)) {
-        Ok(Some(note)) => {
-            ctx.log(note);
-            rebuilt = true;
-        }
-        Ok(None) => {}
-        Err(why) => ctx.log(format!(
-            "the launcher's ExeFS copy could not be rebuilt before preparing it: {why}"
-        )),
-    }
     let prepare = || {
         run(
             ctx,
@@ -3190,28 +3223,11 @@ pub fn build(
             &["-I", "tools\\nso\\prepare_exefs.py", "--exefs", &ex],
         )
     };
-    let prepared = match prepare() {
-        Ok(()) => Ok(()),
-        // A pre-flight repair already put the package's own bytes in place;
-        // failing again means the source is the problem, not the copy.
-        Err(first) if rebuilt => Err(first),
-        // A copy patched by an earlier build after the pre-flight check, or a
-        // package format whose compression only Python can validate, is caught
-        // here: rebuild from the package and prepare once more.
-        Err(first) => match crate::gamedata::restore_work_exefs(&exefs, Some(&romfs)) {
-            Ok(Some(note)) => {
-                ctx.log(note);
-                prepare().map_err(|again| {
-                    format!(
-                        "{first}\n\nThe launcher rebuilt its own ExeFS copy from the original package and tried once more, and preparation failed the same way. That points at the package or the dump, not at the copy; the original files were not modified.\n\n{again}"
-                    )
-                })
-            }
-            Ok(None) => Err(first),
-            Err(why) => Err(format!("{first}\n\n{why}")),
-        },
-    };
-    prepared?;
+    prepare_with_repair(
+        prepare,
+        || crate::gamedata::restore_work_exefs(&exefs, Some(&romfs)),
+        |note| ctx.log(note),
+    )?;
     let mods_dir = run_dir().map(|d| d.join("mods")).unwrap_or_default();
     let (patch_plan, patch_applied) = match patch_lifted_exefs(&root, &mods_dir) {
         Ok(done) => done,
@@ -6418,6 +6434,110 @@ mod tests {
         let after = std::fs::read(&lifted).unwrap();
         assert_eq!(&after[0x120..0x122], &[0xAA, 0xBB], "the lifter reads game/dump/exefs/main, so it must carry the patch");
         assert_eq!(std::fs::read(dump.join("main")).unwrap(), bytes, "the user's dump stays untouched");
+    }
+
+    #[test]
+    fn a_copy_repaired_before_preparation_gets_only_one_attempt() {
+        let (mut prepares, mut repairs) = (0, 0);
+        let mut notes = Vec::new();
+        let error = prepare_with_repair(
+            || {
+                prepares += 1;
+                Err("prepare: first".to_string())
+            },
+            || {
+                repairs += 1;
+                Ok(Some("rebuilt before".to_string()))
+            },
+            |note| notes.push(note),
+        )
+        .unwrap_err();
+        assert_eq!(error, "prepare: first");
+        assert_eq!(
+            (prepares, repairs),
+            (1, 1),
+            "a copy repaired before preparation must not be repaired again when it still fails"
+        );
+        assert_eq!(notes, ["rebuilt before"]);
+    }
+
+    #[test]
+    fn a_failed_preparation_repairs_again_and_retries_once() {
+        let (mut prepares, mut repairs) = (0, 0);
+        let mut notes = Vec::new();
+        prepare_with_repair(
+            || {
+                prepares += 1;
+                if prepares == 1 {
+                    Err("prepare: first".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                repairs += 1;
+                if repairs == 1 {
+                    Ok(None)
+                } else {
+                    Ok(Some("rebuilt after".to_string()))
+                }
+            },
+            |note| notes.push(note),
+        )
+        .expect("the retry succeeds");
+        assert_eq!((prepares, repairs), (2, 2), "exactly one retry, not a loop");
+        assert_eq!(notes, ["rebuilt after"]);
+    }
+
+    #[test]
+    fn a_second_failed_preparation_reports_both_attempts() {
+        let (mut prepares, mut repairs) = (0, 0);
+        let error = prepare_with_repair(
+            || {
+                prepares += 1;
+                Err(format!("prepare: attempt {prepares}"))
+            },
+            || {
+                repairs += 1;
+                // Nothing to fix before preparation, so the failure below is
+                // what triggers the repair and the single retry.
+                if repairs == 1 {
+                    Ok(None)
+                } else {
+                    Ok(Some("rebuilt".to_string()))
+                }
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("prepare: attempt 1"), "{error}");
+        assert!(error.contains("tried once more"), "{error}");
+        assert!(error.contains("prepare: attempt 2"), "{error}");
+        assert_eq!((prepares, repairs), (2, 2));
+    }
+
+    #[test]
+    fn a_repair_that_errors_after_a_failed_preparation_reports_both() {
+        let (mut prepares, mut repairs) = (0, 0);
+        let error = prepare_with_repair(
+            || {
+                prepares += 1;
+                Err("prepare: first".to_string())
+            },
+            || {
+                repairs += 1;
+                if repairs == 1 {
+                    Ok(None)
+                } else {
+                    Err("package missing".to_string())
+                }
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("prepare: first"), "{error}");
+        assert!(error.contains("package missing"), "{error}");
+        assert_eq!((prepares, repairs), (1, 2), "a failed repair must not be retried");
     }
 
     /// Real files, not committed: EW_REAL_DUMP_MAIN (an uncompressed `main`), EW_REAL_IPS (an `.ips`/IPS32 named for its

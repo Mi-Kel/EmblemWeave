@@ -347,28 +347,12 @@ fn print_disk_space(manager: &StorageManager) -> Result<()> {
         }
     }
 
-    // Try to get free space
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use std::ffi::OsStr;
-        let wide: Vec<u16> = OsStr::new(&manager.versions_root).encode_wide().chain(Some(0)).collect();
-        let mut free_bytes: u64 = 0;
-        let mut total_bytes: u64 = 0;
-        let mut total_free_bytes: u64 = 0;
-        unsafe {
-            let success = windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &mut free_bytes,
-                &mut total_bytes,
-                &mut total_free_bytes,
-            );
-            if success != 0 {
-                println!();
-                println!("Free space:      {}", format_size(free_bytes));
-                println!("Total space:     {}", format_size(total_bytes));
-            }
-        }
+    // Free space is the same question on every platform the launcher runs on; the manager owns
+    // the one implementation, so the console front end cannot drift from the cleanup checks.
+    if let Ok((free, total)) = crate::storage_manager::disk_space(&manager.versions_root) {
+        println!();
+        println!("Free space:      {}", format_size(free));
+        println!("Total space:     {}", format_size(total));
     }
 
     Ok(())

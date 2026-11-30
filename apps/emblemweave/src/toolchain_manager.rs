@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -260,6 +261,7 @@ pub struct BuildEventEmitter {
     build_id: String,
     start_time: Instant,
     stage_start_times: Mutex<HashMap<String, Instant>>,
+    warnings: AtomicUsize,
 }
 
 impl BuildEventEmitter {
@@ -271,6 +273,7 @@ impl BuildEventEmitter {
             build_id,
             start_time: Instant::now(),
             stage_start_times: Mutex::new(HashMap::new()),
+            warnings: AtomicUsize::new(0),
         }
     }
 
@@ -348,11 +351,20 @@ impl BuildEventEmitter {
     }
 
     pub fn warning(&self, stage_id: Option<&str>, message: &str) -> Result<()> {
-        self.emit(BuildEvent::Warning {
+        let result = self.emit(BuildEvent::Warning {
             timestamp: chrono::Utc::now().to_rfc3339(),
             stage_id: stage_id.map(|s| s.to_string()),
             message: message.to_string(),
-        })
+        });
+        if result.is_ok() {
+            self.warnings.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Warnings emitted so far, for the build completion summary.
+    pub fn warning_count(&self) -> usize {
+        self.warnings.load(Ordering::Relaxed)
     }
 
     pub fn error(&self, stage_id: Option<&str>, error: &str, recoverable: bool) -> Result<()> {

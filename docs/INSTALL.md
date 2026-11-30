@@ -11,6 +11,24 @@ The release zip is self-contained apart from the game data and the Windows build
 
 The build needs Visual Studio 2022 Build Tools with the C++ workload, LLVM, CMake and Ninja. The launcher checks each one and offers the install command. The shader translator ships in the zip with its own runtime, so the .NET SDK is not needed.
 
+## Setup types at a glance
+
+A setup type is **Supported** only where a test or a release run covers it. Everything else says what is missing
+rather than implying it was tried.
+
+| Setup type | Status | Evidence and limits |
+| --- | --- | --- |
+| Standard Windows release zip (portable, `portable.txt` beside the exe) | Supported | 0.1.43 Windows release; portable marker and data-folder tests. Settings, saves, builds, mods and logs stay in `data` beside the executable |
+| Windows profile install (`%APPDATA%\EmblemWeave`) | Supported | `platform::data_root` tests. Used by a copy made before portable-by-default, or one whose marker was removed |
+| Custom folder, secondary drive, or a path containing `&` | Supported | The launcher writes no fixed paths, and an end-to-end CMake/Ninja build from a path containing `&` is a test (`engine::tests::a_cmake_ninja_build_runs_from_a_folder_cmd_would_split`) |
+| Reusing an existing engine build from **Engine folder** | Supported | `engine::remember_in` tests. A fresh copy offers a discovered build on Overview instead of compiling |
+| Two copies side by side | Supported | Sibling-discovery tests; a portable copy keeps its own settings, saves and build |
+| A non-ASCII install or game path (for example a CJK user folder) | Not verified | The code uses Windows UTF-16 paths throughout, but no test or release run exercises one. Not claimed either way |
+| Linux native launcher with an engine built on Windows, run through Proton | Experimental | The launcher builds and its 658 tests pass on Linux; Play through Proton is not yet verified on a Steam desktop (see [PROTON_VALIDATION.md](PROTON_VALIDATION.md)). The engine must be built once on Windows |
+| Linux launcher-only archive (the CI package, no engine) | Partial | Builds, verifies, installs and opens a window; it cannot play until an engine folder is supplied |
+| Steam shortcut and Game Mode | Implemented, not verified | `shortcuts.vdf` parser/writer, backup and atomic replace, **Add to Steam**; no Steam Deck hardware run |
+| macOS | Unsupported | No build, no release and no claim |
+
 ## Install the release
 
 Download `EmblemWeave-<version>-windows-x64.zip` from the [releases page](https://github.com/XiONDiGiTaL/EmblemWeave/releases),

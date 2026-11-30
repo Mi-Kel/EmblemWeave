@@ -16,7 +16,7 @@ compilation and unit tests; it is not a runtime verification.
 | Area | Status | Evidence |
 |---|---|---|
 | Native Linux launcher build | Release verified | `cargo build -p emblemweave --release --locked --target x86_64-unknown-linux-gnu` on Ubuntu 26.04, rustc 1.100.1: 29 MB `ELF 64-bit LSB pie`, links only `libc`/`libm`/`libgcc_s` |
-| Linux launcher tests | Release verified | `cargo test -p emblemweave --locked --target x86_64-unknown-linux-gnu`: 605 passed, 0 failed, 10 ignored |
+| Linux launcher tests | Release verified | `cargo test -p emblemweave --locked --target x86_64-unknown-linux-gnu` (2026-11-30): 658 passed, 0 failed, 12 ignored |
 | Proton discovery and launch | Implemented | `apps/emblemweave/src/linux.rs`: Steam libraries, Proton Experimental/newest, Steam Linux Runtime entry point, `STEAM_COMPAT_*` |
 | umu-run / Wine fallback | Implemented | same module; `GAMEID=0` for umu-run |
 | Linux run configuration | Implemented | `ensure_run_config` / `rewrite_ini_paths`; host paths written as `Z:` for the Windows runtime |
@@ -25,9 +25,52 @@ compilation and unit tests; it is not a runtime verification.
 | Linux `.tar.gz` packaging | Release verified | 213 files in 29 folders, 110 MB, `verify_archive.py` clean, `sha256sum -c` OK, two runs gave one digest; an engine-backed archive carries the required `tools/proton_validation.sh` |
 | Linux launcher on a desktop | Runtime verified (WSLg) | 1440x900 window, `WM_DELETE_WINDOW` close exits 0, `data/config.json` with 24 keys |
 | Linux CI job | Builds and packages | `.github/workflows/linux.yml` builds the release ELF, packages it and uploads the archive; `release.yml` adds it to the release assets and `SHA256SUMS` |
-| Native Linux engine (Milestone B) | Not implemented | POSIX platform layer exists and self-tests; full `nxrt`/graphics/lifted code still Windows-only |
+| Native Linux engine (Milestone B) | Partial | POSIX platform layer builds and self-tests; the runtime and game-core libraries build with clang 21 (215 targets) and 51/55 CTest groups pass. No graphics shell and no game executable |
 | Linux desktop gameplay | Not verified | No Steam installation with Proton and a game dump was used; WSLg has no GPU and no Proton |
 | Steam Deck gameplay | Not verified | No Deck hardware was available |
+
+## 2026-11-30 — setup no longer dead-ends, and the native runtime links
+
+* **The Linux first-run guide no longer stops on a screen it cannot complete.** It used to force the Windows
+  "Install the build tools" step whenever the dependency report had blocking rows — which on Linux is every row,
+  because the detectors are Windows tools — so `Continue` could never enable. The guide now skips that screen on a
+  host that cannot build (`platform::build_supported()`), carries a stored Windows step to the engine screen, and
+  explains that the engine is built on Windows and pointed at here. The Overview setup list shows the compatibility
+  runner instead of a "Build tools" row that could never be true. `guide_step`/`screen_number` are pure functions
+  with unit tests; one of them also pins that a built, validated install is never sent back by a stale tools report.
+* **The launcher knows when the game is running on Linux.** `cheats::process::find` reads `/proc`: the game's
+  `comm`, or a Wine/Proton wrapper whose arguments name `fefw.exe`. The answer is cached for 500 ms because several
+  pages ask every frame. This restores the "close the game first" guard on the Saves and Mods pages, and the
+  running state on Overview. Tests use a fake `/proc` tree and cover the Proton wrapper, the launcher itself and
+  non-numeric entries. Memory reading is still Windows-only, as documented.
+* **Free space is real on Unix.** `storage_manager` returned `u64::MAX` for every Unix path, silently disabling
+  every low-space check. It now uses `statvfs` (through `libc`) and resolves a not-yet-created folder to its
+  nearest existing parent. The `ew-storage` console prints free and total space from the same function. Tests cover
+  both.
+* **`crash_set_memory_hint` exists on POSIX.** `mem/memory.cpp` calls it on every platform, but only the Win32
+  diagnostic source defined it, so `nxrt_tests` failed to link on Linux. `diag/diag_posix.cpp` now keeps a memory
+  hint in its own buffer and writes it into the signal-handler report before the setup hint. With that, the full
+  runtime — not just the platform layer — links.
+* **One launcher test assumed Windows wording.** `a_damaged_executable_is_refused_before_launch` required "Build the
+  game" in a message that says "rebuild it" on Linux, where the launcher cannot build. It now expects each host's
+  actual recovery action.
+
+Evidence (Ubuntu 26.04 under WSL2, clang 21.1.8, rustc 1.100.1):
+
+```
+cargo test -p emblemweave --locked                    658 passed, 0 failed, 12 ignored
+cmake -S engine/fefw-recomp/runtime -B build -G Ninja \
+      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+      -DNXRT_PLATFORM_ONLY=OFF                        configured
+cmake --build build -j                                215 targets, exit 0
+ctest                                                 51/55 groups passed
+python3 tools/package_linux.py --version 0.1.43 \
+      --launcher target/release/EmblemWeave \
+      --out-dir dist                                 200 files, 14 folders, verify ok
+```
+
+The archive is launcher-only: CI cannot build a playable engine (it is compiled from the player's own dump), so
+`--engine` is how an engine-backed archive is made on a machine that has one.
 
 ## Milestone A — native launcher with Proton compatibility
 

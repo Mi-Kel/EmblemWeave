@@ -347,6 +347,19 @@ fn verify_game_exe(root: &Path) -> Result<(), String> {
     ))
 }
 
+/// Verify the final artifact, then announce the build. The event is the verdict
+/// JSON-lines consumers read, so no success event may exist before this check.
+/// Kept separate from `build` so the ordering is testable without a full build.
+fn finish_build(
+    root: &Path,
+    emitter: &BuildEventEmitter,
+    summary: BuildSummary,
+) -> Result<(), String> {
+    verify_game_exe(root)?;
+    emitter.build_completed(true, summary).ok();
+    Ok(())
+}
+
 /// What keeps Windows from starting `path`, phrased as the rest of a sentence; `None` when the file
 /// looks like a linked executable. Existence alone is not enough: a build script can create `fefw.exe`
 /// and exit 0 before the linker writes anything (0 bytes), and a full disk or an interrupted antivirus
@@ -4788,7 +4801,6 @@ pub fn build(
         ));
     }
 
-    // Emit build completed event
     let summary = BuildSummary {
         stages_completed: 8,
         stages_failed: 0,
@@ -4798,7 +4810,7 @@ pub fn build(
         cache_misses: 0,
         peak_memory_mb: 0,
     };
-    event_emitter.build_completed(true, summary).ok();
+    finish_build(&root, &event_emitter, summary)?;
 
     // The manager holds its own handle to the emitter. Dropping only the local one leaves the channel open, so
     // the consumer waits for an event that never comes and `join()` never returns: the build printed its last
@@ -4812,8 +4824,6 @@ pub fn build(
     }
     drop(consumer_handle);
 
-    // Nothing after the executable stage may turn a missing artifact into a successful build.
-    verify_game_exe(&root)?;
     Ok(JobResult::Engine(dir))
 }
 
@@ -7449,6 +7459,47 @@ mod tests {
         assert!(err.contains("fefw.exe") && err.contains("does not exist") && err.contains("Rebuild"), "{err}");
         let exe = write_exe(dir.path(), &minimal_pe());
         assert!(verify_game_exe(dir.path()).is_ok(), "{}", exe.display());
+    }
+
+    fn summary() -> BuildSummary {
+        BuildSummary {
+            stages_completed: 8,
+            stages_failed: 0,
+            total_warnings: 0,
+            total_errors: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            peak_memory_mb: 0,
+        }
+    }
+
+    /// The final artifact check runs before the event that JSON-lines consumers
+    /// read as the build verdict. A missing executable must produce no success
+    /// event at all, not success followed by a failed job.
+    #[test]
+    fn a_failed_final_check_does_not_announce_build_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
+        let err = finish_build(dir.path(), &emitter, summary()).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(
+            events.try_recv().is_err(),
+            "a failed final check must not emit build_completed"
+        );
+    }
+
+    #[test]
+    fn a_verified_final_executable_announces_build_success_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write_exe(dir.path(), &minimal_pe());
+        let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
+        finish_build(dir.path(), &emitter, summary()).unwrap();
+        let event = events.try_recv().expect("the success event is emitted");
+        assert!(matches!(
+            event,
+            crate::toolchain_manager::BuildEvent::BuildCompleted { success: true, .. }
+        ));
+        assert!(events.try_recv().is_err(), "exactly one completion event");
     }
 
     /// An existence check accepted the file a killed build leaves behind: `File::create` makes it, the linker

@@ -7,7 +7,7 @@
 //! loading is a separate, backup-first copy into the account folder the game
 //! reads.
 
-use crate::savefile::{grade, Ids, Player, Slot, Unit, GRADES, MASTERY_NAMES, STAT_NAMES};
+use crate::savefile::{grade, Convoy, Ids, Player, Slot, Unit, GRADES, MASTERY_NAMES, STAT_NAMES};
 use crate::saves::{self, Profile, ProfileMeta};
 use crate::theme;
 use crate::widgets::{self, Tone};
@@ -127,7 +127,12 @@ pub struct Editor {
     player: Option<Player>,
     units: Vec<Unit>,
     name: Option<String>,
-    original: (Option<Player>, Vec<Unit>, Option<String>),
+    convoy: Option<Convoy>,
+    convoy_qty: Vec<u16>,
+    original: (Option<Player>, Vec<Unit>, Option<String>, Option<Convoy>, Vec<u16>),
+    /// The user pressed Restore original once; the second press is the
+    /// confirmation that replaces the edited slot.
+    restore_confirm: bool,
 }
 
 #[derive(Clone)]
@@ -345,13 +350,15 @@ fn relocalize_editor(app: &mut App) {
     let Some(ed) = app.saves_ui.editor.as_mut() else {
         return;
     };
-    if (&ed.player, &ed.units, &ed.name) != (&ed.original.0, &ed.original.1, &ed.original.2) {
+    if (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty)
+        != (&ed.original.0, &ed.original.1, &ed.original.2, &ed.original.3, &ed.original.4)
+    {
         return;
     }
     let player = ed.slot.player();
     let units = ed.slot.units(&ids);
     let name = ed.slot.character_name();
-    ed.original = (player, units.clone(), name.clone());
+    ed.original = (player, units.clone(), name.clone(), ed.original.3.clone(), ed.original.4.clone());
     ed.player = player;
     ed.units = units;
     ed.name = name;
@@ -364,12 +371,31 @@ pub fn open_slot(app: &mut App, path: &std::path::Path) -> Result<(), String> {
     let ids = ids_for(app);
     let (player, units) = (slot.player(), slot.units(&ids));
     let name = slot.character_name();
+    let convoy = slot.convoy();
+    let convoy_qty: Vec<u16> = convoy
+        .as_ref()
+        .map(|c| {
+            c.slots
+                .iter()
+                .map(|s| {
+                    if s.item_at == 0 {
+                        0
+                    } else {
+                        u16::from_le_bytes([slot.payload[c.at + s.qty_at], slot.payload[c.at + s.qty_at + 1]])
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     app.saves_ui.editor = Some(Editor {
-        original: (player, units.clone(), name.clone()),
+        original: (player, units.clone(), name.clone(), convoy.clone(), convoy_qty.clone()),
         slot,
         player,
         units,
         name,
+        convoy,
+        convoy_qty,
+        restore_confirm: false,
     });
     Ok(())
 }
@@ -2668,9 +2694,17 @@ fn editor(
     let mut message = None;
     let mut close = false;
     let mut saved = false;
+    let mut reopen = None;
+    let mut restore_now = false;
     let named = !ids.people.is_empty();
     let ids_loading = app.saves_ui.ids_loading;
     let name_limit = ed.slot.character_name_limit();
+    let path = ed.slot.path.clone();
+    let convoy_rows: Vec<Option<u32>> = ed
+        .convoy
+        .as_ref()
+        .map(|c| (0..c.slots.len()).map(|i| c.item_id(&ed.slot.payload, i)).collect())
+        .unwrap_or_default();
     let title = format!(
         "Editing {}",
         ed.slot
@@ -2760,11 +2794,18 @@ fn editor(
                                 );
                             }
                             ui.end_row();
-                            for u in ed.units.iter_mut() {
+                            for (n, u) in ed.units.iter_mut().enumerate() {
                                 ui.label(crate::i18n::text(&u.name).color(p.ink))
                                     .on_hover_text(format!("record at {:#x}", u.at));
-                                ui.label(crate::i18n::text(&u.class_name).color(p.muted))
-                                    .on_hover_text(format!("class id {:#010x}", u.class));
+                                let before = u.class;
+                                class_picker(ui, ("class", n), &mut u.class, &ids.classes);
+                                if u.class != before {
+                                    u.class_name = ids
+                                        .classes
+                                        .get(&u.class)
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("class {:08x}", u.class));
+                                }
                                 ui.add(egui::DragValue::new(&mut u.level).range(1..=99));
                                 ui.add(egui::DragValue::new(&mut u.exp).range(0..=99));
                                 ui.add(
@@ -2815,26 +2856,73 @@ fn editor(
                 });
             }
         }
+        if let Some(c) = ed.convoy.as_ref() {
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new(format!("Convoy ({} slots)", c.slots.len()))
+                .id_salt("convoy")
+                .show(ui, |ui| {
+                    ui.label(
+                        crate::i18n::text("Quantities are edited in place. The row layout is kept exactly as the game wrote it; adding or removing a row is not supported because it would move every row after it.")
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                    egui::ScrollArea::vertical().max_height(260.0).id_salt("convoy-scroll").show(ui, |ui| {
+                        egui::Grid::new("convoy-grid").num_columns(3).spacing([12.0, 4.0]).striped(true).show(ui, |ui| {
+                            for (i, item) in convoy_rows.iter().enumerate() {
+                                let name = item
+                                    .and_then(|id| ids.items.get(&id))
+                                    .cloned()
+                                    .or_else(|| item.map(|id| format!("item {id:08x}")))
+                                    .unwrap_or_else(|| "—".to_string());
+                                ui.label(crate::i18n::text(format!("{:>4}", i + 1)).color(p.muted));
+                                ui.label(crate::i18n::text(name).color(p.ink));
+                                if item.is_some() {
+                                    ui.add(egui::DragValue::new(&mut ed.convoy_qty[i]).range(1..=9999));
+                                } else {
+                                    ui.label(crate::i18n::text("empty").color(p.muted));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+        }
         ui.add_space(8.0);
-        let dirty = (ed.player, ed.units.clone(), ed.name.clone()) != ed.original;
+        let dirty = (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty)
+            != (&ed.original.0, &ed.original.1, &ed.original.2, &ed.original.3, &ed.original.4);
         ui.horizontal(|ui| {
             if widgets::primary_button(ui, p, "Save changes", dirty && !running).clicked() {
+                // Stage every edit on a copy: a rejected name, convoy value or
+                // serialization leaves the open slot and the file untouched.
+                let mut staged = ed.slot.clone();
                 let name_result = match ed.name.clone() {
-                    Some(name) => ed.slot.set_character_name(&name),
+                    Some(name) => staged.set_character_name(&name),
                     None => Ok(0),
                 };
-                message = Some(match name_result {
-                    Err(e) => (format!("Could not rename the character: {e}"), Tone::Bad),
+                let convoy_result = match (ed.convoy.as_ref(), ed.convoy_qty.as_slice()) {
+                    (Some(c), q) => staged.set_convoy_quantities(c, q),
+                    (None, _) => Ok(0),
+                };
+                message = Some(match name_result.and(convoy_result) {
+                    Err(e) => (format!("Could not save the edit: {e}"), Tone::Bad),
                     Ok(_) => {
                         if let Some(pl) = ed.player {
-                            ed.slot.set_player(&pl);
+                            staged.set_player(&pl);
                         }
                         for u in &ed.units {
-                            ed.slot.write_unit(u);
+                            staged.write_unit(u);
                         }
-                        match ed.slot.save() {
+                        match staged.save() {
                             Ok(()) => {
-                                ed.original = (ed.player, ed.units.clone(), ed.name.clone());
+                                ed.slot = staged;
+                                ed.original = (
+                                    ed.player,
+                                    ed.units.clone(),
+                                    ed.name.clone(),
+                                    ed.convoy.clone(),
+                                    ed.convoy_qty.clone(),
+                                );
+                                ed.restore_confirm = false;
                                 saved = true;
                                 (
                                     format!(
@@ -2858,12 +2946,55 @@ fn editor(
                 ed.player = ed.original.0;
                 ed.units = ed.original.1.clone();
                 ed.name = ed.original.2.clone();
+                ed.convoy = ed.original.3.clone();
+                ed.convoy_qty = ed.original.4.clone();
+                ed.restore_confirm = false;
+            }
+            if widgets::button(ui, p, "Restore original", ed.slot.has_original() && !running).clicked() {
+                ed.restore_confirm = true;
             }
             if widgets::button(ui, p, "Close", true).clicked() {
                 close = true;
             }
         });
+        if ed.restore_confirm {
+            ui.add_space(4.0);
+            widgets::error_note(
+                ui,
+                p,
+                "Restoring replaces this slot with the untouched .orig copy. The edited file is kept as .pre-restore. This cannot be undone in the editor.",
+            );
+            ui.horizontal(|ui| {
+                if widgets::primary_button(ui, p, "Restore and reopen", !running).clicked() {
+                    restore_now = true;
+                }
+                if widgets::button(ui, p, "Cancel", true).clicked() {
+                    ed.restore_confirm = false;
+                }
+            });
+        }
     });
+    if restore_now {
+        let result = app
+            .saves_ui
+            .editor
+            .as_mut()
+            .map(|ed| ed.slot.restore_original());
+        message = Some(match result {
+            Some(Ok(n)) => {
+                reopen = Some(path);
+                (format!("Restored {} bytes from the original copy", n), Tone::Ok)
+            }
+            Some(Err(e)) => (format!("Could not restore the original: {e}"), Tone::Bad),
+            None => ("The editor closed before the restore ran".into(), Tone::Bad),
+        });
+    }
+    if let Some(path) = reopen {
+        app.saves_ui.editor = None;
+        if let Err(e) = open_slot(app, &path) {
+            message = Some((format!("The original was restored, but reopening it failed: {e}"), Tone::Warn));
+        }
+    }
     if close {
         app.saves_ui.editor = None;
     }
@@ -2871,6 +3002,45 @@ fn editor(
         app.saves_ui.profile_cache = None;
     }
     message
+}
+
+/// A searchable class choice. The class id is written in place; learned
+/// classes, usable weapons and class skills are not recalculated.
+fn class_picker(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + Copy,
+    id: &mut u32,
+    names: &std::collections::HashMap<u32, String>,
+) {
+    let current = names
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| format!("class {id:08x}"));
+    let filter_id = ui.make_persistent_id(("class-filter", salt));
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(current)
+        .width(190.0)
+        .height(300.0)
+        .show_ui(ui, |ui| {
+            let mut filter: String = ui.data_mut(|d| d.get_temp(filter_id).unwrap_or_default());
+            ui.add(
+                egui::TextEdit::singleline(&mut filter)
+                    .hint_text("search")
+                    .desired_width(170.0),
+            );
+            ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+            let f = filter.to_lowercase();
+            let mut shown: Vec<(&u32, &String)> = names
+                .iter()
+                .filter(|(_, n)| f.is_empty() || n.to_lowercase().contains(&f))
+                .collect();
+            shown.sort_by(|a, b| a.1.cmp(b.1));
+            for (k, n) in shown.into_iter().take(300) {
+                if ui.selectable_label(k == id, n).clicked() {
+                    *id = *k;
+                }
+            }
+        });
 }
 
 /// A searchable choice of item, by the id names in the player's game data.

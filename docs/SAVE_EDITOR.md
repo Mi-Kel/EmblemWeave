@@ -1,0 +1,59 @@
+# Save Editor
+
+The Saves page edits the game's own slot files in place. It reads the slot
+header, the native zstd frame and the game payload directly; names come from
+the user's game data, not from a bundled ID table.
+
+## What can be edited
+
+| Area | Fields |
+| --- | --- |
+| Player | Gold, renown |
+| Unit | Level, experience, max HP, the eight stat gains, current class |
+| Unit equipment | Weapon mastery values, item slots, spell slots |
+| Convoy | Quantity of each existing stack |
+
+Class editing changes the current class id only. Learned-class history, class
+skills and weapon compatibility are separate data and are not recomputed. The
+editor says so beside the class picker. Convoy rows are fixed-size list nodes;
+the editor changes quantities but never inserts or removes a row, because that
+would move every pointer after it.
+
+Playthrough and difficulty are shown but not written: the inspected saves all
+carry the same payload header (`0f 02 00 00`), so the field interpretation is
+not reliable enough to expose.
+
+## Write safety
+
+`Slot::save` performs these steps in order:
+
+1. On the first write, copy the untouched slot to `<slot>.orig`.
+2. Serialize the payload into a raw zstd frame and rebuild both slot checksums
+   (header FNV-1a and payload FNV-1).
+3. Parse the exact bytes again with `Slot::from_bytes`, check both checksums,
+   and decode the frame with the native zstd decoder.
+4. Require the decoded payload to equal the edited payload.
+5. Write `<slot>.tmp` and rename it over the slot only after all checks pass.
+
+A failed check leaves the slot untouched and returns the reason to the page.
+`Slot::restore_original` validates the `.orig` copy the same way, copies the
+current slot to `<slot>.pre-restore`, and then replaces it. Restoring is
+therefore reversible too.
+
+## UI behaviour
+
+- Current and proposed values are separate; **Revert** discards the proposal.
+- **Save** stays disabled when nothing changed and reports validation errors.
+- **Restore original** asks first and reopens the slot afterward.
+- A malformed slot, a failed checksum or a frame the game's decoder rejects is
+  shown as an error instead of being written.
+
+## Tests
+
+`savefile::tests` covers checksums, frame decoding, names, convoy quantities,
+class-id placement and malformed-name rejection. `savefile::edits` copies a
+real Auto slot to a temporary folder, edits gold, a mastery, an item and a
+convoy quantity, saves, reopens, rechecks every value and rechecks the
+original via `restore_original`. Those are file-level checks. They prove the
+edited file round-trips through EmblemWeave's reader and native decoder; they
+do not prove every edit is visible in a running game.

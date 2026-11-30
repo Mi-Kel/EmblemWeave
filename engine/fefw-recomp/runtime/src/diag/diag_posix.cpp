@@ -75,9 +75,12 @@ std::vector<std::string>& files() {
 
 std::atomic<uint64_t> g_frames{0};
 
-// The crash report path and hint are read from a signal handler, so they are fixed buffers, written only by crash_install/set_hint.
+// The crash report path and hints are read from a signal handler, so they are fixed buffers, written only by
+// crash_install/set_hint. The memory hint has a slot of its own, as on Windows: a heap-commit failure is a more direct
+// cause than a setup hint, and setting or clearing one must not erase the other.
 char g_report_path[1024] = {};
 char g_hint[512] = {};
+char g_mem_hint[256] = {};
 int g_exit_code = 4;
 bool g_terminate = true;
 std::atomic<uint32_t> g_reports{0};
@@ -92,12 +95,22 @@ void write_all(int fd, const char* text, size_t n) {
 }
 
 void on_signal(int sig) {
+    char causes[768];
+    if (g_mem_hint[0] != '\0' && g_hint[0] != '\0') {
+        std::snprintf(causes, sizeof causes, "LIKELY CAUSE: %s\nLIKELY CAUSE: %s", g_mem_hint, g_hint);
+    } else if (g_mem_hint[0] != '\0') {
+        std::snprintf(causes, sizeof causes, "LIKELY CAUSE: %s", g_mem_hint);
+    } else if (g_hint[0] != '\0') {
+        std::snprintf(causes, sizeof causes, "LIKELY CAUSE: %s", g_hint);
+    } else {
+        std::snprintf(causes, sizeof causes, "LIKELY CAUSE: (none)");
+    }
     char buf[2048];
     const int n = std::snprintf(buf, sizeof buf,
                                 "HOST EXCEPTION (POSIX signal %d)\n"
                                 "  no host stack: this build has no unwinder (docs/LINUX.md)\n"
-                                "LIKELY CAUSE: %s\n",
-                                sig, g_hint[0] != '\0' ? g_hint : "(none)");
+                                "%s\n",
+                                sig, causes);
     if (n > 0) {
         write_all(STDERR_FILENO, buf, static_cast<size_t>(n < static_cast<int>(sizeof buf) ? n : sizeof buf - 1));
     }
@@ -222,6 +235,10 @@ void crash_uninstall() {}
 
 void crash_set_hint(const char* text) {
     std::snprintf(g_hint, sizeof g_hint, "%s", text != nullptr ? text : "");
+}
+
+void crash_set_memory_hint(const char* text) {
+    std::snprintf(g_mem_hint, sizeof g_mem_hint, "%s", text != nullptr ? text : "");
 }
 
 std::string crash_report_path() { return g_report_path; }

@@ -28,6 +28,9 @@ descriptive name is clearer.
 Only `main` is supported. `sdk`, `subsdk0`–`subsdk2` and `rtld` are refused by
 name. The build pipeline writes only `main` uncompressed, and a patch made
 against an uncompressed module cannot be applied safely to compressed storage.
+The patch writer also refuses an NSO whose header still carries a compression
+bit (`0x87`, ZBIC or LZ4) and leaves it byte-for-byte unchanged. A compressed
+file at that point is a staging mistake, not a valid patch target.
 
 ### Finding the build ID
 
@@ -192,6 +195,8 @@ was last built; the launcher cannot change that from outside.
 | “both write ... with different bytes” | Two active patches disagree | Disable one, or edit them into one consistent patch |
 | “the file ends before its EOF marker” / “missing its two-byte length” / “zero run length” | Truncated or malformed IPS/RLE | Rebuild the patch with a correct IPS writer |
 | “patches for sdk are not supported” | The patch targets a module other than `main` | Only `main` patches are supported |
+| “is a compressed NSO ... left unchanged” | A caller tried to patch the compressed dump instead of `game/dump/exefs/main` | Rebuild with this version; the launcher patches only the uncompressed copy. If an older build already altered a staging copy, restore/re-copy that copy (see below) |
+| “cannot prepare ... segment ... could not be decompressed: Data corruption detected” | The staged ExeFS `main` is truncated, or an older build wrote uncompressed-NSO offsets into its compressed ZBIC/ExeFS data | If the path is under `data/work/nup/<title>-v<version>` (or another launcher work folder), close the launcher, delete that version's folder and let **Detect** copy it again from your `.nup`/`.nsp`/`.xci`. If it is your own extracted dump, restore `exefs/main` from a fresh copy of the same update. The original package is not modified |
 | “the installed ExeFS patches cannot be applied, so the build stopped before lifting” | The build refused an invalid or conflicting set | Read the named file and range in the build log; fix the set and build again |
 | “the active ExeFS patches have changed since the last build” | Play is correctly refusing a stale executable | Press **Build the game**, then **Play** |
 | The mod is installed and the build succeeds, but the game looks unchanged | The patch may target code that is not reached, or the game version may differ | Check `patch-audit.json` for the file, hash and ranges; confirm the build ID; 1.1.1 is unverified |

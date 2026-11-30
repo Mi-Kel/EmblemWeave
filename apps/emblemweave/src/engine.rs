@@ -10840,15 +10840,16 @@ exit /b 0
         assert_eq!(crate::crash_report::reports_in(&dir.path().join("reports")).len(), 1);
     }
 
-    /// A wrapper can exit before the process list shows the game it started. The
-    /// watcher must keep looking for the grace period, discard the wrapper's exit
-    /// code once it adopts the game, and still report the crash evidence the game
-    /// left behind.
+    /// A wrapper can exit 0 before the process list shows the game it started.
+    /// Keeping that 0 classifies the wrapper as a normal exit and hides the
+    /// game's only crash evidence: an error line in fefw.log. The watcher must
+    /// poll for the game, discard the wrapper's code once it adopts it, and
+    /// report that log error.
     #[cfg(windows)]
     #[test]
-    fn the_watcher_adopts_a_game_that_appears_after_its_wrapper_exits() {
+    fn the_watcher_adopts_a_zero_exit_wrapper_and_reports_the_games_log_error() {
         let dir = tempfile::tempdir().unwrap();
-        let wrapper = std::process::Command::new("cmd").args(["/c", "exit", "7"]).spawn().unwrap();
+        let wrapper = std::process::Command::new("cmd").args(["/c", "exit", "0"]).spawn().unwrap();
         // A real process for the watcher to follow once the lookup finds it. It is
         // named cmd, not fefw.exe, because the lookup below is the test seam.
         let mut game = std::process::Command::new("cmd")
@@ -10868,10 +10869,12 @@ exit /b 0
             // The first lookup misses, as it can while the process list catches up.
             (probe > 0).then_some(game_pid)
         }));
-        // The crash file has to be newer than the launch stamp even when the
-        // filesystem rounds timestamps; a second of margin keeps it deterministic.
-        input.launched = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-        std::fs::write(dir.path().join("fefw_crash.txt"), "engine crash\n").unwrap();
+        // The error is appended after the launch offset, and there is no crash
+        // artifact: the log line is the only evidence that this run failed.
+        input.from = std::fs::metadata(&input.log).unwrap().len();
+        let mut log = std::fs::read_to_string(&input.log).unwrap();
+        log.push_str("[  1.500] E fefw: runtime error: the game stopped after launch\n");
+        std::fs::write(&input.log, log).unwrap();
 
         let result = watch_game(wrapper, input);
         let _ = game.wait();
@@ -10881,13 +10884,25 @@ exit /b 0
             "the watcher kept looking for the game during the grace period"
         );
         assert_eq!(result.verdict.outcome, crate::crash_report::Outcome::Unexpected);
-        assert!(result.verdict.reason.contains("crash evidence"), "{}", result.verdict.reason);
-        assert!(!result.verdict.reason.contains("code 7"), "{}", result.verdict.reason);
+        assert!(
+            result.verdict.reason.contains("log has an error in the final lines"),
+            "{}",
+            result.verdict.reason
+        );
+        assert!(
+            !result.verdict.reason.contains("exited normally"),
+            "the wrapper's zero exit must not hide the log error: {}",
+            result.verdict.reason
+        );
         let path = result.written.expect("the watcher wrote a report").expect("the report path exists");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("launcher followed a re-launched game process: yes"), "{text}");
         assert!(text.contains("exit code: (not available)"), "{text}");
-        assert!(!text.contains("7 (0x00000007)"), "{text}");
+        assert!(
+            text.contains("runtime error: the game stopped after launch"),
+            "the only crash evidence must be in the report: {text}"
+        );
+        assert!(!text.contains("the game exited normally with code 0"), "{text}");
     }
 
     /// Without a game to adopt, the wrapper is the whole run: after the grace

@@ -35,6 +35,7 @@ implements; it does not synthesize another host's names.
 | Name | Owner | Meaning |
 | --- | --- | --- |
 | `nxp.nxmod` | NXP (shared) | Version 1. The host's own `NxModApi` table. |
+| `nxp.host` | NXP (shared) | Version 1. Host id, name, version, ABI version and capabilities (Trinity's adapter). |
 | `nxp.ui` | NXP (shared) | The portable panel canvas (Trinity's adapter). |
 | `nxp.settings`, `nxp.files`, `nxp.frame` | NXP (shared) | The other NXP v1 services (Trinity's adapter). |
 | `emblemweave.*` | EmblemWeave | Host-only interfaces and game integrations. |

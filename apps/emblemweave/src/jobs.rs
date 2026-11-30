@@ -370,6 +370,24 @@ impl Ctx {
             p.log.push(format!("{:?}: {}", status, detail));
         });
     }
+
+    /// Completed and failed stages so far. An `Active` stage is the one that was
+    /// running when a job failed; `finish` has not marked it yet when the
+    /// structured failure event is built, so count it as failed here.
+    pub fn stage_summary(&self) -> (usize, usize) {
+        self.with(|p| {
+            let mut completed = 0;
+            let mut failed = 0;
+            for stage in &p.stages {
+                match stage.status {
+                    StageStatus::Done | StageStatus::Skipped => completed += 1,
+                    StageStatus::Failed | StageStatus::Active => failed += 1,
+                    StageStatus::Pending => {}
+                }
+            }
+            (completed, failed)
+        })
+    }
     fn finish(&self, result: Result<JobResult, String>) {
         if let Err(e) = &result {
             self.write(&format!("failed: {e}"));

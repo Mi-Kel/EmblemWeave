@@ -347,16 +347,69 @@ fn verify_game_exe(root: &Path) -> Result<(), String> {
     ))
 }
 
-/// Verify the final artifact, then announce the build. The event is the verdict
-/// JSON-lines consumers read, so no success event may exist before this check.
-/// Kept separate from `build` so the ordering is testable without a full build.
-fn finish_build(
-    root: &Path,
-    emitter: &BuildEventEmitter,
-    summary: BuildSummary,
-) -> Result<(), String> {
+/// The completion summary from what the job actually reached. An active stage
+/// is the one that was running when a failure unwound; the job runner marks it
+/// failed later, so count it here. Cache and memory figures are not collected by
+/// the launcher and stay zero rather than being invented.
+fn build_summary(ctx: &Ctx, emitter: &BuildEventEmitter, success: bool) -> BuildSummary {
+    let (stages_completed, stages_failed) = ctx.stage_summary();
+    let failed = if success { 0 } else { stages_failed.max(1) };
+    BuildSummary {
+        stages_completed,
+        stages_failed: failed,
+        total_warnings: emitter.warning_count(),
+        total_errors: failed,
+        cache_hits: 0,
+        cache_misses: 0,
+        peak_memory_mb: 0,
+    }
+}
+
+/// Emits exactly one `build_completed` for a started build. `succeed` is called
+/// only after the final artifact check; every other return drops the guard and
+/// reports failure, so an early `?` cannot leave the structured stream without
+/// a verdict.
+struct BuildCompletion<'a> {
+    emitter: Arc<BuildEventEmitter>,
+    summary: Box<dyn Fn(bool) -> BuildSummary + 'a>,
+    completed: bool,
+}
+
+impl<'a> BuildCompletion<'a> {
+    fn new(emitter: Arc<BuildEventEmitter>, summary: impl Fn(bool) -> BuildSummary + 'a) -> Self {
+        Self {
+            emitter,
+            summary: Box::new(summary),
+            completed: false,
+        }
+    }
+
+    fn succeed(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.emitter
+            .build_completed(true, (self.summary)(true))
+            .ok();
+        self.completed = true;
+    }
+}
+
+impl Drop for BuildCompletion<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.emitter
+                .build_completed(false, (self.summary)(false))
+                .ok();
+        }
+    }
+}
+
+/// Verify the final artifact before the success event. A verification failure
+/// returns to the guard, which emits `build_completed(false)`.
+fn finish_build(root: &Path, completion: &mut BuildCompletion<'_>) -> Result<(), String> {
     verify_game_exe(root)?;
-    emitter.build_completed(true, summary).ok();
+    completion.succeed();
     Ok(())
 }
 
@@ -3912,6 +3965,14 @@ pub fn build(
     };
     event_emitter.build_started(&fingerprint, build_config).ok();
 
+    // From here on every failure must end the structured stream with one
+    // build_completed(false). The guard also carries the summary closure so the
+    // event describes the stages this attempt actually reached.
+    let summary_emitter = event_emitter.clone();
+    let mut completion = BuildCompletion::new(event_emitter.clone(), move |success| {
+        build_summary(ctx, &summary_emitter, success)
+    });
+
     // Prepare build environment using ToolchainManager
     let resolved_env = toolchain_mgr.prepare_build_env().map_err(|e| e.to_string())?;
 
@@ -4801,16 +4862,10 @@ pub fn build(
         ));
     }
 
-    let summary = BuildSummary {
-        stages_completed: 8,
-        stages_failed: 0,
-        total_warnings: 0,
-        total_errors: 0,
-        cache_hits: 0,
-        cache_misses: 0,
-        peak_memory_mb: 0,
-    };
-    finish_build(&root, &event_emitter, summary)?;
+    finish_build(&root, &mut completion)?;
+    // The guard holds an emitter clone; release it before waiting for the
+    // consumer, or the channel stays open and the consumer waits for ever.
+    drop(completion);
 
     // The manager holds its own handle to the emitter. Dropping only the local one leaves the channel open, so
     // the consumer waits for an event that never comes and `join()` never returns: the build printed its last
@@ -7461,31 +7516,44 @@ mod tests {
         assert!(verify_game_exe(dir.path()).is_ok(), "{}", exe.display());
     }
 
-    fn summary() -> BuildSummary {
+    fn test_summary(success: bool) -> BuildSummary {
         BuildSummary {
-            stages_completed: 8,
-            stages_failed: 0,
-            total_warnings: 0,
-            total_errors: 0,
+            stages_completed: if success { 8 } else { 4 },
+            stages_failed: if success { 0 } else { 1 },
+            total_warnings: 1,
+            total_errors: if success { 0 } else { 1 },
             cache_hits: 0,
             cache_misses: 0,
             peak_memory_mb: 0,
         }
     }
 
-    /// The final artifact check runs before the event that JSON-lines consumers
-    /// read as the build verdict. A missing executable must produce no success
-    /// event at all, not success followed by a failed job.
+    /// The final artifact check runs before the success event. When it fails,
+    /// the completion guard still ends the stream with exactly one failure
+    /// verdict and the stages the attempt reached, not a silent return.
     #[test]
-    fn a_failed_final_check_does_not_announce_build_success() {
+    fn a_failed_final_check_announces_build_failure_once() {
         let dir = tempfile::tempdir().unwrap();
         let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
-        let err = finish_build(dir.path(), &emitter, summary()).unwrap_err();
+        let emitter = Arc::new(emitter);
+        let mut completion = BuildCompletion::new(emitter.clone(), test_summary);
+        let err = finish_build(dir.path(), &mut completion).unwrap_err();
         assert!(err.contains("does not exist"), "{err}");
-        assert!(
-            events.try_recv().is_err(),
-            "a failed final check must not emit build_completed"
-        );
+        drop(completion);
+
+        match events.try_recv().expect("the failure event is emitted") {
+            crate::toolchain_manager::BuildEvent::BuildCompleted {
+                success, summary, ..
+            } => {
+                assert!(!success);
+                assert_eq!(summary.stages_completed, 4);
+                assert_eq!(summary.stages_failed, 1);
+                assert_eq!(summary.total_warnings, 1);
+                assert_eq!(summary.total_errors, 1);
+            }
+            _ => panic!("expected build_completed"),
+        }
+        assert!(events.try_recv().is_err(), "exactly one completion event");
     }
 
     #[test]
@@ -7493,12 +7561,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_exe(dir.path(), &minimal_pe());
         let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
-        finish_build(dir.path(), &emitter, summary()).unwrap();
-        let event = events.try_recv().expect("the success event is emitted");
-        assert!(matches!(
-            event,
-            crate::toolchain_manager::BuildEvent::BuildCompleted { success: true, .. }
-        ));
+        let emitter = Arc::new(emitter);
+        let mut completion = BuildCompletion::new(emitter.clone(), test_summary);
+        finish_build(dir.path(), &mut completion).unwrap();
+        drop(completion);
+
+        match events.try_recv().expect("the success event is emitted") {
+            crate::toolchain_manager::BuildEvent::BuildCompleted {
+                success, summary, ..
+            } => {
+                assert!(success);
+                assert_eq!(summary.stages_completed, 8);
+                assert_eq!(summary.stages_failed, 0);
+                assert_eq!(summary.total_warnings, 1);
+                assert_eq!(summary.total_errors, 0);
+            }
+            _ => panic!("expected build_completed"),
+        }
         assert!(events.try_recv().is_err(), "exactly one completion event");
     }
 
@@ -10849,7 +10928,10 @@ exit /b 0
     #[test]
     fn the_watcher_adopts_a_zero_exit_wrapper_and_reports_the_games_log_error() {
         let dir = tempfile::tempdir().unwrap();
-        let wrapper = std::process::Command::new("cmd").args(["/c", "exit", "0"]).spawn().unwrap();
+        let wrapper = std::process::Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .unwrap();
         // A real process for the watcher to follow once the lookup finds it. It is
         // named cmd, not fefw.exe, because the lookup below is the test seam.
         let mut game = std::process::Command::new("cmd")
@@ -10883,9 +10965,15 @@ exit /b 0
             probes.load(std::sync::atomic::Ordering::SeqCst) > 1,
             "the watcher kept looking for the game during the grace period"
         );
-        assert_eq!(result.verdict.outcome, crate::crash_report::Outcome::Unexpected);
+        assert_eq!(
+            result.verdict.outcome,
+            crate::crash_report::Outcome::Unexpected
+        );
         assert!(
-            result.verdict.reason.contains("log has an error in the final lines"),
+            result
+                .verdict
+                .reason
+                .contains("log has an error in the final lines"),
             "{}",
             result.verdict.reason
         );
@@ -10894,15 +10982,24 @@ exit /b 0
             "the wrapper's zero exit must not hide the log error: {}",
             result.verdict.reason
         );
-        let path = result.written.expect("the watcher wrote a report").expect("the report path exists");
+        let path = result
+            .written
+            .expect("the watcher wrote a report")
+            .expect("the report path exists");
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("launcher followed a re-launched game process: yes"), "{text}");
+        assert!(
+            text.contains("launcher followed a re-launched game process: yes"),
+            "{text}"
+        );
         assert!(text.contains("exit code: (not available)"), "{text}");
         assert!(
             text.contains("runtime error: the game stopped after launch"),
             "the only crash evidence must be in the report: {text}"
         );
-        assert!(!text.contains("the game exited normally with code 0"), "{text}");
+        assert!(
+            !text.contains("the game exited normally with code 0"),
+            "{text}"
+        );
     }
 
     /// Without a game to adopt, the wrapper is the whole run: after the grace
@@ -10911,7 +11008,10 @@ exit /b 0
     #[test]
     fn the_watcher_keeps_the_wrapper_exit_when_no_game_appears() {
         let dir = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new("cmd").args(["/c", "exit", "7"]).spawn().unwrap();
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "7"])
+            .spawn()
+            .unwrap();
         let mut input = watched_child(dir.path());
         input.follow_game = true;
         input.follow_grace = std::time::Duration::from_millis(100);
@@ -10919,12 +11019,28 @@ exit /b 0
 
         let result = watch_game(child, input);
 
-        assert_eq!(result.verdict.outcome, crate::crash_report::Outcome::Unexpected);
-        assert!(result.verdict.reason.contains("exited with code 7"), "{}", result.verdict.reason);
-        let path = result.written.expect("the watcher wrote a report").expect("the report path exists");
+        assert_eq!(
+            result.verdict.outcome,
+            crate::crash_report::Outcome::Unexpected
+        );
+        assert!(
+            result.verdict.reason.contains("exited with code 7"),
+            "{}",
+            result.verdict.reason
+        );
+        let path = result
+            .written
+            .expect("the watcher wrote a report")
+            .expect("the report path exists");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("exited with code 7"), "{text}");
-        assert!(text.contains("launcher followed a re-launched game process: no"), "{text}");
-        assert_eq!(crate::crash_report::reports_in(&dir.path().join("reports")).len(), 1);
+        assert!(
+            text.contains("launcher followed a re-launched game process: no"),
+            "{text}"
+        );
+        assert_eq!(
+            crate::crash_report::reports_in(&dir.path().join("reports")).len(),
+            1
+        );
     }
 }

@@ -15,6 +15,7 @@ pub mod performance;
 pub mod recompile;
 pub mod report_issue;
 pub mod requirements;
+pub mod reweaver;
 pub mod saves;
 pub mod setup;
 pub mod troubleshoot;

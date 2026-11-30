@@ -1038,6 +1038,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .as_ref()
         .map(|scan| scan.installed.clone())
         .unwrap_or_default();
+    // ReWeaver's own section exists only while its files validate; the
+    // GameBanana section carries the install offer when they do not.
+    let reweaver_present = app.reweaver_ui.present();
     let shared = app
         .mods_ui
         .scan
@@ -1448,6 +1451,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.trinity_ui.take_refresh() {
         app.mods_ui.invalidate_scan();
     }
+    if reweaver_present {
+        crate::pages::reweaver::section(ui, &p, &mut app.reweaver_ui);
+    }
 
     widgets::section(ui, &p, "Conflicts", |ui| {
         let on = installed.iter().filter(|m| m.enabled).count();
@@ -1673,6 +1679,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     });
 
     widgets::section(ui, &p, "GameBanana", |ui| {
+        crate::pages::reweaver::install_row(ui, &p, &mut app.reweaver_ui);
+        ui.add_space(theme::SPACE_S);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Fire Emblem: Fortune's Weave mods, newest first.").color(p.body));
             if widgets::button(ui, &p, if app.mods_ui.browse.is_empty() { "Load list" } else { "Refresh" }, app.mods_ui.listing.is_none()).clicked() {

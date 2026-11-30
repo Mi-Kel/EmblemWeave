@@ -222,6 +222,7 @@ pub struct App {
     pub trouble_ui: pages::troubleshoot::Ui,
     pub mods_ui: pages::mods::Ui,
     pub trinity_ui: pages::trinity::Ui,
+    pub reweaver_ui: pages::reweaver::Ui,
     pub cheats_ui: pages::cheats::Ui,
     /// The game's `[pad]` settings as the Controls page last read them.
     pub tuning: Option<pad::Tuning>,
@@ -405,6 +406,7 @@ impl App {
             trouble_ui: Default::default(),
             mods_ui: Default::default(),
             trinity_ui: Default::default(),
+            reweaver_ui: Default::default(),
             cheats_ui: Default::default(),
             tuning: None,
             frames: Default::default(),

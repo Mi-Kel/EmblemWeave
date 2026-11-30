@@ -3167,12 +3167,51 @@ pub fn build(
     // reads it; the user's dump and the built Windows exe are never touched.
     ctx.start(1);
     let ex = exefs.display().to_string();
-    run(
-        ctx,
-        &root,
-        &py,
-        &["-I", "tools\\nso\\prepare_exefs.py", "--exefs", &ex],
-    )?;
+    // The launcher's copy is the only ExeFS this build may write. If an older
+    // release patched the compressed staging file, or a copy was cut short, the
+    // package can refill it: the player does not have to delete the work folder
+    // by hand, and the original dump is still only read.
+    let mut rebuilt = false;
+    match crate::gamedata::restore_work_exefs(&exefs, Some(&romfs)) {
+        Ok(Some(note)) => {
+            ctx.log(note);
+            rebuilt = true;
+        }
+        Ok(None) => {}
+        Err(why) => ctx.log(format!(
+            "the launcher's ExeFS copy could not be rebuilt before preparing it: {why}"
+        )),
+    }
+    let prepare = || {
+        run(
+            ctx,
+            &root,
+            &py,
+            &["-I", "tools\\nso\\prepare_exefs.py", "--exefs", &ex],
+        )
+    };
+    let prepared = match prepare() {
+        Ok(()) => Ok(()),
+        // A pre-flight repair already put the package's own bytes in place;
+        // failing again means the source is the problem, not the copy.
+        Err(first) if rebuilt => Err(first),
+        // A copy patched by an earlier build after the pre-flight check, or a
+        // package format whose compression only Python can validate, is caught
+        // here: rebuild from the package and prepare once more.
+        Err(first) => match crate::gamedata::restore_work_exefs(&exefs, Some(&romfs)) {
+            Ok(Some(note)) => {
+                ctx.log(note);
+                prepare().map_err(|again| {
+                    format!(
+                        "{first}\n\nThe launcher rebuilt its own ExeFS copy from the original package and tried once more, and preparation failed the same way. That points at the package or the dump, not at the copy; the original files were not modified.\n\n{again}"
+                    )
+                })
+            }
+            Ok(None) => Err(first),
+            Err(why) => Err(format!("{first}\n\n{why}")),
+        },
+    };
+    prepared?;
     let mods_dir = run_dir().map(|d| d.join("mods")).unwrap_or_default();
     let (patch_plan, patch_applied) = match patch_lifted_exefs(&root, &mods_dir) {
         Ok(done) => done,

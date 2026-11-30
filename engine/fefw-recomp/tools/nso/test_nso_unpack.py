@@ -69,6 +69,56 @@ class NsoValidationTests(unittest.TestCase):
         self.assertIn('ZBIC', message)
         self.assertIn('Data corruption detected', message)
 
+    def test_a_valid_zbic_segment_decompresses_and_clears_the_flag(self):
+        class FakeZbic:
+            @staticmethod
+            def decompress(blob):
+                assert blob == b'Z' * 9
+                return b'hello world'
+
+        original = nso_image([(b'Z' * 9, 11), (b'', 0), (b'', 0)], flags=0x81)
+        with mock.patch.dict(sys.modules, {'zbic': FakeZbic}):
+            out, flags = nso.unpack(original, 'compressed/main')
+        self.assertEqual(flags, 0x81)
+        self.assertEqual(out[nso.HEADER_SIZE:nso.HEADER_SIZE + 11], b'hello world')
+        # The rebuilt header describes stored bytes, not a compressed stream.
+        self.assertEqual(struct.unpack_from('<I', out, 0x0C)[0] & 0x87, 0)
+        self.assertEqual(
+            struct.unpack_from('<I', out, nso.SEG_FILE_SIZE[0])[0], 11
+        )
+
+    def test_an_uncompressed_flag_with_a_different_stored_size_is_refused(self):
+        original = nso_image([(b'abc', 3), (b'', 0), (b'', 0)])
+        patched = bytearray(original) + b'x'
+        # The flags say uncompressed, but the header claims 4 stored bytes for
+        # a 3-byte segment. A stale copy that was patched in place looks like
+        # this, and it must not be copied through as valid.
+        struct.pack_into('<I', patched, nso.SEG_FILE_SIZE[0], 4)
+        with self.assertRaises(nso.NsoError) as caught:
+            nso.unpack(bytes(patched), 'stale/main')
+        message = str(caught.exception)
+        self.assertIn('stale/main', message)
+        self.assertIn('segment 0 (text)', message)
+        self.assertIn('not marked compressed', message)
+
+    def test_a_segment_inside_the_header_is_refused(self):
+        original = nso_image([(b'abc', 3), (b'', 0), (b'', 0)])
+        patched = bytearray(original)
+        struct.pack_into('<I', patched, nso.SEG_HDR[0], 0x80)
+        with self.assertRaises(nso.NsoError) as caught:
+            nso.unpack(bytes(patched), 'overlap/main')
+        message = str(caught.exception)
+        self.assertIn('segment 0 (text)', message)
+        self.assertIn('inside the', message)
+
+    def test_a_segment_without_stored_bytes_is_refused(self):
+        original = nso_image([(b'', 4), (b'', 0), (b'', 0)])
+        with self.assertRaises(nso.NsoError) as caught:
+            nso.unpack(original, 'empty/main')
+        message = str(caught.exception)
+        self.assertIn('segment 0 (text)', message)
+        self.assertIn('no stored bytes', message)
+
     def test_hash_mismatch_is_a_damaged_dump(self):
         original = nso_image([(b'abc', 3), (b'', 0), (b'', 0)], flags=0x08, hashes=[b'\x00' * 32])
         with self.assertRaises(nso.NsoError) as caught:

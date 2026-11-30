@@ -19,6 +19,12 @@ pub fn note(line: &str) {
     }
 }
 
+/// The most recent launcher notes, for an automatic crash report that is not the
+/// launcher's own panic bundle.
+pub fn recent() -> Vec<String> {
+    RECENT.lock().map(|r| r.clone()).unwrap_or_default()
+}
+
 pub fn reports_dir() -> Option<PathBuf> {
     Config::dir().map(|d| d.join("crashes"))
 }

@@ -348,6 +348,16 @@ pub fn bundle(app: &App, note: &str) -> Result<PathBuf, String> {
             copy_file(&dir.join(name), &dst.join(name));
         }
     }
+    // The automatic reports are the first thing a crash issue needs; include the
+    // newest few so the ZIP can be attached instead of hunting for them.
+    if let Some(dir) = crate::crash_report::reports_dir() {
+        let dst = work.join("crash-reports");
+        for report in crate::crash_report::reports_in(&dir).into_iter().take(3) {
+            if let Some(name) = report.file_name() {
+                copy_file(&report, &dst.join(name));
+            }
+        }
+    }
     if crate::crash::reports_dir().is_some() {
         let dst = work.join("crash");
         for report in crate::crash::reports().into_iter().take(3) {

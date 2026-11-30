@@ -27,6 +27,10 @@ pub struct State {
     save_error: Option<String>,
     notice: Option<(String, Tone)>,
     reset_armed: bool,
+    /// The automatic crash report the player chose, and its text when the
+    /// preview is open. The newest report is used until another is picked.
+    crash_selected: Option<PathBuf>,
+    crash_preview: Option<(PathBuf, String)>,
 }
 
 impl State {
@@ -103,6 +107,8 @@ pub fn workspace(app: &App, ui: &mut egui::Ui, p: &Palette, state: &mut State) {
     }
 
     intro(ui, p);
+    ui.add_space(theme::SPACE_M);
+    crash_report_panel(ui, p, state);
     ui.add_space(theme::SPACE_M);
 
     ui.label(RichText::new("1 · What kind of report is this?").font(theme::semibold(13.0)).color(p.ink));
@@ -186,6 +192,221 @@ fn intro(ui: &mut egui::Ui, p: &Palette) {
                 });
             });
         });
+}
+
+/// The automatic crash report, where the reporter already is: choose a run,
+/// read it, attach it to this issue, copy it, or paste its text into the
+/// description. Nothing is uploaded here and no report is deleted.
+fn crash_report_panel(ui: &mut egui::Ui, p: &Palette, state: &mut State) {
+    let reports = crate::crash_report::reports();
+    widgets::section(ui, p, "Automatic crash report", |ui| {
+        if reports.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No automatic crash report exists yet. When the game ends unexpectedly, the launcher writes one here and shows a notification; nothing is uploaded.",
+                )
+                .size(11.5)
+                .color(p.muted),
+            );
+            if let Some(dir) = crate::crash_report::reports_dir() {
+                if widgets::button(ui, p, "Open the crash reports folder", true).clicked() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                }
+            }
+            return;
+        }
+
+        let selected = state
+            .crash_selected
+            .clone()
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| reports[0].clone());
+        ui.label(
+            RichText::new(
+                "Written automatically when the game stopped unexpectedly. Choose the run to report, review it, then attach it to this issue or paste its text. The newest report is selected first.",
+            )
+            .size(11.0)
+            .color(p.muted),
+        );
+        ui.add_space(theme::SPACE_XS);
+        egui::ComboBox::from_id_salt("issue-crash-report")
+            .width(460.0)
+            .selected_text(
+                selected
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| selected.display().to_string()),
+            )
+            .show_ui(ui, |ui| {
+                for report in &reports {
+                    let name = report
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| report.display().to_string());
+                    if ui.selectable_label(report == &selected, name).clicked() {
+                        state.crash_selected = Some(report.clone());
+                        state.crash_preview = None;
+                    }
+                }
+            });
+
+        let size = std::fs::metadata(&selected).map(|m| crate::fmt_size(m.len())).unwrap_or_else(|_| "size unavailable".into());
+        let written = std::fs::metadata(&selected)
+            .and_then(|m| m.modified())
+            .map(crate::crash_report::fmt_time)
+            .unwrap_or_else(|_| "time unavailable".into());
+        let attached = state.draft.attachments.iter().any(|a| {
+            a.path == selected
+                || matches!(
+                    (a.path.canonicalize(), selected.canonicalize()),
+                    (Ok(a), Ok(b)) if a == b
+                )
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            widgets::pill(ui, p, &size, Tone::Neutral);
+            widgets::pill(ui, p, &written, Tone::Neutral);
+            if attached {
+                widgets::pill(ui, p, "attached to this issue", Tone::Ok);
+            } else {
+                widgets::pill(ui, p, "not attached yet", Tone::Warn);
+            }
+        });
+        ui.add_space(4.0);
+        let previewing = state
+            .crash_preview
+            .as_ref()
+            .is_some_and(|(path, _)| path == &selected);
+        let mut attach = false;
+        let mut copy = false;
+        let mut toggle_preview = false;
+        let mut paste = false;
+        let mut open = false;
+        ui.horizontal_wrapped(|ui| {
+            if widgets::button(
+                ui,
+                p,
+                if attached { "Attached to this issue" } else { "Attach to this issue" },
+                !attached,
+            )
+            .on_hover_text(crate::i18n::tr("Adds this report file to the attachments that travel with the prepared report. You still submit on GitHub."))
+            .clicked()
+            {
+                attach = true;
+            }
+            if widgets::button(ui, p, "Copy report", true)
+                .on_hover_text(crate::i18n::tr("Copies the complete text to the clipboard so it can be pasted into an issue."))
+                .clicked()
+            {
+                copy = true;
+            }
+            if widgets::button(ui, p, if previewing { "Hide preview" } else { "Preview" }, true).clicked() {
+                toggle_preview = true;
+            }
+            if widgets::button(ui, p, "Paste into description", true)
+                .on_hover_text(crate::i18n::tr("Appends the report text to the description above. A long report is shortened; attach the file for the complete text."))
+                .clicked()
+            {
+                paste = true;
+            }
+            if widgets::button(ui, p, "Open", true).clicked() {
+                open = true;
+            }
+        });
+
+        if attach {
+            match issue_report::add_attachment(&mut state.draft, &selected) {
+                AddResult::Added(a) => {
+                    state.notice = Some((format!("Attached {} ({})", a.name, crate::fmt_size(a.size)), Tone::Ok));
+                    state.changed();
+                }
+                AddResult::Duplicate(why) => state.notice = Some((why, Tone::Warn)),
+                AddResult::Rejected(why) => state.notice = Some((why, Tone::Bad)),
+            }
+        }
+        if copy {
+            match crate::crash_report::read(&selected) {
+                Ok(text) => {
+                    ui.ctx().copy_text(text);
+                    state.notice = Some(("The complete crash report was copied to the clipboard.".into(), Tone::Ok));
+                }
+                Err(e) => state.notice = Some((format!("The crash report could not be read: {e}"), Tone::Bad)),
+            }
+        }
+        if toggle_preview {
+            if previewing {
+                state.crash_preview = None;
+            } else {
+                match crate::crash_report::read(&selected) {
+                    Ok(text) => state.crash_preview = Some((selected.clone(), text)),
+                    Err(e) => state.notice = Some((format!("The crash report could not be read: {e}"), Tone::Bad)),
+                }
+            }
+        }
+        if paste {
+            match crate::crash_report::read(&selected) {
+                Ok(text) => {
+                    const MAX_PASTE: usize = 12_000;
+                    let cut = text.chars().count() > MAX_PASTE;
+                    let body: String = if cut { text.chars().take(MAX_PASTE).collect() } else { text };
+                    if !state.draft.description.trim().is_empty() {
+                        state.draft.description.push_str("\n\n");
+                    }
+                    state.draft.description.push_str("### Automatic crash report\n\n```text\n");
+                    state.draft.description.push_str(&body);
+                    if cut {
+                        state.draft.description.push_str("\n… (shortened here; attach the report file for the complete text)");
+                    }
+                    state.draft.description.push_str("\n```\n");
+                    state.changed();
+                    state.notice = Some((
+                        if cut {
+                            "The report was pasted into the description, shortened to 12,000 characters. Attach the file for the complete text."
+                        } else {
+                            "The complete report was pasted into the description."
+                        }
+                        .into(),
+                        if cut { Tone::Warn } else { Tone::Ok },
+                    ));
+                }
+                Err(e) => state.notice = Some((format!("The crash report could not be read: {e}"), Tone::Bad)),
+            }
+        }
+        if open {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", selected.display()))
+                .spawn();
+        }
+
+        if let Some((path, text)) = &state.crash_preview {
+            if path == &selected {
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_S))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("issue-crash-preview")
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(text).font(theme::mono(10.5)).color(p.body));
+                            });
+                    });
+            }
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "The report can contain local folder paths, your Windows user name, the GPU model and driver version. Passwords, tokens and environment variables are not collected; obvious secret assignments are replaced. Reports stay on this PC until you delete them and are never uploaded automatically. Review it before attaching.",
+            )
+            .size(10.5)
+            .color(p.muted),
+        );
+    });
 }
 
 fn categories(ui: &mut egui::Ui, p: &Palette, state: &mut State) {
@@ -510,17 +731,9 @@ fn recent_logs() -> Vec<PathBuf> {
             files.push(path);
         }
     }
-    if let Some(dir) = crate::crash::reports_dir() {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut reports: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect();
-            reports.sort();
-            files.extend(reports.into_iter().rev().take(3));
-        }
-    }
+    // The textual reports the launcher writes itself; the newest three are the
+    // ones a fresh issue is likely about.
+    files.extend(crate::crash_report::reports().into_iter().take(3));
     files
 }
 

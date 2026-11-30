@@ -23,7 +23,7 @@ use crate::jobs::{Ctx, JobResult, StageStatus};
 use crate::process::hidden;
 use crate::toolchain_manager::{BuildConfig, BuildEventEmitter, BuildSummary, ToolchainManager};
 use serde_json;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -5482,7 +5482,7 @@ fn remove_ini_key(text: &str, section: &str, key: &str) -> String {
 /// this GPU and driver, and the boot shader pack derived from the translated
 /// shaders. Both are rebuilt on demand. The translated `.spv` files are not:
 /// they are a build product and deleting them would turn a reset into a rebuild.
-fn clear_derived_graphics_files(
+fn derived_graphics_files(
     run: &Path,
     root: Option<&Path>,
     ini: &std::collections::HashMap<String, String>,
@@ -5516,9 +5516,28 @@ fn clear_derived_graphics_files(
         }
     }
     files
+}
+
+fn clear_derived_graphics_files(
+    run: &Path,
+    root: Option<&Path>,
+    ini: &std::collections::HashMap<String, String>,
+) -> Vec<PathBuf> {
+    derived_graphics_files(run, root, ini)
         .into_iter()
         .filter(|p| std::fs::remove_file(p).is_ok())
         .collect()
+}
+
+/// The pipeline cache and boot shader packs a crash report should describe.
+/// These are exactly the files a graphics reset deletes, so the report answers
+/// whether a stale cache was present when the game stopped.
+pub fn graphics_cache_files() -> Vec<PathBuf> {
+    let Some(run) = run_dir() else { return Vec::new() };
+    let ini = std::fs::read_to_string(run.join("fefw.ini"))
+        .map(|text| ini_parse(&text))
+        .unwrap_or_default();
+    derived_graphics_files(&run, root().as_deref(), &ini)
 }
 
 /// Make Reset graphics a real reset: force the defaults over values the game's
@@ -5677,17 +5696,20 @@ fn last_error_since(log: &Path, from: u64) -> Option<String> {
 
 /// The newest error ReShade wrote after this launch, if any. A shader preset
 /// that fails to compile is ReShade's failure, not the engine's: the layer logs
-/// it in `ReShade.log` beside `fefw.exe`, where fefw.log never sees it. Only a
-/// line written after the launch counts, so an old preset error from a previous
-/// session cannot be blamed for this one. The two-second allowance covers the
-/// coarse timestamps some filesystems store.
-fn reshade_problem_since(dir: &Path, launched: std::time::SystemTime) -> Option<String> {
+/// it in `ReShade.log` beside `fefw.exe`, where fefw.log never sees it. The
+/// caller records the file's length before starting the game, so only text
+/// appended by this launch is read; a stale preset error from a previous session
+/// cannot be blamed for this one, even when timestamps are coarse or the clock
+/// moved. A log that got shorter was started over, so it is read whole.
+fn reshade_problem_since(dir: &Path, from: u64) -> Option<String> {
     let log = dir.join("ReShade.log");
-    let modified = std::fs::metadata(&log).ok()?.modified().ok()?;
-    if modified + std::time::Duration::from_secs(2) < launched {
+    let len = std::fs::metadata(&log).ok()?.len();
+    if len <= from {
         return None;
     }
-    let text = std::fs::read_to_string(log).ok()?;
+    let bytes = std::fs::read(&log).ok()?;
+    let start = if bytes.len() < from as usize { 0 } else { from as usize };
+    let text = String::from_utf8_lossy(&bytes[start..]);
     text.lines()
         .rev()
         .find(|l| {
@@ -5727,71 +5749,142 @@ fn tidy_link_temps(builds: &Path) -> usize {
     gone
 }
 
-/// Watch a launch until it draws or gives up. The engine logs "fps N, …" only
-/// when a frame is presented, so a window that stays black while the sound
-/// plays is exactly a run with no such line: it is named here instead of
-/// leaving the player with nothing to report but "black screen".
-fn watch_first_frame(
-    mut child: std::process::Child,
+/// Everything the watcher needs after the process starts. The config and paths
+/// travel with it because the game can outlive the frame that launched it.
+struct LaunchWatch {
     log: PathBuf,
     from: u64,
     game_dir: PathBuf,
     reshade_on: bool,
+    /// `ReShade.log` length before the game started; only what was appended after
+    /// that point can describe this launch.
+    reshade_from: u64,
     launched: std::time::SystemTime,
-) {
+    config: crate::config::Config,
+    exe: PathBuf,
+    run_dir: PathBuf,
+    root: PathBuf,
+    report_dir: PathBuf,
+    /// Windows event-log and dump collection. Off in the unit test so it does not
+    /// depend on WER settings or on this PC's event log.
+    native_evidence: bool,
+    /// Follow a `fefw.exe` that outlived the process the launcher started. Off in
+    /// the unit test so a game running beside the test cannot be adopted.
+    follow_game: bool,
+}
+
+/// Whether a crash/fatal file was written at or after the launch. The engine
+/// writes beside `fefw.exe`; older layouts put copies in the run folder.
+fn artifact_is_new(run: &Path, game_dir: &Path, name: &str, launched: std::time::SystemTime) -> bool {
+    [game_dir.join(name), run.join(name)]
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .filter_map(|m| m.modified().ok())
+        .any(|t| t >= launched)
+}
+
+/// Watch a launch until the game process ends. A first frame is good news, not
+/// the end of the watch: a crash during gameplay must still be seen. A wrapper
+/// that exits after starting `fefw.exe` is followed rather than mistaken for the
+/// game. When the run ends unexpectedly, one diagnostic report is written and
+/// queued for the window.
+fn watch_launch(child: std::process::Child, input: LaunchWatch) {
     WATCHING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::thread::spawn(move || {
         let _done = WatchGuard;
-        let started = std::time::Instant::now();
-        let mut offset = from;
+        let result = watch_game(child, input);
+        match &result.written {
+            Ok(Some(path)) => {
+                crate::crash::note(&format!("crash report written: {}", path.display()));
+                let summary = format!(
+                    "{} (confidence: {}).",
+                    result.verdict.reason,
+                    result.verdict.confidence.label()
+                );
+                crate::crash_report::push_notice(crate::crash_report::Notice::created(
+                    path.clone(),
+                    &result.verdict,
+                    summary,
+                    crate::crash_report::fallback_text(&result.verdict, "the report file is the complete copy"),
+                ));
+            }
+            Ok(None) => {
+                crate::crash::note(&format!("game ended: {}", result.verdict.reason));
+            }
+            Err(error) => {
+                crate::crash::note(&format!("crash report could not be written: {error}"));
+                crate::crash_report::push_notice(crate::crash_report::Notice::failed(
+                    &result.verdict,
+                    error.clone(),
+                    crate::crash_report::fallback_text(&result.verdict, error),
+                ));
+            }
+        }
+    });
+}
+
+/// The watch itself, without the thread: this is what the tests drive with a
+/// real child process. It keeps watching after the first frame so a crash during
+/// gameplay is still seen, and it only writes something when the run did not end
+/// normally.
+fn watch_game(child: std::process::Child, input: LaunchWatch) -> crate::crash_report::Recorded {
+    let started = std::time::Instant::now();
+        let mut offset = input.from;
+        let mut first_frame_seen = false;
+        let mut told_no_frame = false;
+        let child_pid = child.id();
+        let mut current = Some(child);
+        let mut exit_code = None;
+        let mut adopted_pid = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            if let Ok(Some(status)) = child.try_wait() {
-                if !status.success() {
-                    let mut why = last_error_since(&log, from)
-                        .map(|e| format!(" Last line: {e}"))
-                        .unwrap_or_default();
-                    if reshade_on {
-                        if let Some(problem) = reshade_problem_since(&game_dir, launched) {
-                            why.push_str(&format!(
-                                " ReShade is on and its log reports: {problem} Press Reset graphics to switch it off and clear \
-                                 the shader caches; if the game then starts, the preset is what failed."
-                            ));
+            if let Some(child) = current.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exit_code = status.code();
+                        // A launcher or compatibility wrapper can create the game and exit first.
+                        // Follow a fefw.exe that started after this launch, never an older instance.
+                        let adopted = if input.follow_game {
+                            crate::crash_report::follow_after_exit(child_pid, || {
+                                crate::cheats::process::find(crate::cheats::GAME_EXE)
+                                    .filter(|pid| crate::crash_report::process_started_after(*pid, input.launched))
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(pid) = adopted {
+                            adopted_pid = Some(pid);
+                            current = None;
+                            continue;
                         }
+                        break;
                     }
-                    let crash = game_dir.join("fefw_crash.txt");
-                    let crash_is_new = std::fs::metadata(&crash)
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|t| t >= launched);
-                    if crash_is_new {
-                        why.push_str(
-                            " A crash report was written beside the game (fefw_crash.txt); the diagnostic report includes it.",
-                        );
-                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            } else if let Some(pid) = adopted_pid {
+                if !crate::crash_report::pid_alive(pid) {
+                    break;
+                }
+            } else {
+                break;
+            }
+            let text = new_log_text(&input.log, &mut offset);
+            if !first_frame_seen {
+                if let Some(fps) = presented_fps(&text) {
+                    first_frame_seen = true;
                     alert(
                         format!(
-                            "The game exited after {} s without finishing (code {:?}).{why} The Game Log has everything it printed.",
-                            started.elapsed().as_secs(),
-                            status.code()
+                            "The game presented its first frame after {} s ({fps:.1} fps).",
+                            started.elapsed().as_secs()
                         ),
-                        false,
+                        true,
                     );
                 }
-                return;
             }
-            let text = new_log_text(&log, &mut offset);
-            if let Some(fps) = presented_fps(&text) {
-                alert(
-                    format!(
-                        "The game presented its first frame after {} s ({fps:.1} fps).",
-                        started.elapsed().as_secs()
-                    ),
-                    true,
-                );
-                return;
-            }
-            if started.elapsed().as_secs() >= 90 {
-                let gpu = gpu_name(&std::fs::read_to_string(&log).unwrap_or_default())
+            if !first_frame_seen && !told_no_frame && started.elapsed().as_secs() >= 90 {
+                told_no_frame = true;
+                let gpu = gpu_name(&std::fs::read_to_string(&input.log).unwrap_or_default())
                     .unwrap_or_else(|| "the graphics card it picked".into());
                 alert(
                     format!(
@@ -5800,10 +5893,68 @@ It is running on {gpu}. Try Windowed or Borderless on Graphics, update that card
                     ),
                     false,
                 );
-                return;
             }
         }
-    });
+
+        let ran_for = started.elapsed();
+        let recent_log = crate::crash_report::tail_since(&input.log, input.from, 80).unwrap_or_default();
+        let error_line = last_error_since(&input.log, input.from);
+        let crash_artifact = artifact_is_new(&input.run_dir, &input.game_dir, "fefw_crash.txt", input.launched)
+            || artifact_is_new(&input.run_dir, &input.game_dir, "fefw_fatal.txt", input.launched);
+        let event = if input.native_evidence {
+            crate::crash_report::crash_event_since(crate::cheats::GAME_EXE, input.launched)
+        } else {
+            None
+        };
+        let dump = if !input.native_evidence {
+            None
+        } else if crate::crash_report::dumps_enabled() {
+            crate::crash_report::find_dump_since_wait(input.launched, "fefw", std::time::Duration::from_secs(4))
+        } else {
+            crate::crash_report::find_dump_since(input.launched, "fefw")
+        };
+        let evidence = crate::crash_report::Evidence {
+            exit_code,
+            adopted: adopted_pid.is_some(),
+            user_stopped: crate::crash_report::was_user_stopped(adopted_pid.or(Some(child_pid))),
+            launcher_closing: crate::crash_report::launcher_closing(),
+            crash_artifact,
+            windows_event: event.is_some(),
+            error_line: error_line.is_some(),
+            first_frame_seen,
+            ran_for,
+            recent_log,
+        };
+        let incident = crate::crash_report::Incident {
+            config: &input.config,
+            exe: &input.exe,
+            run_dir: &input.run_dir,
+            root: Some(input.root.as_path()),
+            launched: input.launched,
+            exit_code,
+            adopted: adopted_pid.is_some(),
+            first_frame_seen,
+            ran_for,
+            log_from: input.from,
+            event_log: event,
+            dump,
+        };
+        let result = crate::crash_report::record(&evidence, &input.report_dir, |verdict| {
+            crate::crash_report::report_for(&incident, verdict)
+        });
+        // The first-frame and black-screen findings went out while the game ran; the
+        // ReShade hint is only useful once a failed run is known, so it stays here.
+        if result.verdict.is_crash() && input.reshade_on {
+            if let Some(problem) = reshade_problem_since(&input.game_dir, input.reshade_from) {
+                alert(
+                    format!(
+                        "The game failed with ReShade on. ReShade's log reports: {problem} Press Reset graphics to switch it off and clear the shader caches; if the game then starts, the preset is what failed."
+                    ),
+                    false,
+                );
+            }
+        }
+        result
 }
 
 /// Why Play cannot start this executable, or `None` when it looks runnable.
@@ -5844,6 +5995,10 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     let exe = game_exe(&root);
     // The page's verdict is cached by metadata; check the whole image again at
     // the launch itself so a file that changed since the last frame is refused.
+    // `Command::spawn` opens the path again after this check, so a replacement in
+    // the microseconds between them (or on a network share) can still race it.
+    // Closing that gap needs spawning from an already-open handle, which std does
+    // not expose; the page's cached verdict is never trusted in the meantime.
     if let Some(problem) = launch_problem(&exe) {
         return Err(problem);
     }
@@ -5996,6 +6151,11 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
     let launched = std::time::SystemTime::now();
     let game_dir = game_folder().unwrap_or_else(|| dir.clone());
+    // Snapshot ReShade's log before starting so an old preset error cannot be
+    // read as this launch's failure later.
+    let reshade_from = std::fs::metadata(game_dir.join("ReShade.log"))
+        .map(|m| m.len())
+        .unwrap_or(0);
     #[cfg(not(target_os = "linux"))]
     let ini_path = dir.join("fefw.ini");
     // Linux starts the Windows engine through Proton/umu/Wine. Keep the
@@ -6036,7 +6196,30 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
         cmd.spawn()
             .map_err(|e| format!("starting {}: {e}", exe.display()))?
     };
-    watch_first_frame(child, log, from, game_dir, graphics.re_shade, launched);
+    crate::crash::note(&format!(
+        "launching {} (ReShade {})",
+        exe.display(),
+        if graphics.re_shade { "on" } else { "off" }
+    ));
+    watch_launch(
+        child,
+        LaunchWatch {
+            log,
+            from,
+            game_dir,
+            reshade_on: graphics.re_shade,
+            reshade_from,
+            launched,
+            config: config.clone(),
+            exe,
+            run_dir: dir.clone(),
+            root,
+            report_dir: crate::crash_report::reports_dir()
+                .unwrap_or_else(|| dir.join(crate::crash_report::DIR_NAME)),
+            native_evidence: true,
+            follow_game: true,
+        },
+    );
     Ok(())
 }
 
@@ -8221,6 +8404,41 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         );
     }
 
+    #[test]
+    fn a_graphics_reset_clears_the_shader_caches_but_not_settings_or_shaders() {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("work").join("game");
+        let spv = root.path().join("work").join("shaders").join("spirv");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&spv).unwrap();
+        let cache = run.join("pipeline_cache.bin");
+        let tmp = run.join("pipeline_cache.bin.tmp");
+        let pack = root.path().join("work").join("shaders").join("spirv.preload.pack");
+        let pack_new = PathBuf::from(format!("{}.new", pack.display()));
+        let pack_tmp = PathBuf::from(format!("{}.tmp", pack.display()));
+        for p in [&cache, &tmp, &pack, &pack_new, &pack_tmp] {
+            std::fs::write(p, b"cache").unwrap();
+        }
+        std::fs::write(run.join("controls.ini"), "[display]\nvsync = 0\n").unwrap();
+        let shader = spv.join("abc.spv");
+        std::fs::write(&shader, b"spv").unwrap();
+
+        let ini = ini_parse("[nvn]\npipeline_cache = pipeline_cache.bin\n");
+        let cleared = clear_derived_graphics_files(&run, Some(root.path()), &ini);
+        assert_eq!(cleared.len(), 5, "{cleared:?}");
+        for p in [&cache, &tmp, &pack, &pack_new, &pack_tmp] {
+            assert!(!p.exists(), "{} should be gone", p.display());
+        }
+        assert!(run.join("controls.ini").is_file(), "a reset does not delete the settings file");
+        assert!(shader.is_file(), "translated shaders are a build product, not a cache");
+    }
+
+    #[test]
+    fn safe_graphics_turns_reshade_off() {
+        assert!(crate::config::Graphics::default().re_shade);
+        assert!(!crate::config::safe_graphics().re_shade);
+    }
+
     /// Metadata can be made to look unchanged (Windows tunnels the creation time of a same-name recreation, and a build
     /// tool can restore the mtime), so the per-frame cache may still hold `true`. The launch check is the one that must
     /// never spawn the damaged image.
@@ -8293,17 +8511,72 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
 
     #[test]
     fn a_reshade_error_written_after_the_launch_is_reported() {
+        use std::io::Write as _;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("ReShade.log");
         std::fs::write(&log, "ERROR: old preset failed\n").unwrap();
-        let written = std::fs::metadata(&log).unwrap().modified().unwrap();
+        let from = std::fs::metadata(&log).unwrap().len();
         assert_eq!(
-            reshade_problem_since(dir.path(), written + std::time::Duration::from_secs(3)),
+            reshade_problem_since(dir.path(), from),
             None,
             "an error from before this launch is not evidence"
         );
-        let found = reshade_problem_since(dir.path(), written - std::time::Duration::from_secs(1))
-            .expect("an error from this launch is reported");
-        assert!(found.contains("old preset failed"), "{found}");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "ERROR: new preset failed after launch").unwrap();
+        drop(f);
+        let found = reshade_problem_since(dir.path(), from).expect("an error from this launch is reported");
+        assert!(found.contains("new preset failed"), "{found}");
+        assert!(!found.contains("old preset"), "an earlier error is not quoted: {found}");
+    }
+
+    /// The watcher, with a real child process: a normal exit writes nothing and a
+    /// nonzero one writes exactly one report. This is the production loop, not a
+    /// copy of its decision rules.
+    #[cfg(windows)]
+    fn watched_child(dir: &Path) -> LaunchWatch {
+        let exe = dir.join("fefw.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let log = dir.join("fefw.log");
+        std::fs::write(&log, "gfx: start\n").unwrap();
+        LaunchWatch {
+            log,
+            from: 0,
+            game_dir: dir.to_path_buf(),
+            reshade_on: false,
+            reshade_from: 0,
+            launched: std::time::SystemTime::now(),
+            config: crate::config::Config::default(),
+            exe,
+            run_dir: dir.to_path_buf(),
+            root: dir.to_path_buf(),
+            report_dir: dir.join("reports"),
+            native_evidence: false,
+            follow_game: false,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_watcher_writes_nothing_for_a_normal_process_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new("cmd").args(["/c", "exit", "0"]).spawn().unwrap();
+        let result = watch_game(child, watched_child(dir.path()));
+        assert_eq!(result.verdict.outcome, crate::crash_report::Outcome::Normal);
+        assert!(matches!(result.written, Ok(None)));
+        assert!(crate::crash_report::reports_in(&dir.path().join("reports")).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_watcher_writes_one_report_for_an_unexpected_process_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new("cmd").args(["/c", "exit", "7"]).spawn().unwrap();
+        let result = watch_game(child, watched_child(dir.path()));
+        assert_eq!(result.verdict.outcome, crate::crash_report::Outcome::Unexpected);
+        let path = result.written.expect("the watcher wrote a report").expect("the report path exists");
+        assert!(path.is_file());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("exited with code 7"), "{text}");
+        assert_eq!(crate::crash_report::reports_in(&dir.path().join("reports")).len(), 1);
     }
 }

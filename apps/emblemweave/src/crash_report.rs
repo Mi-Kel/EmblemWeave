@@ -1,0 +1,1879 @@
+//! Automatic reports for a game process that ended unexpectedly.
+//!
+//! The launcher starts `fefw.exe` itself, so it can see how that process ended.
+//! A normal exit and a stop the player asked for are not crashes; an unhandled
+//! Windows exception, a crash file the engine wrote, or a process that vanished
+//! with an error in its log is. When the evidence says the run failed, this
+//! module writes one plain-text report the player can attach to an issue, and
+//! tells the interface where it is.
+//!
+//! Native minidumps are left to Windows Error Reporting. A process that has
+//! already ended cannot be dumped from outside without a postmortem debugger,
+//! so the launcher offers an optional per-user WER LocalDumps setting for
+//! `fefw.exe`; the textual report is always written, with or without a dump.
+//! The report is never uploaded and is never deleted automatically.
+
+use crate::config::Config;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+/// Folder under the launcher's data directory that holds the reports.
+pub const DIR_NAME: &str = "crash-reports";
+/// Every automatic report starts with this, so discovery cannot mistake a log
+/// the player saved by hand for one the launcher wrote.
+pub const FILE_PREFIX: &str = "EmblemWeave_Crash_";
+
+pub fn reports_dir() -> Option<PathBuf> {
+    Config::dir().map(|d| d.join(DIR_NAME))
+}
+
+/// `2026-11-30 14:05:09`, in the player's own timezone.
+pub fn fmt_time(t: SystemTime) -> String {
+    let dt: chrono::DateTime<chrono::Local> = t.into();
+    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn fmt_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs} s")
+    } else if secs < 3600 {
+        format!("{} min {:02} s", secs / 60, secs % 60)
+    } else {
+        format!("{} h {:02} min {:02} s", secs / 3600, secs % 3600 / 60, secs % 60)
+    }
+}
+
+fn hex_code(code: i32) -> String {
+    format!("0x{:08X}", code as u32)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Normal,
+    UserStopped,
+    LauncherClosed,
+    Unexpected,
+}
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Outcome::Normal => "normal exit",
+            Outcome::UserStopped => "stopped at the player's request",
+            Outcome::LauncherClosed => "the launcher was closing",
+            Outcome::Unexpected => "unexpected termination",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl Confidence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Confidence::High => "high",
+            Confidence::Medium => "medium",
+            Confidence::Low => "low",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Startup,
+    ShaderCompilation,
+    GraphicsInitialization,
+    Gameplay,
+    Unknown,
+}
+
+impl Phase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Phase::Startup => "startup, before the graphics device was created",
+            Phase::ShaderCompilation => "shader compilation or pipeline creation",
+            Phase::GraphicsInitialization => "graphics initialization",
+            Phase::Gameplay => "gameplay, after the first presented frame",
+            Phase::Unknown => "not determinable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub outcome: Outcome,
+    pub confidence: Confidence,
+    pub phase: Phase,
+    pub reason: String,
+}
+
+impl Verdict {
+    pub fn is_crash(&self) -> bool {
+        self.outcome == Outcome::Unexpected
+    }
+
+    /// Whether the notification may say "crashed" rather than the narrower
+    /// "stopped unexpectedly": only evidence, not a bare nonzero exit.
+    pub fn sounds_like_crash(&self) -> bool {
+        self.is_crash() && !matches!(self.confidence, Confidence::Low)
+    }
+}
+
+/// What the launcher observed about one run. Kept separate from the process so
+/// the rules can be tested without starting a game.
+#[derive(Debug, Clone, Default)]
+pub struct Evidence {
+    pub exit_code: Option<i32>,
+    /// The child exited but a `fefw.exe` process it started kept running, so the
+    /// launcher followed that process instead of treating the wrapper's exit as
+    /// the game's.
+    pub adopted: bool,
+    pub user_stopped: bool,
+    pub launcher_closing: bool,
+    /// `fefw_crash.txt` or `fefw_fatal.txt` was written after this launch.
+    pub crash_artifact: bool,
+    /// Windows recorded an Application Error / WER event for the executable
+    /// after this launch.
+    pub windows_event: bool,
+    /// The new part of fefw.log has an error-looking line.
+    pub error_line: bool,
+    pub first_frame_seen: bool,
+    pub ran_for: Duration,
+    /// The last part of the game log, used only to name the stage.
+    pub recent_log: String,
+}
+
+fn unexpected(confidence: Confidence, phase: Phase, reason: String) -> Verdict {
+    Verdict { outcome: Outcome::Unexpected, confidence, phase, reason }
+}
+
+/// The Windows exception code behind an unhandled termination. A process that
+/// dies from an unhandled structured exception exits with that exception's code,
+/// so this is the code the launcher reads from the process, not a separate dump.
+pub fn exception(code: u32) -> Option<(&'static str, &'static str)> {
+    match code {
+        0xC000_0005 => Some(("ACCESS_VIOLATION", "the process read or wrote memory it does not own")),
+        0xC000_001D => Some(("ILLEGAL_INSTRUCTION", "it executed an instruction this processor does not support")),
+        0xC000_0017 => Some(("NO_MEMORY", "Windows could not commit the memory it asked for")),
+        0xC000_0094 => Some(("INTEGER_DIVIDE_BY_ZERO", "it divided an integer by zero")),
+        0xC000_00FD => Some(("STACK_OVERFLOW", "its stack ran out, often from unbounded recursion")),
+        0xC000_0135 => Some(("DLL_NOT_FOUND", "a DLL it needs was not beside it or on PATH")),
+        0xC000_0139 => Some(("ENTRYPOINT_NOT_FOUND", "a DLL was found but does not export what it imports")),
+        0xC000_0142 => Some(("DLL_INIT_FAILED", "a DLL it loads could not initialise")),
+        0xC000_0374 => Some(("HEAP_CORRUPTION", "its process heap was damaged earlier, elsewhere")),
+        0xC000_0409 => Some(("STACK_BUFFER_OVERRUN", "Windows terminated it for a fail-fast condition")),
+        0xC000_0602 => Some(("FAIL_FAST_EXCEPTION", "the program called a fail-fast path")),
+        0xC000_007B => Some(("INVALID_IMAGE_FORMAT", "a 32/64-bit mismatch or a damaged DLL")),
+        0xE06D_7363 => Some(("C++ EXCEPTION", "an unhandled C++ exception reached the top of the process")),
+        0x8000_0003 => Some(("BREAKPOINT", "a breakpoint was hit with no debugger attached")),
+        0x8000_0004 => Some(("SINGLE_STEP", "a single-step trap reached the top of the process")),
+        _ => None,
+    }
+}
+
+fn phase_from(e: &Evidence) -> Phase {
+    if e.first_frame_seen {
+        return Phase::Gameplay;
+    }
+    let log = e.recent_log.to_ascii_lowercase();
+    let shader = (log.contains("shader") || log.contains("pipeline") || log.contains("spirv"))
+        && (log.contains("failed") || log.contains("error") || log.contains("compil") || log.contains("reject"));
+    if log.contains("gpu device lost") {
+        return Phase::GraphicsInitialization;
+    }
+    if shader {
+        return Phase::ShaderCompilation;
+    }
+    if log.contains("using gpu")
+        || log.contains("  gpu:")
+        || log.contains("vulkan")
+        || log.contains("swapchain")
+        || log.contains("swap chain")
+    {
+        return Phase::GraphicsInitialization;
+    }
+    if e.ran_for < Duration::from_secs(20) {
+        Phase::Startup
+    } else {
+        Phase::Unknown
+    }
+}
+
+/// Decide what an ended run was. The order matters: a stop the player asked for
+/// outranks a nonzero exit code, and a Windows exception code is the strongest
+/// positive evidence there is.
+pub fn classify(e: &Evidence) -> Verdict {
+    let phase = phase_from(e);
+    if e.launcher_closing {
+        return Verdict {
+            outcome: Outcome::LauncherClosed,
+            confidence: Confidence::High,
+            phase,
+            reason: "the launcher was closing, so the game process ending is expected".into(),
+        };
+    }
+    if e.user_stopped {
+        return Verdict {
+            outcome: Outcome::UserStopped,
+            confidence: Confidence::High,
+            phase,
+            reason: "the game was stopped from EmblemWeave's in-game menu".into(),
+        };
+    }
+    if let Some(code) = e.exit_code {
+        let raw = code as u32;
+        if let Some((name, note)) = exception(raw) {
+            return unexpected(
+                Confidence::High,
+                phase,
+                format!("ended with the Windows exception code {} ({name}): {note}", hex_code(code)),
+            );
+        }
+        let log = e.recent_log.to_ascii_lowercase();
+        if raw == 5 && log.contains("gpu device lost") {
+            return unexpected(
+                Confidence::High,
+                Phase::GraphicsInitialization,
+                "the engine stopped itself after losing the graphics device (exit code 5, GPU DEVICE LOST)".into(),
+            );
+        }
+        if raw == 4 && log.contains("cpu") {
+            return unexpected(
+                Confidence::High,
+                Phase::Startup,
+                "the engine refused to run because this processor lacks a feature it needs (exit code 4)".into(),
+            );
+        }
+        if raw == 0 {
+            if e.crash_artifact {
+                return unexpected(
+                    Confidence::High,
+                    phase,
+                    "exited with code 0, but the engine wrote a crash or fatal report during this run".into(),
+                );
+            }
+            if e.windows_event {
+                return unexpected(
+                    Confidence::Medium,
+                    phase,
+                    "exited with code 0, but Windows recorded an application error for this run".into(),
+                );
+            }
+            return Verdict {
+                outcome: Outcome::Normal,
+                confidence: Confidence::High,
+                phase,
+                reason: "the game exited normally with code 0".into(),
+            };
+        }
+        if raw == 0xC000_013A {
+            return Verdict {
+                outcome: Outcome::UserStopped,
+                confidence: Confidence::Medium,
+                phase,
+                reason: "the process received a console control event (Ctrl+C or Ctrl+Break)".into(),
+            };
+        }
+        if raw == 0x4001_0004 {
+            return Verdict {
+                outcome: Outcome::UserStopped,
+                confidence: Confidence::Medium,
+                phase,
+                reason: "a debugger ended the process".into(),
+            };
+        }
+        let confidence = if e.crash_artifact || e.windows_event {
+            Confidence::High
+        } else if e.error_line || e.adopted {
+            Confidence::Medium
+        } else {
+            Confidence::Low
+        };
+        return unexpected(
+            confidence,
+            phase,
+            format!(
+                "exited with code {} ({}). Windows recorded no exception code, so this can be an early shutdown or a crash; the logs below say where it stopped.",
+                raw,
+                hex_code(code)
+            ),
+        );
+    }
+    // No exit code: the launcher followed a `fefw.exe` that outlived the process
+    // it started, and that process disappeared without a code it could read.
+    if e.crash_artifact || e.windows_event {
+        return unexpected(
+            Confidence::High,
+            phase,
+            "the game process ended and Windows or the engine left crash evidence, but its exit code was not readable".into(),
+        );
+    }
+    if e.error_line {
+        return unexpected(
+            Confidence::Medium,
+            phase,
+            "the game process ended without a readable exit code; its log has an error in the final lines".into(),
+        );
+    }
+    Verdict {
+        outcome: Outcome::Normal,
+        confidence: Confidence::Low,
+        phase,
+        reason: "the game process ended without a readable exit code or crash evidence".into(),
+    }
+}
+
+/// One log file copied into the report, with where it came from and when.
+#[derive(Debug, Clone, Default)]
+pub struct Section {
+    pub title: String,
+    pub source: Option<String>,
+    pub meta: Option<String>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    pub app_version: String,
+    pub app_rev: String,
+    pub generated: String,
+    pub verdict: Option<Verdict>,
+    pub launched: Option<String>,
+    pub ended: Option<String>,
+    pub ran_for: Option<String>,
+    pub exit_code: Option<i32>,
+    pub first_frame: Option<bool>,
+    pub crash_artifact: Option<bool>,
+    pub adopted: Option<bool>,
+    pub game_exe: Option<String>,
+    pub game_exe_size: Option<u64>,
+    pub game_exe_modified: Option<String>,
+    pub game_exe_version: Option<String>,
+    pub data_dir: Option<String>,
+    pub run_dir: Option<String>,
+    pub engine_root: Option<String>,
+    pub graphics: Vec<String>,
+    pub ini: Option<String>,
+    pub gpu: Option<String>,
+    pub windows: Option<String>,
+    pub cpu: Option<String>,
+    pub reshade: Option<String>,
+    pub caches: Vec<String>,
+    pub logs: Vec<Section>,
+    pub event_log: Option<String>,
+    pub dump: Option<String>,
+    pub dump_note: Option<String>,
+    pub activity: Vec<String>,
+}
+
+impl Report {
+    pub fn new() -> Report {
+        Report {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_rev: env!("EW_GIT_REV").to_string(),
+            generated: fmt_time(SystemTime::now()),
+            ..Report::default()
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let mut o = String::new();
+        o.push_str("EmblemWeave crash report\n");
+        o.push_str("========================\n\n");
+        field(&mut o, "generated", Some(&self.generated));
+        field(
+            &mut o,
+            "launcher",
+            Some(&format!(
+                "EmblemWeave {} ({}) · {} · {} build",
+                self.app_version,
+                self.app_rev,
+                crate::platform::name(),
+                if cfg!(debug_assertions) { "debug" } else { "release" }
+            )),
+        );
+        field(&mut o, "architecture", Some(&format!("{}", std::env::consts::ARCH)));
+
+        o.push_str("\n== incident ==\n");
+        match &self.verdict {
+            Some(v) => {
+                field(&mut o, "outcome", Some(v.outcome.label()));
+                field(&mut o, "classification", Some(if v.is_crash() { "CRASH" } else { "not a crash" }));
+                field(&mut o, "confidence", Some(v.confidence.label()));
+                field(&mut o, "stage", Some(v.phase.label()));
+                field(&mut o, "reason", Some(&v.reason));
+            }
+            None => {
+                field(&mut o, "outcome", None);
+                field(&mut o, "classification", None);
+                field(&mut o, "confidence", None);
+                field(&mut o, "stage", None);
+                field(&mut o, "reason", None);
+            }
+        }
+        field(&mut o, "launch time", self.launched.as_deref());
+        field(&mut o, "end time", self.ended.as_deref());
+        field(&mut o, "run time", self.ran_for.as_deref());
+        field(
+            &mut o,
+            "exit code",
+            self.exit_code
+                .map(|c| format!("{c} ({})", hex_code(c)))
+                .as_deref(),
+        );
+        field(&mut o, "first frame presented", self.first_frame.map(|b| if b { "yes" } else { "no" }).as_deref());
+        field(
+            &mut o,
+            "crash file written by this run",
+            self.crash_artifact.map(|b| if b { "yes" } else { "no" }).as_deref(),
+        );
+        field(
+            &mut o,
+            "launcher followed a re-launched game process",
+            self.adopted.map(|b| if b { "yes" } else { "no" }).as_deref(),
+        );
+
+        o.push_str("\n== application and build ==\n");
+        field(&mut o, "game executable", self.game_exe.as_deref());
+        field(
+            &mut o,
+            "game executable size",
+            self.game_exe_size.map(|n| format!("{n} bytes")).as_deref(),
+        );
+        field(&mut o, "game executable last write", self.game_exe_modified.as_deref());
+        field(&mut o, "game executable version", self.game_exe_version.as_deref());
+        field(&mut o, "launcher data folder", self.data_dir.as_deref());
+        field(&mut o, "run folder", self.run_dir.as_deref());
+        field(&mut o, "engine checkout", self.engine_root.as_deref());
+
+        o.push_str("\n== graphics and hardware ==\n");
+        if self.graphics.is_empty() {
+            o.push_str("graphics settings: (not available)\n");
+        } else {
+            for line in &self.graphics {
+                o.push_str(line);
+                if !line.ends_with('\n') {
+                    o.push('\n');
+                }
+            }
+        }
+        field(&mut o, "GPU and driver evidence from the game log", self.gpu.as_deref());
+        field(&mut o, "Windows version", self.windows.as_deref());
+        field(&mut o, "processor", self.cpu.as_deref());
+        field(&mut o, "ReShade", self.reshade.as_deref());
+        o.push_str("\nshader and pipeline caches:\n");
+        if self.caches.is_empty() {
+            o.push_str("  (not available: no pipeline cache or shader preload pack was found)\n");
+        } else {
+            for c in &self.caches {
+                o.push_str(&format!("  {c}\n"));
+            }
+        }
+        if let Some(ini) = &self.ini {
+            o.push_str("\n== settings on disk (the game may have changed these in its F1 menu) ==\n");
+            o.push_str(ini);
+            if !ini.ends_with('\n') {
+                o.push('\n');
+            }
+        }
+
+        o.push_str("\n== diagnostic evidence ==\n");
+        if self.logs.is_empty() {
+            o.push_str("(no log sections were collected)\n");
+        }
+        for section in &self.logs {
+            o.push_str(&format!("\n== {} ==\n", section.title));
+            field(&mut o, "file", section.source.as_deref());
+            field(&mut o, "timestamp and size", section.meta.as_deref());
+            match section.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(text) => {
+                    o.push_str(text);
+                    if !text.ends_with('\n') {
+                        o.push('\n');
+                    }
+                }
+                None => o.push_str("(not available or not written by this run)\n"),
+            }
+        }
+
+        o.push_str("\n== Windows event log ==\n");
+        match self.event_log.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(text) => {
+                o.push_str(text);
+                if !text.ends_with('\n') {
+                    o.push('\n');
+                }
+            }
+            None => o.push_str("(not available: Windows recorded no application error event for this run, or the event log could not be read)\n"),
+        }
+
+        o.push_str("\n== native minidump ==\n");
+        match self.dump.as_deref() {
+            Some(path) => {
+                o.push_str(&format!("found: {path}\n"));
+                o.push_str("The dump was written by Windows Error Reporting for this executable and is not uploaded. It can be attached beside this report if the issue tracker accepts its size.\n");
+            }
+            None => {
+                o.push_str("(not available)\n");
+                if let Some(note) = &self.dump_note {
+                    o.push_str(note);
+                    if !note.ends_with('\n') {
+                        o.push('\n');
+                    }
+                }
+            }
+        }
+
+        o.push_str("\n== launcher activity before the launch and during it ==\n");
+        if self.activity.is_empty() {
+            o.push_str("(none recorded)\n");
+        } else {
+            for line in &self.activity {
+                o.push_str(line);
+                o.push('\n');
+            }
+        }
+
+        o.push_str("\n== about this report ==\n");
+        o.push_str(
+            "This file was written by the launcher on this PC and has not been uploaded. It can contain local \
+             folder paths, the Windows user name in those paths, the GPU model and driver version, and the last \
+             lines of the game's own logs. Passwords, tokens, private keys and environment variables are not \
+             collected; obvious secret assignments are replaced with <redacted>. Review the file before attaching \
+             it to an issue. Reports are kept until you delete them and are never deleted automatically.\n",
+        );
+        redact(&o)
+    }
+}
+
+fn field(out: &mut String, label: &str, value: Option<&str>) {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => {
+            out.push_str(&format!("{label}: {v}\n"));
+        }
+        None => out.push_str(&format!("{label}: (not available)\n")),
+    }
+}
+
+fn bool_yes(flag: bool) -> &'static str {
+    if flag {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+fn file_meta(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let when = meta.modified().ok().map(fmt_time).unwrap_or_else(|| "unknown time".into());
+    Some(format!("{when}, {} bytes", meta.len()))
+}
+
+fn file_is_new(path: &Path, since: SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t + Duration::from_secs(2) >= since)
+}
+
+fn read_head(path: &Path, max: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// The last `max_lines` lines written at or after `from`. A log that got shorter
+/// was started over, so it is read whole. At most 1 MiB is read, so a runaway log
+/// cannot make a report take minutes.
+pub fn tail_since(path: &Path, from: u64, max_lines: usize) -> Option<String> {
+    const CAP: u64 = 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let start = if len < from { 0 } else { from.min(len) };
+    let read_from = start.max(len.saturating_sub(CAP));
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(read_from)).ok()?;
+    let mut buf = Vec::new();
+    file.take(len - read_from).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    let first = lines.len().saturating_sub(max_lines);
+    Some(lines[first..].join("\n"))
+}
+
+fn read_text_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > max_bytes {
+        return tail_since(path, 0, 2000);
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn log_section(title: &str, path: &Path, from: u64, max_lines: usize) -> Section {
+    Section {
+        title: title.to_string(),
+        source: Some(path.display().to_string()),
+        meta: file_meta(path),
+        text: tail_since(path, from, max_lines).filter(|t| !t.trim().is_empty()),
+    }
+}
+
+fn first_file(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths.iter().find(|p| p.is_file()).cloned()
+}
+
+/// The engine writes these beside `fefw.exe`; older layouts and hand-made folders
+/// have put them in the run folder, so both are checked.
+fn game_artifact(run: &Path, exe: &Path, name: &str) -> Option<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = exe.parent() {
+        paths.push(dir.join(name));
+    }
+    paths.push(run.join(name));
+    first_file(&paths)
+}
+
+/// GPU, driver, swapchain and device-lost lines the engine writes. They are
+/// quoted raw so a report does not invent a driver version the engine did not
+/// name.
+pub fn gpu_lines(text: &str) -> Option<String> {
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.contains("using GPU")
+                || l.contains("  GPU:")
+                || l.contains("GPU DEVICE LOST")
+                || l.contains("swapchain ")
+        })
+        .map(str::trim_end)
+        .collect();
+    lines.dedup();
+    if lines.is_empty() {
+        return None;
+    }
+    lines.truncate(6);
+    Some(lines.join("\n"))
+}
+
+/// Decode the `driver 0x........` value the engine logs, with the same packing
+/// the runtime uses for each vendor.
+pub fn decode_driver(vendor: u32, raw: u32) -> Option<String> {
+    match vendor {
+        0x10DE => Some(format!(
+            "{}.{}.{}.{}",
+            (raw >> 22) & 0x3ff,
+            (raw >> 14) & 0xff,
+            (raw >> 6) & 0xff,
+            raw & 0x3f
+        )),
+        0x8086 => Some(format!("{}.{}", raw >> 14, raw & 0x3fff)),
+        0x1002 | 0x1022 => Some(format!(
+            "{}.{}.{}",
+            (raw >> 22) & 0x7f,
+            (raw >> 12) & 0x3ff,
+            raw & 0xfff
+        )),
+        _ => None,
+    }
+}
+
+/// Add a decoded driver beside the raw line when the GPU line can be parsed.
+pub fn driver_from_gpu_line(line: &str) -> Option<String> {
+    let vendor_at = line.find("vendor 0x")? + "vendor 0x".len();
+    let vendor = u32::from_str_radix(line.get(vendor_at..vendor_at + 4)?, 16).ok()?;
+    let driver_at = line.find("driver 0x")? + "driver 0x".len();
+    let raw = u32::from_str_radix(line.get(driver_at..driver_at + 8)?, 16).ok()?;
+    decode_driver(vendor, raw).map(|v| format!("driver {v} (vendor 0x{vendor:04X}, raw 0x{raw:08X})"))
+}
+
+#[cfg(windows)]
+fn windows_version() -> Option<String> {
+    let out = run_command("cmd", &["/c", "ver"], Duration::from_secs(3))?;
+    let line = out.lines().map(str::trim).find(|l| !l.is_empty())?;
+    // `ver` prints a blank line first; the second line is
+    // "Microsoft Windows [Version 10.0.22631.4169]".
+    Some(out.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or(line).to_string())
+}
+
+#[cfg(not(windows))]
+fn windows_version() -> Option<String> {
+    None
+}
+
+fn cpu_text() -> String {
+    let f = crate::cpu::probe();
+    let build = match crate::cpu::choose(&f) {
+        Ok(v) => format!("{} build ({})", v.key(), v.label()),
+        Err(why) => format!("cannot run the game: {why}"),
+    };
+    let brand = if f.brand.trim().is_empty() { "(processor name unavailable)".to_string() } else { f.brand };
+    format!("{brand} · {build}")
+}
+
+/// The graphics keys that decide what the engine creates. Values come from the
+/// game's own files, not from the launcher's in-memory copy, so a change made in
+/// the F1 menu is visible.
+fn ini_excerpt(paths: &[PathBuf]) -> Option<String> {
+    const WANTED: &[&str] = &["display", "upscale", "nvn", "gfx", "dlss", "media", "perf", "engine"];
+    let mut out = String::new();
+    let mut lines = 0usize;
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("ini");
+        out.push_str(&format!("# {name}\n"));
+        let mut current = String::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                current = t[1..t.len() - 1].trim().to_ascii_lowercase();
+                continue;
+            }
+            if WANTED.contains(&current.as_str()) && !t.is_empty() && !t.starts_with(';') && !t.starts_with('#') {
+                out.push_str(line.trim_end());
+                out.push('\n');
+                lines += 1;
+                if lines >= 90 {
+                    out.push_str("(more keys omitted)\n");
+                    return Some(out);
+                }
+            }
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
+fn cache_line(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => format!(
+            "{} · {} bytes · {}",
+            path.display(),
+            meta.len(),
+            meta.modified().ok().map(fmt_time).unwrap_or_else(|| "unknown time".into())
+        ),
+        Err(_) => format!("{} · not present", path.display()),
+    }
+}
+
+/// Everything the report needs that is not already in a file. The watcher fills
+/// it after the process ended, while the paths are still known.
+pub struct Incident<'a> {
+    pub config: &'a Config,
+    pub exe: &'a Path,
+    pub run_dir: &'a Path,
+    pub root: Option<&'a Path>,
+    pub launched: SystemTime,
+    pub exit_code: Option<i32>,
+    pub adopted: bool,
+    pub first_frame_seen: bool,
+    pub ran_for: Duration,
+    pub log_from: u64,
+    pub event_log: Option<String>,
+    pub dump: Option<PathBuf>,
+}
+
+pub fn report_for(inc: &Incident, verdict: &Verdict) -> Report {
+    let mut r = Report::new();
+    r.verdict = Some(verdict.clone());
+    r.launched = Some(fmt_time(inc.launched));
+    r.ended = Some(fmt_time(inc.launched + inc.ran_for));
+    r.ran_for = Some(fmt_duration(inc.ran_for));
+    r.exit_code = inc.exit_code;
+    r.first_frame = Some(inc.first_frame_seen);
+    r.adopted = Some(inc.adopted);
+
+    let crash_file = game_artifact(inc.run_dir, inc.exe, "fefw_crash.txt");
+    let fatal_file = game_artifact(inc.run_dir, inc.exe, "fefw_fatal.txt");
+    r.crash_artifact = Some(
+        crash_file.as_deref().is_some_and(|p| file_is_new(p, inc.launched))
+            || fatal_file.as_deref().is_some_and(|p| file_is_new(p, inc.launched)),
+    );
+
+    r.game_exe = Some(inc.exe.display().to_string());
+    if let Ok(meta) = std::fs::metadata(inc.exe) {
+        r.game_exe_size = Some(meta.len());
+        r.game_exe_modified = meta.modified().ok().map(fmt_time);
+    }
+    r.game_exe_version = None;
+    r.data_dir = Config::dir().map(|p| p.display().to_string());
+    r.run_dir = Some(inc.run_dir.display().to_string());
+    r.engine_root = inc.root.map(|p| p.display().to_string());
+
+    let g = &inc.config.graphics;
+    r.graphics = vec![
+        format!("launcher setting: resolution {} · display mode {} · vsync {}", g.resolution, g.display_mode, if g.vsync { "on" } else { "off" }),
+        format!(
+            "launcher setting: frame limit {} · render scale {:.2} · upscaling {} · sharpening {} · quality {}",
+            if g.frame_limit == 0 { "unlimited".to_string() } else { g.frame_limit.to_string() },
+            g.render_scale,
+            g.upscaling,
+            g.sharpening,
+            g.quality
+        ),
+        format!(
+            "launcher setting: GPU {} · present guard {} · shader precompile {} · compile threads {} ({})",
+            g.gpu,
+            g.present_guard,
+            bool_yes(g.shader_precompile),
+            g.compile_threads,
+            g.compile_priority
+        ),
+        format!("launcher setting: ReShade {}", if g.re_shade { "on" } else { "off" }),
+    ];
+
+    let game_log = inc.run_dir.join("fefw.log");
+    let head = read_head(&game_log, 1024 * 1024);
+    if let Some(text) = &head {
+        r.gpu = gpu_lines(text);
+        if let Some(line) = text.lines().find(|l| l.contains("  GPU:")) {
+            if let Some(driver) = driver_from_gpu_line(line) {
+                r.gpu = Some(format!("{}\n{driver}", r.gpu.unwrap_or_else(|| line.trim().to_string())));
+            }
+        }
+    }
+    r.windows = windows_version();
+    r.cpu = Some(cpu_text());
+
+    let reshade_ini = game_artifact(inc.run_dir, inc.exe, "ReShade.ini");
+    let reshade_log = game_artifact(inc.run_dir, inc.exe, "ReShade.log");
+    r.ini = ini_excerpt(&[inc.run_dir.join("fefw.ini"), inc.run_dir.join("controls.ini")]);
+    r.reshade = Some(format!(
+        "enabled for this launch: {}\nReShade.ini: {}\nReShade.log: {}",
+        bool_yes(g.re_shade),
+        match &reshade_ini {
+            Some(p) => format!("{} ({})", p.display(), file_meta(p).unwrap_or_else(|| "no metadata".into())),
+            None => "(not found beside fefw.exe or in the run folder)".into(),
+        },
+        match &reshade_log {
+            Some(p) => format!("{} ({})", p.display(), file_meta(p).unwrap_or_else(|| "no metadata".into())),
+            None => "(not found; ReShade did not log for this executable)".into(),
+        }
+    ));
+
+    r.caches = crate::engine::graphics_cache_files().iter().map(|p| cache_line(p)).collect();
+
+    r.logs.push(log_section("game log: fefw.log (this run)", &game_log, inc.log_from, 200));
+    let crash_path = crash_file.unwrap_or_else(|| inc.run_dir.join("fefw_crash.txt"));
+    r.logs.push(Section {
+        title: "engine crash report: fefw_crash.txt".into(),
+        source: Some(crash_path.display().to_string()),
+        meta: file_meta(&crash_path),
+        text: read_text_capped(&crash_path, 128 * 1024),
+    });
+    let fatal_path = fatal_file.unwrap_or_else(|| inc.run_dir.join("fefw_fatal.txt"));
+    r.logs.push(Section {
+        title: "engine fatal report: fefw_fatal.txt".into(),
+        source: Some(fatal_path.display().to_string()),
+        meta: file_meta(&fatal_path),
+        text: read_text_capped(&fatal_path, 128 * 1024),
+    });
+    let freeze_path = game_artifact(inc.run_dir, inc.exe, "fefw_freeze.txt").unwrap_or_else(|| inc.run_dir.join("fefw_freeze.txt"));
+    r.logs.push(Section {
+        title: "freeze watchdog: fefw_freeze.txt".into(),
+        source: Some(freeze_path.display().to_string()),
+        meta: file_meta(&freeze_path),
+        text: if file_is_new(&freeze_path, inc.launched) { read_text_capped(&freeze_path, 128 * 1024) } else { None },
+    });
+    if let Some(path) = &reshade_ini {
+        r.logs.push(Section {
+            title: "ReShade configuration: ReShade.ini".into(),
+            source: Some(path.display().to_string()),
+            meta: file_meta(path),
+            text: read_text_capped(path, 64 * 1024),
+        });
+    }
+    let reshade_path = reshade_log.unwrap_or_else(|| inc.run_dir.join("ReShade.log"));
+    r.logs.push(log_section("ReShade log (last lines)", &reshade_path, 0, 120));
+    if let Some(text) = r.logs.last().and_then(|s| s.text.as_deref()) {
+        let errors: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                let l = l.to_ascii_lowercase();
+                l.contains("error") || l.contains("failed") || l.contains("compile")
+            })
+            .take(30)
+            .collect();
+        if !errors.is_empty() {
+            r.logs.push(Section {
+                title: "ReShade compilation errors in that log".into(),
+                source: None,
+                meta: None,
+                text: Some(errors.join("\n")),
+            });
+        }
+    }
+
+    r.event_log = inc.event_log.clone();
+    r.dump = inc.dump.as_ref().map(|p| p.display().to_string());
+    if r.dump.is_none() {
+        r.dump_note = Some(
+            "Windows did not leave a dump for this run. The Troubleshooter can turn on optional Windows crash dumps \
+             for fefw.exe (a per-user setting, no administrator rights); the next crash may then leave a minidump \
+             beside these reports. The textual report above does not depend on it."
+                .into(),
+        );
+    }
+
+    r.activity = crate::crash::recent();
+    r
+}
+
+/// What one ended run produced. `Ok(None)` means the run was not a crash, so
+/// there is deliberately nothing to write and nothing to notify about.
+#[derive(Debug)]
+pub struct Recorded {
+    pub verdict: Verdict,
+    pub written: Result<Option<PathBuf>, String>,
+}
+
+/// Classify the run and, only if it was unexpected, build and write the report.
+/// Kept separate from the watcher so every decision can be tested without a game.
+pub fn record(evidence: &Evidence, dir: &Path, build: impl FnOnce(&Verdict) -> Report) -> Recorded {
+    let verdict = classify(evidence);
+    if !verdict.is_crash() {
+        return Recorded { verdict, written: Ok(None) };
+    }
+    let mut report = build(&verdict);
+    report.verdict = Some(verdict.clone());
+    let written = write_in(dir, &report).map(Some);
+    Recorded { verdict, written }
+}
+
+/// Write a report with a timestamped name. `create_new` means a second crash in
+/// the same second gets `-2` instead of overwriting the first report.
+pub fn write_in(dir: &Path, report: &Report) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let base = format!("{FILE_PREFIX}{}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
+    let text = redact(&report.render());
+    for n in 1..=200u32 {
+        let name = if n == 1 { format!("{base}.log") } else { format!("{base}-{n}.log") };
+        let path = dir.join(&name);
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("creating {}: {e}", path.display())),
+        };
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("writing {}: {e}", path.display()))?;
+        file.flush().map_err(|e| format!("finishing {}: {e}", path.display()))?;
+        return Ok(path);
+    }
+    Err(format!("could not choose a crash report name in {}", dir.display()))
+}
+
+fn report_sort_key(path: &Path) -> (String, u32) {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let stamp_at = FILE_PREFIX.len();
+    let stamp = name.get(stamp_at..stamp_at + 19).unwrap_or("").to_string();
+    let rest = name.get(stamp_at + 19..).unwrap_or("").trim_end_matches(".log");
+    let suffix = rest.trim_start_matches('-').parse::<u32>().unwrap_or(1);
+    (stamp, suffix)
+}
+
+/// Reports newest first. The timestamp in the name is the sort key, so a copy
+/// keeps its place even when the filesystem stores a coarse modified time.
+pub fn reports_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(FILE_PREFIX) && n.ends_with(".log"))
+        })
+        .collect();
+    files.sort_by(|a, b| report_sort_key(b).cmp(&report_sort_key(a)));
+    files
+}
+
+pub fn reports() -> Vec<PathBuf> {
+    reports_dir().map(|d| reports_in(&d)).unwrap_or_default()
+}
+
+pub fn latest() -> Option<PathBuf> {
+    reports().into_iter().next()
+}
+
+pub fn read(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err(format!("{} is larger than 8 MiB; open it directly instead", path.display()));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))
+}
+
+/// Replace the player's home folder and obvious credential assignments without
+/// removing the paths and errors a developer needs.
+pub fn redact(text: &str) -> String {
+    let mut out = text.to_string();
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let home = home.to_string_lossy().to_string();
+        if home.len() > 3 {
+            if let Ok(re) = regex::RegexBuilder::new(&regex::escape(&home)).case_insensitive(true).build() {
+                out = re.replace_all(&out, "%USERPROFILE%").into_owned();
+            }
+        }
+    }
+    // A report can quote a path another program wrote, for a different Windows
+    // account, so the account name is removed by shape as well as by this one.
+    if let Some(re) = windows_user_path() {
+        out = re.replace_all(&out, "${1}<user>").into_owned();
+    }
+    if let Some(re) = unix_user_path() {
+        out = re.replace_all(&out, "/home/<user>").into_owned();
+    }
+    if let Some(re) = bearer_value() {
+        out = re.replace_all(&out, "Bearer <redacted>").into_owned();
+    }
+    if let Some(re) = secret_assignment() {
+        out = re.replace_all(&out, "${1}${2}<redacted>").into_owned();
+    }
+    if let Some(re) = secret_shape() {
+        out = re.replace_all(&out, "<redacted-token>").into_owned();
+    }
+    out
+}
+
+fn secret_assignment() -> Option<&'static regex::Regex> {
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|authorization|bearer)\b(\s*[:=]\s*)([^\s]{4,})",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn windows_user_path() -> Option<&'static regex::Regex> {
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)([A-Z]:\\Users\\)[^\\\s]+").ok()).as_ref()
+}
+
+fn unix_user_path() -> Option<&'static regex::Regex> {
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)(/home/)[^/\s]+").ok()).as_ref()
+}
+
+fn bearer_value() -> Option<&'static regex::Regex> {
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{8,}").ok()).as_ref()
+}
+
+fn secret_shape() -> Option<&'static regex::Regex> {
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,})\b").ok()
+    })
+    .as_ref()
+}
+
+/// A batch of reports waiting for the interface. Only the watcher thread writes.
+#[derive(Clone)]
+pub struct Notice {
+    pub id: u64,
+    pub crashed: bool,
+    pub summary: String,
+    pub report: Option<PathBuf>,
+    pub error: Option<String>,
+    pub fallback: String,
+}
+
+impl Notice {
+    pub fn created(path: PathBuf, verdict: &Verdict, summary: String, fallback: String) -> Notice {
+        Notice {
+            id: now_id(),
+            crashed: verdict.sounds_like_crash(),
+            summary,
+            report: Some(path),
+            error: None,
+            fallback,
+        }
+    }
+
+    pub fn failed(verdict: &Verdict, error: String, fallback: String) -> Notice {
+        Notice {
+            id: now_id(),
+            crashed: verdict.sounds_like_crash(),
+            summary: verdict.reason.clone(),
+            report: None,
+            error: Some(error),
+            fallback,
+        }
+    }
+}
+
+fn now_id() -> u64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+static PENDING: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
+
+pub fn push_notice(notice: Notice) {
+    if let Ok(mut q) = PENDING.lock() {
+        q.push(notice);
+    }
+}
+
+pub fn take_notice() -> Option<Notice> {
+    PENDING.lock().ok()?.pop()
+}
+
+/// What to copy when no report could be written: the launcher's own recent
+/// activity, the environment and the reason, so the user still has something.
+pub fn fallback_text(verdict: &Verdict, error: &str) -> String {
+    redact(&format!(
+        "EmblemWeave crash report (not written)\n\
+         =====================================\n\
+         EmblemWeave {} ({})\n\
+         classification: {}\n\
+         confidence: {}\n\
+         stage: {}\n\
+         reason: {}\n\
+         report error: {error}\n\n\
+         == launcher diagnostics ==\n{}\n",
+        env!("CARGO_PKG_VERSION"),
+        env!("EW_GIT_REV"),
+        verdict.outcome.label(),
+        verdict.confidence.label(),
+        verdict.phase.label(),
+        verdict.reason,
+        crate::crash::diagnostics_text()
+    ))
+}
+
+// ---- What the process did -------------------------------------------------
+
+static STOPPED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Record that the player asked for this process to stop, before it is
+/// terminated. The watcher then reports a user stop, not a crash.
+pub fn note_user_stop(pid: u32) {
+    if let Ok(mut p) = STOPPED.lock() {
+        if !p.contains(&pid) {
+            p.push(pid);
+        }
+        if p.len() > 32 {
+            p.remove(0);
+        }
+    }
+    crate::crash::note(&format!("the player stopped the game process {pid}"));
+}
+
+pub fn was_user_stopped(pid: Option<u32>) -> bool {
+    pid.is_some_and(|pid| STOPPED.lock().map(|p| p.contains(&pid)).unwrap_or(false))
+}
+
+static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The launcher is shutting down (or restarting for an update). A game that ends
+/// now must not produce a report.
+pub fn mark_launcher_closing() {
+    CLOSING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn launcher_closing() -> bool {
+    CLOSING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A `fefw.exe` another process started, when the launcher's own child exited
+/// first. `find` is passed in so this rule is testable without a game.
+pub fn follow_after_exit(child_pid: u32, find: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    find().filter(|pid| *pid != child_pid)
+}
+
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    crate::cheats::process::pids().is_some_and(|pids| pids.contains(&pid))
+}
+
+#[cfg(not(windows))]
+pub fn pid_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Whether `pid` was created at or after `since`. The watcher uses this before
+/// adopting a process it did not spawn, so another copy of the game that was
+/// already running can never be mistaken for this launch.
+#[cfg(windows)]
+pub fn process_started_after(pid: u32, since: SystemTime) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let Ok(since_unix) = since.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()) else {
+        return false;
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut created: FILETIME = std::mem::zeroed();
+        let mut exited: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return false;
+        }
+        let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+        let unix = (ticks / 10_000_000).saturating_sub(11_644_473_600);
+        // File times and the launch stamp come from different clocks, so allow 2 s.
+        unix + 2 >= since_unix
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_started_after(_pid: u32, _since: SystemTime) -> bool {
+    false
+}
+
+// ---- Optional native dumps ------------------------------------------------
+
+pub const DUMP_KEY: &str = r"HKCU\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\fefw.exe";
+
+pub fn dump_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = reports_dir() {
+        dirs.push(dir.join("dumps"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("CrashDumps"));
+    }
+    dirs
+}
+
+/// The newest dump for `stem` written at or after `since`. WER may write with
+/// the process id in the name (`fefw.exe.1234.dmp`), so the stem is a substring,
+/// not a full name.
+pub fn find_dump_in(dirs: &[PathBuf], since: SystemTime, stem: &str) -> Option<PathBuf> {
+    let needle = stem.to_ascii_lowercase();
+    let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.to_ascii_lowercase().contains(&needle)
+                || !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dmp"))
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(modified) = meta.modified() else { continue };
+            if modified + Duration::from_secs(5) < since {
+                continue;
+            }
+            found.push((modified, path));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, p)| p).next()
+}
+
+pub fn find_dump_since(since: SystemTime, stem: &str) -> Option<PathBuf> {
+    find_dump_in(&dump_dirs(), since, stem)
+}
+
+/// WER writes the dump after the process ends, so give it a few seconds before
+/// finalizing the report. Only waits when the player enabled local dumps.
+pub fn find_dump_since_wait(since: SystemTime, stem: &str, limit: Duration) -> Option<PathBuf> {
+    let start = Instant::now();
+    loop {
+        if let Some(path) = find_dump_since(since, stem) {
+            return Some(path);
+        }
+        if start.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn reg(args: &[&str], timeout: Duration) -> Result<String, String> {
+    match run_process("reg", args, timeout) {
+        Some((true, text)) => Ok(text),
+        Some((false, text)) if !text.trim().is_empty() => Err(text),
+        _ => Err("reg.exe did not answer".into()),
+    }
+}
+
+static DUMP_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+/// The same answer for a page that redraws every frame: `reg.exe` is not run
+/// sixty times a second just to paint a button.
+pub fn dumps_enabled_cached() -> bool {
+    let mut cache = DUMP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_secs(5) {
+            return *value;
+        }
+    }
+    let value = dumps_enabled();
+    *cache = Some((Instant::now(), value));
+    value
+}
+
+fn forget_dump_cache() {
+    *DUMP_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Whether the optional per-user LocalDumps setting for `fefw.exe` is on. It
+/// needs no administrator rights; it affects only this Windows user and only
+/// this executable.
+pub fn dumps_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        reg(&["query", DUMP_KEY, "/v", "DumpType"], Duration::from_secs(3))
+            .map(|out| {
+                out.lines().any(|l| {
+                    let l = l.to_ascii_lowercase();
+                    l.contains("dumptype") && (l.contains("0x1") || l.trim_end().ends_with(" 1"))
+                })
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Turn on a small Windows minidump for fefw.exe only, in the launcher's crash
+/// folder. This is the postmortem mechanism Windows supports without a debugger,
+/// administrator rights or a service; it is opt-in because dumps take disk space
+/// and contain process memory.
+pub fn enable_dumps() -> Result<PathBuf, String> {
+    #[cfg(not(windows))]
+    {
+        return Err("Windows crash dumps are a Windows feature; this build is not running on Windows.".into());
+    }
+    #[cfg(windows)]
+    {
+        let dir = reports_dir()
+            .ok_or("the launcher's data folder is not available")?
+            .join("dumps");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        let folder = dir.display().to_string();
+        reg(
+            &[
+                "add", DUMP_KEY, "/v", "DumpFolder", "/t", "REG_EXPAND_SZ", "/d", &folder, "/f",
+            ],
+            Duration::from_secs(8),
+        )?;
+        reg(
+            &["add", DUMP_KEY, "/v", "DumpType", "/t", "REG_DWORD", "/d", "1", "/f"],
+            Duration::from_secs(8),
+        )?;
+        reg(
+            &["add", DUMP_KEY, "/v", "DumpCount", "/t", "REG_DWORD", "/d", "5", "/f"],
+            Duration::from_secs(8),
+        )?;
+        forget_dump_cache();
+        if !dumps_enabled() {
+            return Err("the dump setting was written but could not be read back; Windows may not honour it".into());
+        }
+        Ok(dir)
+    }
+}
+
+pub fn disable_dumps() -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        return Err("Windows crash dumps are a Windows feature; this build is not running on Windows.".into());
+    }
+    #[cfg(windows)]
+    {
+        // A missing key is already "off".
+        let result = match reg(&["delete", DUMP_KEY, "/f"], Duration::from_secs(8)) {
+            Ok(_) => Ok(()),
+            Err(e) if e.to_ascii_lowercase().contains("unable to find") => Ok(()),
+            Err(e) => Err(e),
+        };
+        forget_dump_cache();
+        result
+    }
+}
+
+// ---- Commands and the Windows event log -----------------------------------
+
+/// Run a short system command with a deadline. Returns whether it succeeded and
+/// the combined output; `None` means it could not be started or did not answer.
+fn run_process(program: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    crate::process::hidden(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => return None,
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some((out.status.success(), text))
+}
+
+fn run_command(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    match run_process(program, args, timeout) {
+        Some((true, text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// The newest Application Error / WER event that names the executable, from the
+/// Windows event log. This adds the faulting module and exception parameters the
+/// process exit code alone cannot show.
+pub fn crash_event_since(stem: &str, since: SystemTime) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use chrono::TimeZone as _;
+        let when = chrono::Utc
+            .timestamp_opt(
+                since
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs()
+                    .saturating_sub(5) as i64,
+                0,
+            )
+            .single()?
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let query = format!(
+            "*[System[(EventID=1000 or EventID=1001) and TimeCreated[@SystemTime>='{when}']]]"
+        );
+        let out = run_command(
+            "wevtutil",
+            &["qe", "Application", &format!("/q:{query}"), "/f:text", "/c:8"],
+            Duration::from_secs(5),
+        )?;
+        pick_event_block(&out, stem)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (stem, since);
+        None
+    }
+}
+
+/// Select the last event block that mentions `stem`, capped so one event does
+/// not dominate the report.
+pub fn pick_event_block(text: &str, stem: &str) -> Option<String> {
+    let needle = stem.to_ascii_lowercase();
+    let block = text
+        .split("\n\n")
+        .filter(|b| b.to_ascii_lowercase().contains(&needle))
+        .collect::<Vec<_>>()
+        .pop()?;
+    let lines: Vec<&str> = block.lines().take(60).collect();
+    let out = lines.join("\n");
+    let out = out.trim();
+    (!out.is_empty()).then(|| out.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn access_violation() -> Verdict {
+        classify(&Evidence {
+            exit_code: Some(0xC000_0005u32 as i32),
+            ..Evidence::default()
+        })
+    }
+
+    #[test]
+    fn a_normal_exit_writes_no_report() {
+        let dir = temp();
+        let out = record(
+            &Evidence { exit_code: Some(0), ..Evidence::default() },
+            dir.path(),
+            |v| {
+                let mut r = Report::new();
+                r.verdict = Some(v.clone());
+                r
+            },
+        );
+        assert_eq!(out.verdict.outcome, Outcome::Normal);
+        assert!(matches!(out.written, Ok(None)));
+        assert!(reports_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_stop_the_player_asked_for_writes_no_report() {
+        let dir = temp();
+        let out = record(
+            &Evidence { exit_code: Some(0xC000_0005u32 as i32), user_stopped: true, ..Evidence::default() },
+            dir.path(),
+            |v| {
+                let mut r = Report::new();
+                r.verdict = Some(v.clone());
+                r
+            },
+        );
+        assert_eq!(out.verdict.outcome, Outcome::UserStopped);
+        assert!(matches!(out.written, Ok(None)));
+        assert!(reports_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_launcher_shutdown_is_not_a_crash_even_with_a_nonzero_exit() {
+        let dir = temp();
+        let out = record(
+            &Evidence { exit_code: Some(7), launcher_closing: true, ..Evidence::default() },
+            dir.path(),
+            |v| {
+                let mut r = Report::new();
+                r.verdict = Some(v.clone());
+                r
+            },
+        );
+        assert_eq!(out.verdict.outcome, Outcome::LauncherClosed);
+        assert!(matches!(out.written, Ok(None)));
+    }
+
+    #[test]
+    fn an_unhandled_windows_exception_is_a_high_confidence_crash() {
+        let v = access_violation();
+        assert!(v.is_crash());
+        assert_eq!(v.confidence, Confidence::High);
+        assert!(v.reason.contains("ACCESS_VIOLATION"), "{}", v.reason);
+        assert!(v.reason.contains("0xC0000005"), "{}", v.reason);
+    }
+
+    #[test]
+    fn a_bare_nonzero_exit_is_unexpected_but_not_called_a_confirmed_crash() {
+        let v = classify(&Evidence { exit_code: Some(7), ..Evidence::default() });
+        assert!(v.is_crash());
+        assert_eq!(v.confidence, Confidence::Low);
+        assert!(!v.sounds_like_crash(), "the notification must not say 'crashed' on a bare code");
+        assert!(v.reason.contains("exited with code 7"), "{}", v.reason);
+        assert!(!v.reason.contains("exception code 0x"), "{}", v.reason);
+    }
+
+    #[test]
+    fn a_crash_file_written_after_the_launch_is_evidence_even_with_exit_zero() {
+        let v = classify(&Evidence { exit_code: Some(0), crash_artifact: true, ..Evidence::default() });
+        assert!(v.is_crash());
+        assert_eq!(v.confidence, Confidence::High);
+        assert!(v.reason.contains("crash or fatal report"), "{}", v.reason);
+    }
+
+    #[test]
+    fn the_game_log_names_the_stage() {
+        let shader = classify(&Evidence {
+            exit_code: Some(0xC000_0005u32 as i32),
+            recent_log: "shader abc failed to compile: pipeline creation returned VK_ERROR_UNKNOWN".into(),
+            ..Evidence::default()
+        });
+        assert_eq!(shader.phase, Phase::ShaderCompilation);
+        let gameplay = classify(&Evidence {
+            exit_code: Some(0xC000_0005u32 as i32),
+            first_frame_seen: true,
+            ..Evidence::default()
+        });
+        assert_eq!(gameplay.phase, Phase::Gameplay);
+    }
+
+    #[test]
+    fn an_adopted_process_that_vanished_with_an_error_is_reported() {
+        let v = classify(&Evidence {
+            adopted: true,
+            error_line: true,
+            ran_for: Duration::from_secs(45),
+            ..Evidence::default()
+        });
+        assert!(v.is_crash());
+        assert_eq!(v.confidence, Confidence::Medium);
+    }
+
+    #[test]
+    fn a_stale_child_is_replaced_by_the_game_it_started() {
+        assert_eq!(follow_after_exit(100, || Some(200)), Some(200));
+        assert_eq!(follow_after_exit(200, || Some(200)), None);
+        assert_eq!(follow_after_exit(100, || None), None);
+    }
+
+    #[test]
+    fn a_report_carries_the_version_time_and_verdict() {
+        let dir = temp();
+        let mut r = Report::new();
+        r.verdict = Some(access_violation());
+        let path = write_in(dir.path(), &r).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+        assert!(text.contains("generated: "), "{text}");
+        assert!(text.contains("ACCESS_VIOLATION"), "{text}");
+        assert!(text.contains("classification: CRASH"), "{text}");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(FILE_PREFIX) && name.ends_with(".log"), "{name}");
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_as_failed_not_as_a_path() {
+        let notice = Notice::failed(&access_violation(), "the disk is full".into(), "fallback".into());
+        assert!(notice.report.is_none());
+        assert_eq!(notice.error.as_deref(), Some("the disk is full"));
+        assert!(!notice.summary.is_empty());
+    }
+
+    #[test]
+    fn the_report_can_be_copied_and_attached_to_a_draft() {
+        let dir = temp();
+        let mut r = Report::new();
+        r.verdict = Some(access_violation());
+        let path = write_in(dir.path(), &r).unwrap();
+        let text = read(&path).unwrap();
+        assert!(text.contains("ACCESS_VIOLATION"), "{text}");
+
+        let mut draft = crate::issue_report::Draft::default();
+        match crate::issue_report::add_attachment(&mut draft, &path) {
+            crate::issue_report::AddResult::Added(a) => assert_eq!(a.name, path.file_name().unwrap().to_string_lossy()),
+            other => panic!("the report was not attached: {}", match other {
+                crate::issue_report::AddResult::Duplicate(s) | crate::issue_report::AddResult::Rejected(s) => s,
+                _ => "unknown".into(),
+            }),
+        }
+        assert_eq!(draft.attachments.len(), 1);
+    }
+
+    #[test]
+    fn a_pid_the_player_stopped_is_remembered() {
+        let pid = 4_242_424;
+        note_user_stop(pid);
+        assert!(was_user_stopped(Some(pid)));
+        assert!(!was_user_stopped(Some(pid + 1)));
+        assert!(!was_user_stopped(None));
+    }
+
+    #[test]
+    fn two_crashes_in_the_same_second_get_two_files() {
+        let dir = temp();
+        let mut r = Report::new();
+        r.verdict = Some(access_violation());
+        let first = write_in(dir.path(), &r).unwrap();
+        let second = write_in(dir.path(), &r).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(reports_in(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn the_latest_report_is_the_first_one_found() {
+        let dir = temp();
+        let mut r = Report::new();
+        r.verdict = Some(access_violation());
+        let first = write_in(dir.path(), &r).unwrap();
+        let second = write_in(dir.path(), &r).unwrap();
+        assert_eq!(reports_in(dir.path())[0], second);
+        assert_eq!(reports_in(dir.path())[1], first);
+        assert_eq!(latest_from(dir.path()), Some(second));
+    }
+
+    fn latest_from(dir: &Path) -> Option<PathBuf> {
+        reports_in(dir).into_iter().next()
+    }
+
+    #[test]
+    fn missing_logs_and_gpu_still_produce_a_report_that_says_so() {
+        let dir = temp();
+        let run = dir.path().join("play");
+        std::fs::create_dir_all(&run).unwrap();
+        let exe = dir.path().join("fefw.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let cfg = Config::default();
+        let launched = SystemTime::now();
+        let verdict = access_violation();
+        let inc = Incident {
+            config: &cfg,
+            exe: &exe,
+            run_dir: &run,
+            root: None,
+            launched,
+            exit_code: Some(0xC000_0005u32 as i32),
+            adopted: false,
+            first_frame_seen: false,
+            ran_for: Duration::from_secs(3),
+            log_from: 0,
+            event_log: None,
+            dump: None,
+        };
+        let text = report_for(&inc, &verdict).render();
+        assert!(text.contains("fefw.log"), "{text}");
+        assert!(text.contains("(not available"), "{text}");
+        assert!(text.contains("GPU and driver evidence"), "{text}");
+        assert!(text.contains("did not leave a dump"), "{text}");
+    }
+
+    #[test]
+    fn a_report_quotes_reshade_and_the_shader_stage() {
+        let dir = temp();
+        let run = dir.path().join("play");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("fefw.log"),
+            "gfx: using GPU 0: Test GPU (override)\n  GPU: Test GPU (vendor 0x10DE, device 0x1234, discrete, driver 0x12345678, Vulkan 1.3.0)\n\
+             shader 9f failed to compile: pipeline creation failed\n",
+        )
+        .unwrap();
+        std::fs::write(run.join("ReShade.log"), "ERROR: failed to compile preset Vivid.fx\n").unwrap();
+        std::fs::write(run.join("ReShade.ini"), "[GENERAL]\nPresetPath=Vivid.ini\n").unwrap();
+        let exe = dir.path().join("fefw.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let mut cfg = Config::default();
+        cfg.graphics = crate::config::safe_graphics();
+        let launched = SystemTime::now();
+        let verdict = classify(&Evidence {
+            exit_code: Some(0xC000_0005u32 as i32),
+            recent_log: "shader 9f failed to compile: pipeline creation failed".into(),
+            ..Evidence::default()
+        });
+        let inc = Incident {
+            config: &cfg,
+            exe: &exe,
+            run_dir: &run,
+            root: None,
+            launched,
+            exit_code: Some(0xC000_0005u32 as i32),
+            adopted: false,
+            first_frame_seen: false,
+            ran_for: Duration::from_secs(2),
+            log_from: 0,
+            event_log: None,
+            dump: None,
+        };
+        let text = report_for(&inc, &verdict).render();
+        assert!(text.contains("using GPU 0: Test GPU"), "{text}");
+        assert!(text.contains("driver 0x12345678"), "{text}");
+        assert!(text.contains("failed to compile preset"), "{text}");
+        assert!(text.contains("ReShade compilation errors"), "{text}");
+        assert!(text.contains("PresetPath=Vivid.ini"), "the ReShade configuration is quoted: {text}");
+        assert!(text.contains("enabled for this launch: no"), "Safe Graphics is reported as ReShade off: {text}");
+        assert_eq!(verdict.phase, Phase::ShaderCompilation);
+    }
+
+    #[test]
+    fn the_report_redacts_the_user_folder_and_obvious_secrets() {
+        let text = format!(
+            r"C:\Users\someone\AppData\Roaming\EmblemWeave\play\fefw.log token=abcdef123456 Authorization: Bearer abcdefghijkl"
+        );
+        let out = redact(&text);
+        assert!(!out.contains("abcdef123456"), "{out}");
+        assert!(!out.contains("abcdefghijkl"), "{out}");
+        assert!(out.contains("C:\\Users\\<user>") || out.contains("%USERPROFILE%"), "{out}");
+        assert!(out.contains("<redacted>"), "{out}");
+    }
+
+    #[test]
+    fn a_secret_shaped_token_is_removed_even_without_a_key_name() {
+        let out = redact("clone https://github.com/x/y with ghp_abcdefghijklmnopqrstuvwxyz012345 now");
+        assert!(!out.contains("ghp_abcdefghijklmnopqrstuvwxyz012345"), "{out}");
+        assert!(out.contains("<redacted-token>"), "{out}");
+    }
+
+    #[test]
+    fn a_write_failure_is_an_error_not_a_claim_of_a_report() {
+        let dir = temp();
+        let not_a_dir = dir.path().join("file");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let err = write_in(&not_a_dir, &Report::new()).unwrap_err();
+        assert!(err.contains("creating"), "{err}");
+    }
+
+    #[test]
+    fn the_event_log_picks_the_block_that_names_the_game() {
+        let text = "Log Name: Application\nProvider: Application Error\nMessage: other.exe failed\n\n\
+                    Log Name: Application\nProvider: Application Error\nMessage: fefw.exe faulting module nvoglv64.dll exception 0xc0000005\n";
+        let picked = pick_event_block(text, "fefw").unwrap();
+        assert!(picked.contains("fefw.exe"), "{picked}");
+        assert!(!picked.contains("other.exe"), "{picked}");
+    }
+
+    #[test]
+    fn the_raw_driver_value_is_decoded_for_each_vendor() {
+        assert_eq!(decode_driver(0x10DE, 0x12345678).as_deref(), Some("72.209.89.56"));
+        assert_eq!(decode_driver(0x8086, 0x00080003).as_deref(), Some("32.3"));
+        let line = "  GPU: GPU (vendor 0x10DE, device 0x1234, discrete, driver 0x12345678, Vulkan 1.3.0)";
+        assert!(driver_from_gpu_line(line).unwrap().contains("driver 72.209.89.56"));
+    }
+
+    #[test]
+    fn a_dump_for_another_program_is_not_collected() {
+        let dir = temp();
+        std::fs::write(dir.path().join("fefw.exe.1234.dmp"), b"dump").unwrap();
+        std::fs::write(dir.path().join("other.exe.999.dmp"), b"dump").unwrap();
+        let found = find_dump_in(&[dir.path().to_path_buf()], SystemTime::now() - Duration::from_secs(60), "fefw");
+        assert_eq!(found.unwrap().file_name().unwrap(), "fefw.exe.1234.dmp");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_real_process_that_exits_with_an_error_is_offered_a_report() {
+        // A genuine child process with a nonzero code, not a simulated one. It is
+        // not a game crash, so the low-confidence wording is the expected one.
+        let status = std::process::Command::new("cmd").args(["/c", "exit", "7"]).status().unwrap();
+        let dir = temp();
+        let out = record(
+            &Evidence { exit_code: status.code(), ..Evidence::default() },
+            dir.path(),
+            |v| {
+                let mut r = Report::new();
+                r.verdict = Some(v.clone());
+                r
+            },
+        );
+        assert_eq!(out.verdict.outcome, Outcome::Unexpected);
+        let path = out.written.unwrap().unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("exited with code 7"), "{text}");
+        assert!(text.contains("confidence: low"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_launcher_can_see_its_own_process_is_alive() {
+        assert!(pid_alive(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_process_is_placed_after_the_launch_that_started_it() {
+        let now = SystemTime::now();
+        assert!(process_started_after(std::process::id(), now - Duration::from_secs(60)));
+        assert!(!process_started_after(std::process::id(), now + Duration::from_secs(3600)));
+    }
+}

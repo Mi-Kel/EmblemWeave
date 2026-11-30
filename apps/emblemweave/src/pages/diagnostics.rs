@@ -94,13 +94,14 @@ fn snapshots(app: &mut App, ui: &mut egui::Ui, p: &crate::theme::Palette) {
     });
 }
 
-/// Bundles left by a crash.
+/// Automatic reports for the game, and the launcher's own panic bundles.
 fn crashes(app: &mut App, ui: &mut egui::Ui, p: &crate::theme::Palette) {
-    let list = crate::crash::reports();
+    let bundles = crate::crash::reports();
+    let reports = crate::crash_report::reports();
     widgets::section(ui, p, "Crash reports", |ui| {
-        ui.horizontal(|ui| {
-            if widgets::button(ui, p, "Save a report now", true)
-                .on_hover_text(crate::i18n::tr("Writes this build, its settings and the recent activity to the crashes folder"))
+        ui.horizontal_wrapped(|ui| {
+            if widgets::button(ui, p, "Save a launcher report now", true)
+                .on_hover_text(crate::i18n::tr("Writes this build, its settings and the recent activity to the launcher's crashes folder. The game's own crash reports are written automatically."))
                 .clicked()
             {
                 match crate::crash::write_bundle(&crate::crash::diagnostics_text(), "saved on request") {
@@ -108,13 +109,100 @@ fn crashes(app: &mut App, ui: &mut egui::Ui, p: &crate::theme::Palette) {
                     None => app.notify("The report could not be written", Tone::Bad),
                 }
             }
-            if !list.is_empty() && widgets::button(ui, p, "Open folder", true).clicked() {
+            if crate::crash_report::reports_dir().is_some()
+                && widgets::button(ui, p, "Open crash reports", true).clicked()
+            {
+                if let Some(dir) = crate::crash_report::reports_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                }
+            }
+            if !bundles.is_empty() && widgets::button(ui, p, "Open launcher bundles", true).clicked() {
                 if let Some(dir) = crate::crash::reports_dir() {
                     let _ = std::process::Command::new("explorer").arg(dir).spawn();
                 }
             }
-            ui.label(crate::i18n::text(if list.is_empty() { "No crashes recorded.".to_string() } else { format!("{} recorded; the newest is {}", list.len(), list[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()) }).size(12.5).color(p.muted));
         });
+        if let Some(latest) = reports.first() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Newest automatic report:").size(11.5).color(p.body));
+                ui.label(
+                    egui::RichText::new(
+                        latest
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| latest.display().to_string()),
+                    )
+                    .font(theme::mono(11.0))
+                    .color(p.ink),
+                );
+                if widgets::button(ui, p, "Copy", true).clicked() {
+                    match crate::crash_report::read(latest) {
+                        Ok(text) => {
+                            ui.ctx().copy_text(text);
+                            app.notify("The crash report was copied to the clipboard", Tone::Ok);
+                        }
+                        Err(e) => app.notify(format!("The crash report could not be read: {e}"), Tone::Bad),
+                    }
+                }
+                if widgets::button(ui, p, "Open", true).clicked() {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", latest.display()))
+                        .spawn();
+                }
+            });
+        }
+        ui.label(
+            egui::RichText::new(format!(
+                "{} automatic game crash report(s); {} launcher crash bundle(s).",
+                reports.len(),
+                bundles.len()
+            ))
+            .size(12.0)
+            .color(p.muted),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Automatic reports are written when the game ends unexpectedly. They are kept until you delete them and are never uploaded.",
+            )
+            .size(11.0)
+            .color(p.muted),
+        );
+        #[cfg(windows)]
+        {
+            ui.add_space(4.0);
+            let on = crate::crash_report::dumps_enabled_cached();
+            if widgets::button(
+                ui,
+                p,
+                if on { "Turn off Windows crash dumps" } else { "Turn on Windows crash dumps" },
+                true,
+            )
+            .on_hover_text(crate::i18n::tr(
+                "Optional. A per-user Windows Error Reporting setting for fefw.exe only: no administrator rights and no debugger. It makes the next crash leave a minidump beside these reports.",
+            ))
+            .clicked()
+            {
+                let result = if on {
+                    crate::crash_report::disable_dumps().map(|_| "Windows crash dumps are off for fefw.exe.".to_string())
+                } else {
+                    crate::crash_report::enable_dumps()
+                        .map(|dir| format!("Windows crash dumps are on for fefw.exe only. The next dump goes to {}", dir.display()))
+                };
+                match result {
+                    Ok(text) => app.notify(text, Tone::Ok),
+                    Err(e) => app.notify(format!("The Windows dump setting could not be changed: {e}"), Tone::Bad),
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Dumps are optional: they can be tens of megabytes and contain process memory, so they stay on this PC beside the reports. The textual report is written with or without one.",
+                )
+                .size(10.5)
+                .color(p.muted),
+            );
+        }
     });
 }
 

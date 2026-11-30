@@ -16,6 +16,9 @@ use eframe::egui;
 #[derive(Default)]
 pub struct Ui {
     pub report: crate::pages::report_issue::State,
+    /// Set by the crash notification or the crash row so the next frame opens
+    /// Report An Issue with the automatic report in front of the player.
+    pub open_report: bool,
 }
 
 fn tool_status() -> (Tone, String) {
@@ -112,6 +115,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.notify("Choose your game data first; the build uses your own dump.", Tone::Warn);
             }
         }
+        if let Some(latest) = crate::crash_report::latest() {
+            let name = latest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "crash report".into());
+            let detail = format!("{name} — review it, attach it to a new issue, or copy it. Nothing has been uploaded.");
+            if row(ui, &p, Tone::Warn, "Crash report ready", &detail, Some("Report an issue")) {
+                app.trouble_ui.open_report = true;
+                ui.ctx().request_repaint();
+            }
+        }
         if row(ui, &p, Tone::Neutral, "Task logs", &log_text, Some("Open")) {
             if let Some(dir) = crate::jobs::log_dir() {
                 let _ = std::process::Command::new("explorer").arg(dir).spawn();
@@ -132,6 +146,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // starts collapsed every time the Troubleshooter opens while the draft and
     // attachment list live on independently.
     let drawer_id = format!("report-an-issue-{}", app.page_epoch);
+    if std::mem::take(&mut app.trouble_ui.open_report) {
+        // A fresh navigation gives the drawer a fresh id, so writing its state is
+        // what makes "Open Troubleshooter" land on the report instead of a fold.
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new(("section-drawer", drawer_id.as_str())), true));
+    }
     widgets::section_drawer(
         ui,
         &p,

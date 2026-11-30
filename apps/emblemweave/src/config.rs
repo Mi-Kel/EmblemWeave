@@ -120,6 +120,16 @@ pub struct Graphics {
     pub compile_eco: bool,
 }
 
+/// What Safe Graphics / Reset graphics applies: every graphics setting at its
+/// default, with ReShade's Vulkan layer off. ReShade loads before the engine and
+/// a preset that fails to compile there can end the process without fefw.log
+/// ever naming the cause, so the safe profile must not leave it on.
+pub fn safe_graphics() -> Graphics {
+    let mut g = Graphics::default();
+    g.re_shade = false;
+    g
+}
+
 impl Default for Graphics {
     fn default() -> Self {
         Graphics {

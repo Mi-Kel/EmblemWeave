@@ -591,6 +591,7 @@ fn session_bar(app: &mut App, ui: &mut egui::Ui, p: &crate::theme::Palette, ctx:
                 if app.ingame.paused {
                     session::set_paused(pid, false);
                 }
+                crate::crash_report::note_user_stop(pid);
                 if session::stop(pid) {
                     std::thread::sleep(Duration::from_millis(600));
                     app.play();
@@ -607,6 +608,7 @@ fn session_bar(app: &mut App, ui: &mut egui::Ui, p: &crate::theme::Palette, ctx:
                     if app.ingame.paused {
                         session::set_paused(pid, false);
                     }
+                    crate::crash_report::note_user_stop(pid);
                     if session::stop(pid) {
                         app.ingame.open = false;
                         app.ingame.paused = false;

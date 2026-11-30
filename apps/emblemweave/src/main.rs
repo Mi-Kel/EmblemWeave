@@ -13,6 +13,7 @@ mod cheats;
 mod config;
 mod cpu;
 mod crash;
+mod crash_report;
 mod deps;
 mod discord;
 mod engine;
@@ -123,6 +124,15 @@ pub enum ToastAction {
     InstallUpdate,
 }
 
+/// The buttons on an automatic crash report notification.
+#[derive(Debug, Clone, Copy)]
+enum CrashNoticeAction {
+    Troubleshooter,
+    Copy,
+    OpenLocation,
+    Dismiss,
+}
+
 impl ToastAction {
     fn label(self) -> &'static str {
         match self {
@@ -183,6 +193,9 @@ pub struct App {
     pub last_job_log_path: Option<PathBuf>,
     pub activity: Vec<Activity>,
     pub toasts: Vec<Toast>,
+    /// Automatic crash reports waiting to be shown. A written report stays until
+    /// the player dismisses it or opens the Troubleshooter.
+    pub crash_notices: Vec<crate::crash_report::Notice>,
     pub confirm: Option<Confirm>,
     pub capture: Option<usize>,
     pub diag_tab: pages::diagnostics::Tab,
@@ -372,6 +385,7 @@ impl App {
             last_job_log_path: None,
             activity: Vec::new(),
             toasts: Vec::new(),
+            crash_notices: Vec::new(),
             confirm: None,
             capture: None,
             diag_tab: pages::diagnostics::Tab::Runtime,
@@ -1121,12 +1135,10 @@ impl App {
                             self.notify("Controls reset to their defaults", Tone::Ok);
                         }
                         Some(Confirm::SafeGraphics) => {
-                            self.config.graphics = crate::config::Graphics::default();
-                            // ReShade's Vulkan layer is implicit and loads before the
-                            // engine; a preset that fails to compile in it crashes the
-                            // process before fefw.log can say why. The safe reset turns
-                            // it off for this game; the preset files stay for later.
-                            self.config.graphics.re_shade = false;
+                            // ReShade is off in this profile: its layer loads before the
+                            // engine and a bad preset can end the process before
+                            // fefw.log says why. The preset files stay for later.
+                            self.config.graphics = crate::config::safe_graphics();
                             self.config.audio = crate::config::Audio::default();
                             match crate::engine::reset_graphics_on_disk() {
                                 Ok(cleared) => self.notify(
@@ -1174,6 +1186,135 @@ impl App {
             }
         }
         crate::onboarding::show(self, ctx);
+        self.crash_notice_window(ctx);
+    }
+
+    /// The one notification that must not scroll away or expire: a report exists,
+    /// or the launcher has to say that it could not write one. The buttons are
+    /// the four actions the message is useful for.
+    fn crash_notice_window(&mut self, ctx: &egui::Context) {
+        let Some(notice) = self.crash_notices.first().cloned() else { return };
+        let p = self.config.theme.palette();
+        let mut action: Option<CrashNoticeAction> = None;
+        let mut open = true;
+        egui::Window::new(if notice.crashed {
+            "Oops! It looks like the game crashed."
+        } else {
+            "The game stopped unexpectedly."
+        })
+        .id(egui::Id::new(("crash-notice", notice.id)))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.label(
+                egui::RichText::new(if notice.report.is_some() {
+                    "A diagnostic report has been generated to help us identify the problem."
+                } else {
+                    "The game ended unexpectedly, but the report file could not be written."
+                })
+                .size(13.0)
+                .color(p.ink),
+            );
+            if let Some(path) = &notice.report {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Location").font(theme::semibold(11.0)).color(p.muted));
+                ui.label(egui::RichText::new(path.display().to_string()).font(theme::mono(11.0)).color(p.body));
+            }
+            ui.add_space(6.0);
+            if let Some(error) = &notice.error {
+                ui.label(
+                    egui::RichText::new(format!("EmblemWeave could not write the report file: {error}"))
+                        .size(12.0)
+                        .color(p.bad),
+                );
+                ui.label(
+                    egui::RichText::new("The launcher's own diagnostics are still available with Copy what we have.")
+                        .size(11.0)
+                        .color(p.muted),
+                );
+            } else {
+                ui.label(egui::RichText::new(&notice.summary).size(11.5).color(p.body));
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Please open the Troubleshooter and submit an issue with this report attached. You can also copy the report and paste its contents directly into your issue submission.",
+                )
+                .size(11.5)
+                .color(p.body),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::primary_button(ui, &p, "Open Troubleshooter", true).clicked() {
+                    action = Some(CrashNoticeAction::Troubleshooter);
+                }
+                if widgets::button(
+                    ui,
+                    &p,
+                    if notice.report.is_some() { "Copy Crash Report" } else { "Copy what we have" },
+                    true,
+                )
+                .clicked()
+                {
+                    action = Some(CrashNoticeAction::Copy);
+                }
+                if notice.report.is_some()
+                    && widgets::button(ui, &p, "Open Report Location", true).clicked()
+                {
+                    action = Some(CrashNoticeAction::OpenLocation);
+                }
+                if widgets::button(ui, &p, "Dismiss", true).clicked() {
+                    action = Some(CrashNoticeAction::Dismiss);
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(if notice.report.is_some() {
+                    "The report was written on this PC and has not been uploaded. Review it before attaching: it can contain local paths, the GPU model and driver version."
+                } else {
+                    "No file was uploaded. The copy button takes the launcher's current diagnostics so they can still be included in an issue."
+                })
+                .size(10.0)
+                .color(p.muted),
+            );
+        });
+        if !open {
+            action = Some(CrashNoticeAction::Dismiss);
+        }
+        match action {
+            Some(CrashNoticeAction::Troubleshooter) => {
+                self.open(Page::Troubleshoot);
+                self.trouble_ui.open_report = true;
+                self.crash_notices.remove(0);
+            }
+            Some(CrashNoticeAction::Copy) => {
+                let text = match &notice.report {
+                    Some(path) => crate::crash_report::read(path),
+                    None => Ok(notice.fallback.clone()),
+                };
+                match text {
+                    Ok(text) => {
+                        ctx.copy_text(text);
+                        self.notify("Crash report copied to the clipboard", Tone::Ok);
+                    }
+                    Err(e) => self.notify(format!("The crash report could not be read: {e}"), Tone::Bad),
+                }
+            }
+            Some(CrashNoticeAction::OpenLocation) => {
+                if let Some(path) = &notice.report {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", path.display()))
+                        .spawn();
+                }
+            }
+            Some(CrashNoticeAction::Dismiss) => {
+                self.crash_notices.remove(0);
+            }
+            None => {}
+        }
     }
 }
 
@@ -1356,6 +1497,12 @@ impl eframe::App for App {
         while let Some((said, good)) = crate::engine::take_play_alert() {
             self.notify(said, if good { Tone::Ok } else { Tone::Bad });
         }
+        while let Some(notice) = crate::crash_report::take_notice() {
+            // The watcher only queued this after the file was written (or after the
+            // write failed and the failure text was ready).
+            self.crash_notices.push(notice);
+            ctx.request_repaint();
+        }
         if crate::engine::play_watch_active() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -1464,6 +1611,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A game that is still running when the launcher closes has not crashed.
+        crate::crash_report::mark_launcher_closing();
         if self.screenshot.is_some() || self.tour.is_some() {
             // A capture run leaves the user's settings exactly as they were.
             return;

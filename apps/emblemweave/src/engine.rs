@@ -385,19 +385,71 @@ fn exe_defect(path: &Path) -> Option<String> {
         return Some("is not a Windows executable: it has no PE signature".to_string());
     }
     let optional = u16::from_le_bytes([coff[20], coff[21]]) as u64;
+    if optional < 64 {
+        return Some("has no usable optional header, so it is not a linked image".to_string());
+    }
     if pe_at + 24 + optional > len {
         return Some(format!("is truncated at {len} bytes: its optional header is incomplete"));
     }
-    // The headers can be complete and still describe nothing: an image whose section table lies past the end cannot
-    // load, and one with no sections has no code to run. The table starts right after the optional header, 40 bytes
-    // per entry, so its end is a fixed offset into the file.
+    // A complete table is not enough: the optional header names the image kind,
+    // and each section entry names a payload that has to be inside the file.
+    // A build cut short after its section table looks complete to the old check
+    // and then dies in the Windows loader without a line of the game's log.
+    let mut opt = [0u8; 64];
+    if file.seek(SeekFrom::Start(pe_at + 24)).is_err() || file.read_exact(&mut opt).is_err() {
+        return Some(format!("is truncated at {len} bytes: its optional header is incomplete"));
+    }
+    let magic = u16::from_le_bytes([opt[0], opt[1]]);
+    if magic != 0x10b && magic != 0x20b {
+        return Some(format!(
+            "is not a PE32 or PE32+ image: its optional header has magic {magic:#06x}"
+        ));
+    }
+    let size_of_headers = u32::from_le_bytes([opt[60], opt[61], opt[62], opt[63]]);
+    if u64::from(size_of_headers) > len {
+        return Some(format!(
+            "is truncated at {len} bytes: its headers need {size_of_headers} bytes"
+        ));
+    }
     let sections = u16::from_le_bytes([coff[6], coff[7]]);
     if sections == 0 {
         return Some("has no sections, so it is not a linked image".to_string());
     }
-    let table_end = pe_at + 24 + optional + u64::from(sections) * 40;
+    // The Windows loader accepts at most 96 sections (the PE format's own
+    // limit); a larger table is not an image it will start.
+    if sections > 96 {
+        return Some(format!(
+            "has {sections} sections; Windows starts images with at most 96"
+        ));
+    }
+    let table_at = pe_at + 24 + optional;
+    let table_end = table_at + u64::from(sections) * 40;
     if table_end > len {
         return Some(format!("is truncated at {len} bytes: its section table needs {table_end} bytes"));
+    }
+    let mut table = vec![0u8; sections as usize * 40];
+    if file.seek(SeekFrom::Start(table_at)).is_err() || file.read_exact(&mut table).is_err() {
+        return Some(format!("is truncated at {len} bytes: its section table is incomplete"));
+    }
+    for (i, entry) in table.chunks_exact(40).enumerate() {
+        let raw_size = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]);
+        let raw_at = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]);
+        if raw_size == 0 {
+            continue;
+        }
+        let payload_end = u64::from(raw_at) + u64::from(raw_size);
+        if payload_end > len {
+            let name = String::from_utf8_lossy(&entry[..8]);
+            let name = name.trim_end_matches('\0').trim();
+            let name = if name.is_empty() {
+                format!("section {i}")
+            } else {
+                format!("{name} section")
+            };
+            return Some(format!(
+                "is truncated at {len} bytes: its {name} needs {payload_end} bytes"
+            ));
+        }
     }
     None
 }
@@ -765,6 +817,16 @@ fn exe_is_startable(exe: &Path) -> bool {
         path: PathBuf,
         len: u64,
         modified: Option<SystemTime>,
+        // A replacement can keep the length and the modification time (a build tool that restores timestamps, a copy
+        // that preserves metadata) while the bytes are now a truncated image. Windows' creation time and Unix's inode
+        // usually change then, but Windows file-system tunneling preserves the creation time for a same-name recreation
+        // within 15 s, and a tool can put the old mtime back. This cache is therefore a fast hint, not the safety check:
+        // play() re-runs exe_defect directly before spawning, so a stale true here can never start a bad image.
+        created: Option<SystemTime>,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
     }
 
     static CACHE: OnceLock<Mutex<Option<(Seen, bool)>>> = OnceLock::new();
@@ -773,14 +835,27 @@ fn exe_is_startable(exe: &Path) -> bool {
         // nothing, and the first frame after it appears reads its headers.
         return false;
     };
-    let seen = Seen { path: exe.to_path_buf(), len: meta.len(), modified: meta.modified().ok() };
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    let seen = Seen {
+        path: exe.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+    };
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Some((last, ok)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if *last == seen {
             return *ok;
         }
     }
-    // A rebuild replaces the file, changing its size or its timestamp, so the next call reads it again.
     let ok = exe_defect(exe).is_none();
     *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((seen, ok));
     ok
@@ -5538,6 +5613,33 @@ It is running on {gpu}. Try Windowed or Borderless on Graphics, update that card
     });
 }
 
+/// Why Play cannot start this executable, or `None` when it looks runnable.
+/// The build and the overview share `exe_defect`, but Play calls it again
+/// directly so a file swapped after the page's cached verdict cannot be
+/// spawned. The message names the repair instead of only the failure.
+fn launch_problem(exe: &Path) -> Option<String> {
+    let defect = exe_defect(exe)?;
+    if defect == "does not exist" {
+        #[cfg(target_os = "linux")]
+        return Some(
+            "the game is not built yet: this Linux package needs its prebuilt engine/fefw-recomp/game-build/fefw/build/release/fefw.exe"
+                .into(),
+        );
+        #[cfg(not(target_os = "linux"))]
+        return Some("the game is not built yet: run Build the game on Game Setup".into());
+    }
+    #[cfg(target_os = "linux")]
+    return Some(format!(
+        "the game cannot start: {} {defect}. This package's engine file is damaged; reinstall the release or rebuild it. Nothing was started.",
+        exe.display()
+    ));
+    #[cfg(not(target_os = "linux"))]
+    Some(format!(
+        "the game cannot start: {} {defect}. Press Build the game on Game Setup to link it again; nothing was started.",
+        exe.display()
+    ))
+}
+
 /// Start the game from the run folder. It runs on its own; the launcher
 /// stays open.
 pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), String> {
@@ -5547,11 +5649,10 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     let root = root().ok_or("the engine was not found")?;
     let dir = run_dir().ok_or(crate::platform::NO_DATA_DIR)?;
     let exe = game_exe(&root);
-    if !exe.is_file() {
-        #[cfg(target_os = "linux")]
-        return Err("the game is not built yet: this Linux package needs its prebuilt engine/fefw-recomp/game-build/fefw/build/release/fefw.exe".into());
-        #[cfg(not(target_os = "linux"))]
-        return Err("the game is not built yet: run Build the game on Game Setup".into());
+    // The page's verdict is cached by metadata; check the whole image again at
+    // the launch itself so a file that changed since the last frame is refused.
+    if let Some(problem) = launch_problem(&exe) {
+        return Err(problem);
     }
     // Linux has no Windows build toolchain in the release path. When a
     // prebuilt fefw.exe is present, lay out the run folder from the dump the
@@ -7878,5 +7979,75 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         // The launcher's own untouched choices are not adopted as if they were
         // the game's.
         assert!(!adopt_from(&mut g, &mut crate::config::Audio::default(), &desired, &desired, &desired));
+    }
+
+    /// Metadata can be made to look unchanged (Windows tunnels the creation time of a same-name recreation, and a build
+    /// tool can restore the mtime), so the per-frame cache may still hold `true`. The launch check is the one that must
+    /// never spawn the damaged image.
+    #[test]
+    fn a_replacement_that_keeps_metadata_is_refused_at_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = write_exe(dir.path(), &minimal_pe());
+        assert!(exe_is_startable(&exe));
+        let len = std::fs::metadata(&exe).unwrap().len();
+        let mtime = std::fs::metadata(&exe).unwrap().modified().unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        let mut damaged = minimal_pe();
+        damaged[0] = b'X';
+        std::fs::write(&exe, &damaged).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&exe).unwrap();
+        f.set_modified(mtime).unwrap();
+        drop(f);
+        assert_eq!(std::fs::metadata(&exe).unwrap().len(), len);
+        let problem = launch_problem(&exe).expect("the damaged replacement is refused");
+        assert!(problem.contains("cannot start"), "{problem}");
+    }
+
+    #[test]
+    fn a_build_cut_inside_a_section_is_not_a_finished_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = minimal_pe();
+        let section = 0x80 + 24 + 0xF0;
+        let raw_at = image.len() as u32;
+        image[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        image[section + 20..section + 24].copy_from_slice(&raw_at.to_le_bytes());
+        image.extend(vec![0u8; 0x100]); // half of the payload the table declares
+        let exe = write_exe(dir.path(), &image);
+        let defect = exe_defect(&exe).expect("a cut section payload is a defect");
+        assert!(
+            defect.contains(".text") && defect.contains("truncated"),
+            "{defect}"
+        );
+        image.extend(vec![0u8; 0x100]);
+        std::fs::write(&exe, &image).unwrap();
+        assert_eq!(exe_defect(&exe), None, "a complete payload is accepted");
+    }
+
+    #[test]
+    fn an_image_without_a_pe32_optional_header_is_not_a_finished_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = minimal_pe();
+        image[0x80 + 24..0x80 + 26].copy_from_slice(&0x9999u16.to_le_bytes());
+        let exe = write_exe(dir.path(), &image);
+        let defect = exe_defect(&exe).expect("bad optional-header magic is a defect");
+        assert!(defect.contains("PE32"), "{defect}");
+    }
+
+    #[test]
+    fn a_damaged_executable_is_refused_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = minimal_pe();
+        image[0] = b'X';
+        let exe = write_exe(dir.path(), &image);
+        let problem = launch_problem(&exe).expect("a damaged image is refused");
+        assert!(
+            problem.contains("cannot start") && problem.contains("Build the game"),
+            "{problem}"
+        );
+        assert!(
+            launch_problem(&dir.path().join("missing.exe"))
+                .unwrap()
+                .contains("not built yet")
+        );
     }
 }

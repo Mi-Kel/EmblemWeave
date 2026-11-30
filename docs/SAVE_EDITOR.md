@@ -12,6 +12,7 @@ the user's game data, not from a bundled ID table.
 | Unit | Level, experience, max HP, the eight stat gains, current class |
 | Unit equipment | Weapon mastery values, item slots, spell slots |
 | Convoy | Quantity of each existing stack |
+| Supports | Points for each existing support pair in `GameUserData` |
 | Flags | Value of each existing named flag in `GameUserData` |
 
 Class editing changes the current class id only. Learned-class history, class
@@ -25,6 +26,16 @@ it can validate (hash, list, byte or wide i32) and edits values in place. A
 byte flag accepts 0-254; a wide flag accepts the full i32 range. Adding or
 removing a flag would resize its list and move every stored pointer after it,
 so the editor does not offer that.
+
+Support points are a dense table of 12-byte rows in `GameUserData`: a pair
+hash, the points, and an extra word the editor never writes. The pair keys and
+names are derived from the user's `GameData/Reliance.bin`; no bundled pair or
+name table is used. A pair key is the 32-bit FNV-1 hash of
+`RID_<first>_RID_<second>` in the file's canonical order. The editor accepts
+the table only when all pairs for the loaded `Reliance.bin` are present in one
+contiguous run, so a partial match is not offered. Points are limited to
+0-3200; the editor shows the level and the next threshold. Only existing rows
+are changed, in place, so the table cannot grow, shrink or move.
 
 Playthrough and difficulty are shown but not written: the inspected saves all
 carry the same payload header (`0f 02 00 00`), so the field interpretation is
@@ -58,10 +69,13 @@ therefore reversible too.
 ## Tests
 
 `savefile::tests` covers checksums, frame decoding, names, convoy quantities,
-class-id placement, flag scanning and in-place flag writes, and malformed-name
+class-id placement, flag scanning and in-place flag writes, support pair
+hashing, dense support-table scanning and point writes, and malformed-name
 rejection. `savefile::edits` copies a real Auto slot to a temporary folder,
-edits gold, Karma Shards, a mastery, an item, a convoy quantity and an existing
-flag, saves, reopens, rechecks every value and rechecks the original via
-`restore_original`. Those are file-level checks. They prove the edited file
-round-trips through EmblemWeave's reader and native decoder; they do not prove
-every edit is visible in a running game.
+edits gold, Karma Shards, a mastery, an item, a convoy quantity, an existing
+flag and an existing support row, saves, reopens, rechecks every value and
+rechecks the original via `restore_original`. The support check requires the
+real 2,628-row table from `Reliance.bin`, changes one row's points to 3200,
+and verifies the pair hash and value after reopening. Those are file-level
+checks. They prove the edited file round-trips through EmblemWeave's reader
+and native decoder; they do not prove every edit is visible in a running game.

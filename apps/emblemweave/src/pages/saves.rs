@@ -7,7 +7,10 @@
 //! loading is a separate, backup-first copy into the account folder the game
 //! reads.
 
-use crate::savefile::{grade, Convoy, Flag, Ids, Player, Slot, Unit, GRADES, MASTERY_NAMES, STAT_NAMES};
+use crate::savefile::{
+    grade, support_level, support_next_level, Convoy, Flag, Ids, Player, Slot, SupportTable, Unit, GRADES,
+    MASTERY_NAMES, STAT_NAMES, SUPPORT_MAX_POINTS,
+};
 use crate::saves::{self, Profile, ProfileMeta};
 use crate::theme;
 use crate::widgets::{self, Tone};
@@ -133,7 +136,20 @@ pub struct Editor {
     /// or lose an entry, so no stored pointer moves.
     flags: Vec<Flag>,
     flag_filter: String,
-    original: (Option<Player>, Vec<Unit>, Option<String>, Option<Convoy>, Vec<u16>, Vec<Flag>),
+    /// The dense support-point table, when `Reliance.bin` and the slot both
+    /// provide one. Only these existing rows are edited.
+    support: Option<SupportTable>,
+    support_filter: String,
+    support_all: bool,
+    original: (
+        Option<Player>,
+        Vec<Unit>,
+        Option<String>,
+        Option<Convoy>,
+        Vec<u16>,
+        Vec<Flag>,
+        Option<SupportTable>,
+    ),
     /// The user pressed Restore original once; the second press is the
     /// confirmation that replaces the edited slot.
     restore_confirm: bool,
@@ -354,7 +370,7 @@ fn relocalize_editor(app: &mut App) {
     let Some(ed) = app.saves_ui.editor.as_mut() else {
         return;
     };
-    if (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty, &ed.flags)
+    if (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty, &ed.flags, &ed.support)
         != (
             &ed.original.0,
             &ed.original.1,
@@ -362,6 +378,7 @@ fn relocalize_editor(app: &mut App) {
             &ed.original.3,
             &ed.original.4,
             &ed.original.5,
+            &ed.original.6,
         )
     {
         return;
@@ -369,6 +386,7 @@ fn relocalize_editor(app: &mut App) {
     let player = ed.slot.player();
     let units = ed.slot.units(&ids);
     let name = ed.slot.character_name();
+    let support = ed.slot.support_points(&ids);
     ed.original = (
         player,
         units.clone(),
@@ -376,10 +394,12 @@ fn relocalize_editor(app: &mut App) {
         ed.original.3.clone(),
         ed.original.4.clone(),
         ed.original.5.clone(),
+        support.clone(),
     );
     ed.player = player;
     ed.units = units;
     ed.name = name;
+    ed.support = support;
 }
 
 /// Open a slot in the editor. Profile slots work too: the editor writes the
@@ -406,8 +426,17 @@ pub fn open_slot(app: &mut App, path: &std::path::Path) -> Result<(), String> {
         })
         .unwrap_or_default();
     let flags: Vec<Flag> = slot.flag_maps().into_iter().flat_map(|m| m.flags).collect();
+    let support = slot.support_points(&ids);
     app.saves_ui.editor = Some(Editor {
-        original: (player, units.clone(), name.clone(), convoy.clone(), convoy_qty.clone(), flags.clone()),
+        original: (
+            player,
+            units.clone(),
+            name.clone(),
+            convoy.clone(),
+            convoy_qty.clone(),
+            flags.clone(),
+            support.clone(),
+        ),
         slot,
         player,
         units,
@@ -416,6 +445,9 @@ pub fn open_slot(app: &mut App, path: &std::path::Path) -> Result<(), String> {
         convoy_qty,
         flags,
         flag_filter: String::new(),
+        support,
+        support_filter: String::new(),
+        support_all: false,
         restore_confirm: false,
     });
     Ok(())
@@ -2915,6 +2947,77 @@ fn editor(
                     });
                 });
         }
+        if let Some(table) = ed.support.as_mut() {
+            ui.add_space(8.0);
+            let mut filter_text = std::mem::take(&mut ed.support_filter);
+            let mut show_all = ed.support_all;
+            egui::CollapsingHeader::new(crate::i18n::text(format!("Supports ({} pairs)", table.points.len())))
+                .id_salt("supports")
+                .show(ui, |ui| {
+                    ui.label(
+                        crate::i18n::text("The save stores one 12-byte row per support pair: pair key, points and an extra word. Only the points are written here; the pair key and extra word stay untouched, and no row is added or removed. The game derives the support level from the points; 3200 is level 5.")
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(crate::i18n::text("Filter").color(p.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut filter_text)
+                                .desired_width(220.0)
+                                .hint_text(crate::i18n::text("character name")),
+                        );
+                        ui.checkbox(&mut show_all, crate::i18n::text("Show every pair"));
+                    });
+                    let filter = filter_text.trim().to_lowercase();
+                    let rows: Vec<usize> = table
+                        .points
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| {
+                            let pair = format!("{} {}", row.a, row.b).to_lowercase();
+                            (show_all || row.points > 0 || !filter.is_empty())
+                                && (filter.is_empty() || pair.contains(&filter))
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    ui.label(crate::i18n::text(format!(
+                        "{} of {} pairs shown{}",
+                        rows.len(),
+                        table.points.len(),
+                        if rows.len() > 400 { "; refine the filter to see the rest" } else { "" }
+                    ))
+                    .size(12.0)
+                    .color(p.muted));
+                    egui::ScrollArea::vertical().max_height(300.0).id_salt("supports-scroll").show(ui, |ui| {
+                        egui::Grid::new("supports-grid").num_columns(4).spacing([12.0, 4.0]).striped(true).show(ui, |ui| {
+                            for idx in rows.iter().take(400) {
+                                let row = &mut table.points[*idx];
+                                ui.label(crate::i18n::text(format!("{} ↔ {}", row.a, row.b)).color(p.ink));
+                                ui.add(
+                                    egui::DragValue::new(&mut row.points)
+                                        .range(0..=SUPPORT_MAX_POINTS)
+                                        .speed(1.0),
+                                );
+                                ui.label(crate::i18n::text(format!("Lv {}", support_level(row.points))).color(p.accent_hi));
+                                let next = support_next_level(row.points)
+                                    .map(|n| format!("next at {n}"))
+                                    .unwrap_or_else(|| "max".to_string());
+                                ui.label(crate::i18n::text(next).size(12.0).color(p.muted));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+            ed.support_filter = filter_text;
+            ed.support_all = show_all;
+        } else if !ids.support_people.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                crate::i18n::text("This slot has no complete support-point table for the loaded game data.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        }
         if !ed.flags.is_empty() {
             ui.add_space(8.0);
             egui::CollapsingHeader::new(crate::i18n::text(format!("Named flags ({})", ed.flags.len())))
@@ -2972,7 +3075,7 @@ fn editor(
                 });
         }
         ui.add_space(8.0);
-        let dirty = (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty, &ed.flags)
+        let dirty = (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty, &ed.flags, &ed.support)
             != (
                 &ed.original.0,
                 &ed.original.1,
@@ -2980,6 +3083,7 @@ fn editor(
                 &ed.original.3,
                 &ed.original.4,
                 &ed.original.5,
+                &ed.original.6,
             );
         ui.horizontal(|ui| {
             if widgets::primary_button(ui, p, "Save changes", dirty && !running).clicked() {
@@ -2995,7 +3099,11 @@ fn editor(
                     (None, _) => Ok(0),
                 };
                 let flag_result = staged.set_flag_values(&ed.flags);
-                message = Some(match name_result.and(convoy_result).and(flag_result) {
+                let support_result = match ed.support.as_ref() {
+                    Some(table) => staged.set_support_points(table),
+                    None => Ok(0),
+                };
+                message = Some(match name_result.and(convoy_result).and(flag_result).and(support_result) {
                     Err(e) => (format!("Could not save the edit: {e}"), Tone::Bad),
                     Ok(_) => {
                         if let Some(pl) = ed.player {
@@ -3014,6 +3122,7 @@ fn editor(
                                     ed.convoy.clone(),
                                     ed.convoy_qty.clone(),
                                     ed.flags.clone(),
+                                    ed.support.clone(),
                                 );
                                 ed.restore_confirm = false;
                                 saved = true;
@@ -3042,6 +3151,7 @@ fn editor(
                 ed.convoy = ed.original.3.clone();
                 ed.convoy_qty = ed.original.4.clone();
                 ed.flags = ed.original.5.clone();
+                ed.support = ed.original.6.clone();
                 ed.restore_confirm = false;
             }
             if widgets::button(ui, p, "Restore original", ed.slot.has_original() && !running).clicked() {

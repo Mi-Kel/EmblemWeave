@@ -5360,7 +5360,6 @@ fn write_settings(
     let ctl_path = dir.join("controls.ini");
     let mut ctl = std::fs::read_to_string(&ctl_path)
         .unwrap_or_else(|_| "[meta]\ndefaults_rev = 1\n".to_string());
-    let on_disk = (ini_parse(&fefw), ini_parse(&ctl));
 
     let mut touched = false;
     // A folder built before the launcher wrote an absolute mods path still says `mods = mods`. Rewrite it at Play so an update
@@ -5376,6 +5375,29 @@ fn write_settings(
     }
     let mut desired = desired_values(g, a);
     desired.extend(crate::performance::values(p));
+    touched |= apply_desired(&mut fefw, &mut ctl, desired, false, applied);
+    if !touched {
+        return Ok(false);
+    }
+    std::fs::write(&fefw_path, fefw)
+        .map_err(|e| format!("writing {}: {e}", fefw_path.display()))?;
+    std::fs::write(&ctl_path, ctl).map_err(|e| format!("writing {}: {e}", ctl_path.display()))?;
+    Ok(true)
+}
+
+/// Write `desired` into the two in-memory files. A value the game's own menu
+/// changed since the launcher wrote it is kept on a normal Play; `force` is the
+/// Reset graphics path, where the player is asking for the defaults precisely
+/// because the current picture does not work.
+fn apply_desired(
+    fefw: &mut String,
+    ctl: &mut String,
+    desired: Values,
+    force: bool,
+    applied: &mut Values,
+) -> bool {
+    let on_disk = (ini_parse(fefw), ini_parse(ctl));
+    let mut touched = false;
     for (id, value) in desired {
         let (section, key) = id.split_once('.').unwrap_or(("", ""));
         let (in_fefw, in_ctl) = match section {
@@ -5394,27 +5416,146 @@ fn write_settings(
             applied.insert(id, value);
             continue;
         }
-        // Present but different, and still the value the launcher wrote: the
-        // game's F1 menu changed it since, and that choice stands.
-        if current.is_some() && applied.get(&id) == Some(&value) {
+        if !force && current.is_some() && applied.get(&id) == Some(&value) {
+            // Present but different, and still the value the launcher wrote:
+            // the game's F1 menu changed it since, and that choice stands.
             continue;
         }
         if in_fefw {
-            fefw = set_ini_key(&fefw, section, key, &value);
+            *fefw = set_ini_key(fefw, section, key, &value);
         }
         if in_ctl {
-            ctl = set_ini_key(&ctl, section, key, &value);
+            *ctl = set_ini_key(ctl, section, key, &value);
         }
         applied.insert(id, value);
         touched = true;
     }
-    if !touched {
-        return Ok(false);
+    touched
+}
+
+/// Launcher-managed graphics keys the current settings may no longer name.
+/// A fixed resolution writes `display.width`/`render_width`; Native display at
+/// 1.00x writes neither. Removing the old keys is what makes a reset actually
+/// undo a 4K picture instead of leaving it pinned in controls.ini.
+const OPTIONAL_GRAPHICS_KEYS: [(&str, &str); 9] = [
+    ("display", "width"),
+    ("display", "height"),
+    ("display", "render_width"),
+    ("display", "render_height"),
+    ("display", "render_scale"),
+    ("upscale", "fsr_dll"),
+    ("upscale", "dlss_dll"),
+    ("upscale", "xess_dll"),
+    ("media", "ffmpeg_dir"),
+];
+
+/// Remove one `section.key` line and leave the rest of the file byte-for-byte
+/// as it was, so a reset does not reorder or rewrite the game's own keys.
+fn remove_ini_key(text: &str, section: &str, key: &str) -> String {
+    let section = section.to_ascii_lowercase();
+    let mut current = String::new();
+    let mut out: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            current = t[1..t.len() - 1].trim().to_ascii_lowercase();
+            out.push(line);
+            continue;
+        }
+        if current == section {
+            if let Some((k, _)) = t.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    continue;
+                }
+            }
+        }
+        out.push(line);
     }
-    std::fs::write(&fefw_path, fefw)
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// The files a reset may delete: the pipeline cache the engine builds against
+/// this GPU and driver, and the boot shader pack derived from the translated
+/// shaders. Both are rebuilt on demand. The translated `.spv` files are not:
+/// they are a build product and deleting them would turn a reset into a rebuild.
+fn clear_derived_graphics_files(
+    run: &Path,
+    root: Option<&Path>,
+    ini: &std::collections::HashMap<String, String>,
+) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let cache = ini
+        .get("nvn.pipeline_cache")
+        .map(String::as_str)
+        .unwrap_or("pipeline_cache.bin")
+        .trim();
+    if !cache.is_empty() {
+        let p = Path::new(cache);
+        files.push(if p.is_absolute() { p.to_path_buf() } else { run.join(p) });
+    }
+    files.push(run.join("pipeline_cache.bin.tmp"));
+    let shader_cache = ini.get("nvn.shader_cache").map(String::as_str).unwrap_or("").trim();
+    let cache_dir = if shader_cache.is_empty() {
+        root.map(|r| r.join("work").join("shaders").join("spirv"))
+    } else {
+        let p = Path::new(shader_cache);
+        Some(if p.is_absolute() { p.to_path_buf() } else { run.join(p) })
+    };
+    if let Some(dir) = cache_dir {
+        // The engine appends the suffix to the folder name: `spirv.preload.pack`.
+        let mut dir = dir.display().to_string();
+        while dir.ends_with('/') || dir.ends_with('\\') {
+            dir.pop();
+        }
+        for suffix in ["", ".new", ".tmp"] {
+            files.push(PathBuf::from(format!("{dir}.preload.pack{suffix}")));
+        }
+    }
+    files
+        .into_iter()
+        .filter(|p| std::fs::remove_file(p).is_ok())
+        .collect()
+}
+
+/// Make Reset graphics a real reset: force the defaults over values the game's
+/// F1 menu changed, remove keys the defaults no longer use, and delete the
+/// caches derived from the old GPU/driver state. Returns how many cache files
+/// were removed. A game that was never built has nothing to rewrite; the next
+/// Play writes the defaults from the config the page already reset.
+pub fn reset_graphics_on_disk() -> Result<usize, String> {
+    let Some(dir) = run_dir() else {
+        return Ok(0);
+    };
+    let fefw_path = dir.join("fefw.ini");
+    if !fefw_path.is_file() {
+        return Ok(0);
+    }
+    let mut fefw = std::fs::read_to_string(&fefw_path)
+        .map_err(|e| format!("reading {}: {e}", fefw_path.display()))?;
+    let ctl_path = dir.join("controls.ini");
+    let mut ctl = std::fs::read_to_string(&ctl_path)
+        .unwrap_or_else(|_| "[meta]\ndefaults_rev = 1\n".to_string());
+    let desired = desired_values(
+        &crate::config::Graphics::default(),
+        &crate::config::Audio::default(),
+    );
+    for (section, key) in OPTIONAL_GRAPHICS_KEYS {
+        if !desired.contains_key(&format!("{section}.{key}")) {
+            fefw = remove_ini_key(&fefw, section, key);
+            ctl = remove_ini_key(&ctl, section, key);
+        }
+    }
+    let mut applied = applied_values();
+    apply_desired(&mut fefw, &mut ctl, desired, true, &mut applied);
+    save_applied(&applied);
+    std::fs::write(&fefw_path, &fefw)
         .map_err(|e| format!("writing {}: {e}", fefw_path.display()))?;
-    std::fs::write(&ctl_path, ctl).map_err(|e| format!("writing {}: {e}", ctl_path.display()))?;
-    Ok(true)
+    std::fs::write(&ctl_path, &ctl).map_err(|e| format!("writing {}: {e}", ctl_path.display()))?;
+    Ok(clear_derived_graphics_files(&dir, root().as_deref(), &ini_parse(&fefw)).len())
 }
 
 // One line the launcher shows after a launch that did not draw anything. The
@@ -5534,6 +5675,34 @@ fn last_error_since(log: &Path, from: u64) -> Option<String> {
     last_error_text(&String::from_utf8_lossy(&bytes[start..]))
 }
 
+/// The newest error ReShade wrote after this launch, if any. A shader preset
+/// that fails to compile is ReShade's failure, not the engine's: the layer logs
+/// it in `ReShade.log` beside `fefw.exe`, where fefw.log never sees it. Only a
+/// line written after the launch counts, so an old preset error from a previous
+/// session cannot be blamed for this one. The two-second allowance covers the
+/// coarse timestamps some filesystems store.
+fn reshade_problem_since(dir: &Path, launched: std::time::SystemTime) -> Option<String> {
+    let log = dir.join("ReShade.log");
+    let modified = std::fs::metadata(&log).ok()?.modified().ok()?;
+    if modified + std::time::Duration::from_secs(2) < launched {
+        return None;
+    }
+    let text = std::fs::read_to_string(log).ok()?;
+    text.lines()
+        .rev()
+        .find(|l| {
+            let l = l.to_ascii_lowercase();
+            l.contains("error") || l.contains("failed") || l.contains("crash")
+        })
+        .map(|l| {
+            let mut line = l.trim().to_string();
+            if line.chars().count() > 300 {
+                line = line.chars().take(300).collect::<String>() + "…";
+            }
+            line
+        })
+}
+
 /// Delete the `RCX*.tmp` scratch files lld leaves in a release folder after an
 /// interrupted link. Only that name is touched: the rest of the folder is the
 /// build. Returns how many files went.
@@ -5562,7 +5731,14 @@ fn tidy_link_temps(builds: &Path) -> usize {
 /// when a frame is presented, so a window that stays black while the sound
 /// plays is exactly a run with no such line: it is named here instead of
 /// leaving the player with nothing to report but "black screen".
-fn watch_first_frame(mut child: std::process::Child, log: PathBuf, from: u64) {
+fn watch_first_frame(
+    mut child: std::process::Child,
+    log: PathBuf,
+    from: u64,
+    game_dir: PathBuf,
+    reshade_on: bool,
+    launched: std::time::SystemTime,
+) {
     WATCHING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::thread::spawn(move || {
         let _done = WatchGuard;
@@ -5572,9 +5748,26 @@ fn watch_first_frame(mut child: std::process::Child, log: PathBuf, from: u64) {
             std::thread::sleep(std::time::Duration::from_millis(500));
             if let Ok(Some(status)) = child.try_wait() {
                 if !status.success() {
-                    let why = last_error_since(&log, from)
+                    let mut why = last_error_since(&log, from)
                         .map(|e| format!(" Last line: {e}"))
                         .unwrap_or_default();
+                    if reshade_on {
+                        if let Some(problem) = reshade_problem_since(&game_dir, launched) {
+                            why.push_str(&format!(
+                                " ReShade is on and its log reports: {problem} Press Reset graphics to switch it off and clear \
+                                 the shader caches; if the game then starts, the preset is what failed."
+                            ));
+                        }
+                    }
+                    let crash = game_dir.join("fefw_crash.txt");
+                    let crash_is_new = std::fs::metadata(&crash)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t >= launched);
+                    if crash_is_new {
+                        why.push_str(
+                            " A crash report was written beside the game (fefw_crash.txt); the diagnostic report includes it.",
+                        );
+                    }
                     alert(
                         format!(
                             "The game exited after {} s without finishing (code {:?}).{why} The Game Log has everything it printed.",
@@ -5801,6 +5994,8 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     }
     let log = dir.join("fefw.log");
     let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    let launched = std::time::SystemTime::now();
+    let game_dir = game_folder().unwrap_or_else(|| dir.clone());
     #[cfg(not(target_os = "linux"))]
     let ini_path = dir.join("fefw.ini");
     // Linux starts the Windows engine through Proton/umu/Wine. Keep the
@@ -5841,7 +6036,7 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
         cmd.spawn()
             .map_err(|e| format!("starting {}: {e}", exe.display()))?
     };
-    watch_first_frame(child, log, from);
+    watch_first_frame(child, log, from, game_dir, graphics.re_shade, launched);
     Ok(())
 }
 
@@ -7981,6 +8176,51 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         assert!(!adopt_from(&mut g, &mut crate::config::Audio::default(), &desired, &desired, &desired));
     }
 
+    /// A reset is not a normal Play: the player asks for the defaults because
+    /// the current picture does not work, so a value the game's own menu changed
+    /// must be overwritten. The old fixed-size keys must go too, or Native
+    /// display keeps rendering at the previous 4K size (the reason a reset did
+    /// not undo a resolution-related crash).
+    #[test]
+    fn a_graphics_reset_overwrites_f1_changes_and_removes_old_fixed_sizes() {
+        let mut fefw = "[log]\npath = fefw.log\n[fefw]\noutput = 2160p\n[upscale]\nmode = fsr3\n".to_string();
+        let mut ctl = "[meta]\ndefaults_rev = 1\n[display]\nwindow_mode = exclusive\nvsync = 0\nwidth = 3840\nheight = 2160\nrender_width = 3840\nrender_height = 2160\n[audio]\nvolume = 0.35\n".to_string();
+        let old = crate::config::Graphics {
+            resolution: "3840 \u{00d7} 2160".into(),
+            ..crate::config::Graphics::default()
+        };
+        let mut applied = desired_values(&old, &crate::config::Audio::default());
+        let desired = desired_values(
+            &crate::config::Graphics::default(),
+            &crate::config::Audio::default(),
+        );
+        assert!(apply_desired(&mut fefw, &mut ctl, desired.clone(), false, &mut applied));
+        assert!(
+            ctl.contains("vsync = 0"),
+            "a normal Play respects the value the game's menu set"
+        );
+        // What the button does: remove the keys the defaults no longer use, then
+        // force every default over whatever the files carry.
+        for (section, key) in OPTIONAL_GRAPHICS_KEYS {
+            if !desired.contains_key(&format!("{section}.{key}")) {
+                fefw = remove_ini_key(&fefw, section, key);
+                ctl = remove_ini_key(&ctl, section, key);
+            }
+        }
+        assert!(apply_desired(&mut fefw, &mut ctl, desired, true, &mut applied));
+        assert!(ctl.contains("vsync = 1"), "the reset overwrites the menu value");
+        assert!(ctl.contains("window_mode = borderless"));
+        assert!(ctl.contains("volume = 1.00"));
+        assert!(fefw.contains("output = console"));
+        assert!(
+            !ctl.lines().any(|l| {
+                let l = l.trim();
+                l.starts_with("width =") || l.starts_with("render_width =") || l.starts_with("render_height =")
+            }),
+            "the old fixed size is removed so Native display is really used: {ctl}"
+        );
+    }
+
     /// Metadata can be made to look unchanged (Windows tunnels the creation time of a same-name recreation, and a build
     /// tool can restore the mtime), so the per-frame cache may still hold `true`. The launch check is the one that must
     /// never spawn the damaged image.
@@ -8049,5 +8289,21 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
                 .unwrap()
                 .contains("not built yet")
         );
+    }
+
+    #[test]
+    fn a_reshade_error_written_after_the_launch_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ReShade.log");
+        std::fs::write(&log, "ERROR: old preset failed\n").unwrap();
+        let written = std::fs::metadata(&log).unwrap().modified().unwrap();
+        assert_eq!(
+            reshade_problem_since(dir.path(), written + std::time::Duration::from_secs(3)),
+            None,
+            "an error from before this launch is not evidence"
+        );
+        let found = reshade_problem_since(dir.path(), written - std::time::Duration::from_secs(1))
+            .expect("an error from this launch is reported");
+        assert!(found.contains("old preset failed"), "{found}");
     }
 }

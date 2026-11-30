@@ -502,6 +502,14 @@ fn recent_logs() -> Vec<PathBuf> {
             }
         }
     }
+    // The ReShade layer logs a preset failure beside the executable, not in the
+    // run folder's fefw.log; a crash that happens before the engine logs needs it.
+    if let Some(dir) = crate::engine::game_folder() {
+        let path = dir.join("ReShade.log");
+        if path.is_file() {
+            files.push(path);
+        }
+    }
     if let Some(dir) = crate::crash::reports_dir() {
         if let Ok(entries) = std::fs::read_dir(dir) {
             let mut reports: Vec<PathBuf> = entries

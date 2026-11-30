@@ -1056,7 +1056,11 @@ impl App {
         if let Some(confirm) = &self.confirm {
             let (title, body, action) = match confirm {
                 Confirm::ResetBindings => ("Reset controls?", "Every binding returns to its default. This cannot be undone.", "Reset"),
-                Confirm::SafeGraphics => ("Reset graphics?", "Resolution, window mode, upscaling, sharpening and shader settings return to their defaults. Saves, mods and game files are not touched. This is the first thing to try for a black screen.", "Reset graphics"),
+                Confirm::SafeGraphics => (
+                    "Reset graphics?",
+                    "Resolution, window mode, upscaling, sharpening, shader settings and ReShade return to their safe defaults, and the game's own settings files are rewritten now. Cached shader and pipeline files are cleared and rebuilt on the next start. Saves, mods and game data are not touched. This is the first thing to try for a crash or black screen.",
+                    "Reset graphics",
+                ),
                 Confirm::RestoreGraphics if self.config.low_memory_drifted() => (
                     "Restore the settings from before Low Memory?",
                     "Graphics settings changed after Low Memory was applied. Restoring the saved snapshot replaces those changes too. Audio, controls, saves and mods are untouched.",
@@ -1118,8 +1122,26 @@ impl App {
                         }
                         Some(Confirm::SafeGraphics) => {
                             self.config.graphics = crate::config::Graphics::default();
+                            // ReShade's Vulkan layer is implicit and loads before the
+                            // engine; a preset that fails to compile in it crashes the
+                            // process before fefw.log can say why. The safe reset turns
+                            // it off for this game; the preset files stay for later.
+                            self.config.graphics.re_shade = false;
                             self.config.audio = crate::config::Audio::default();
-                            self.notify("Graphics and audio settings reset to safe defaults. The next Play writes them.", Tone::Ok);
+                            match crate::engine::reset_graphics_on_disk() {
+                                Ok(cleared) => self.notify(
+                                    format!(
+                                        "Graphics reset to safe defaults and written to the game's files; ReShade is off for this game. Cleared {cleared} cached shader/pipeline file(s); the next start rebuilds them."
+                                    ),
+                                    Tone::Ok,
+                                ),
+                                Err(e) => self.notify(
+                                    format!(
+                                        "Graphics reset in the launcher, but the game's settings could not be rewritten: {e}. The next Play writes them."
+                                    ),
+                                    Tone::Warn,
+                                ),
+                            }
                         }
                         Some(Confirm::RestoreGraphics) => {
                             if self.config.restore_low_memory() {

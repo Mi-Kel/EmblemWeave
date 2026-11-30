@@ -81,6 +81,7 @@ class NsoValidationTests(unittest.TestCase):
             out, flags = nso.unpack(original, 'compressed/main')
         self.assertEqual(flags, 0x81)
         self.assertEqual(out[nso.HEADER_SIZE:nso.HEADER_SIZE + 11], b'hello world')
+        self.assertEqual(len(out), nso.HEADER_SIZE + 11, 'the compressed bytes must not be kept')
         # The rebuilt header describes stored bytes, not a compressed stream.
         self.assertEqual(struct.unpack_from('<I', out, 0x0C)[0] & 0x87, 0)
         self.assertEqual(
@@ -88,14 +89,12 @@ class NsoValidationTests(unittest.TestCase):
         )
 
     def test_an_uncompressed_flag_with_a_different_stored_size_is_refused(self):
-        original = nso_image([(b'abc', 3), (b'', 0), (b'', 0)])
-        patched = bytearray(original) + b'x'
-        # The flags say uncompressed, but the header claims 4 stored bytes for
-        # a 3-byte segment. A stale copy that was patched in place looks like
-        # this, and it must not be copied through as valid.
-        struct.pack_into('<I', patched, nso.SEG_FILE_SIZE[0], 4)
+        # The flags say uncompressed, but the segment stores 4 bytes for a
+        # 3-byte memory size. A header that overstates the plain data must not
+        # be copied through as valid.
+        original = nso_image([(b'abcd', 3), (b'', 0), (b'', 0)])
         with self.assertRaises(nso.NsoError) as caught:
-            nso.unpack(bytes(patched), 'stale/main')
+            nso.unpack(original, 'stale/main')
         message = str(caught.exception)
         self.assertIn('stale/main', message)
         self.assertIn('segment 0 (text)', message)

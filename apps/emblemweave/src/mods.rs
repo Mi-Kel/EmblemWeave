@@ -1859,13 +1859,25 @@ pub fn prepare(source: &Path, mut info: Info) -> Result<Prepared, String> {
 /// Fire Emblem: Fortune's Weave on GameBanana.
 pub const GAMEBANANA_GAME: u64 = 26274;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GbMod {
     pub id: u64,
     pub kind: String,
     pub name: String,
     pub author: String,
+    /// The author's GameBanana profile, when the page names one.
+    #[serde(default)]
+    pub author_url: String,
     pub version: String,
+    /// A short, readable summary built from the page text (HTML removed).
+    #[serde(default)]
+    pub description: String,
+    /// The first preview image, at GameBanana's 530-pixel size.
+    #[serde(default)]
+    pub thumbnail: String,
+    /// Every preview image URL the page offers, in page order.
+    #[serde(default)]
+    pub images: Vec<String>,
     pub likes: u64,
     pub url: String,
 }
@@ -2034,6 +2046,20 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
     fetch_within(url, 600)
 }
 
+/// A preview image, size-capped. Only GameBanana's image hosts are accepted so
+/// a page field cannot turn the launcher into a generic URL fetcher.
+pub fn fetch_image(url: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://images.gamebanana.com/") && !url.starts_with("https://gamebanana.com/") {
+        return Err("that preview image is not on a GameBanana host".into());
+    }
+    const MAX: usize = 5 * 1024 * 1024;
+    let bytes = fetch_within(url, 20)?;
+    if bytes.len() > MAX {
+        return Err(format!("that preview image is {} bytes, larger than the 5 MiB limit", bytes.len()));
+    }
+    Ok(bytes)
+}
+
 fn fetch_within(url: &str, secs: u32) -> Result<Vec<u8>, String> {
     let max = secs.to_string();
     let out = hidden(Command::new(system_tool("curl.exe")).args(["-sSfL", "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", &max, "-A", "EmblemWeave", url]))
@@ -2071,6 +2097,7 @@ pub fn gb_list(page: u32) -> Result<(Vec<GbMod>, bool), String> {
                     version: s(r, "_sVersion"),
                     likes: r.get("_nLikeCount").and_then(|x| x.as_u64()).unwrap_or(0),
                     url: s(r, "_sProfileUrl"),
+                    ..GbMod::default()
                 })
                 .collect()
         })
@@ -2088,20 +2115,89 @@ pub fn gb_id(link: &str) -> Option<u64> {
     t[i + 6..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
-pub fn gb_mod(id: u64) -> Result<(GbMod, Vec<GbFile>), String> {
-    let v = json(&format!("https://gamebanana.com/apiv11/Mod/{id}?_csvProperties=_sName,_aFiles,_aSubmitter,_sVersion,_sProfileUrl"))?;
+const GB_DETAIL_PROPS: &str = "_sName,_aFiles,_aSubmitter,_sVersion,_sProfileUrl,_sText,_aPreviewMedia";
+const GB_CARD_PROPS: &str = "_sName,_aSubmitter,_sVersion,_sProfileUrl,_sText,_aPreviewMedia";
+
+/// Plain text from a GameBanana page body: tags and entities removed, whitespace
+/// collapsed. The body is untrusted text and is only ever shown as text.
+fn plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut tag = String::new();
+    for ch in html.chars() {
+        if in_tag {
+            if ch == '>' {
+                if tag.starts_with("br") || tag.starts_with("p") || tag.starts_with("li") {
+                    out.push('\n');
+                }
+                tag.clear();
+                in_tag = false;
+            } else if tag.len() < 16 {
+                tag.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+            tag.clear();
+        } else {
+            out.push(ch);
+        }
+    }
+    for (from, to) in [
+        ("&nbsp;", " "),
+        ("&amp;", "&"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&#8217;", "'"),
+        ("&#8211;", "-"),
+    ] {
+        out = out.replace(from, to);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn preview_images(v: &serde_json::Value) -> Vec<String> {
+    let Some(images) = v.pointer("/_aPreviewMedia/_aImages").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    images
+        .iter()
+        .filter_map(|image| {
+            let base = s(image, "_sBaseUrl");
+            let file = ["_sFile530", "_sFile", "_sFile220", "_sFile100"]
+                .iter()
+                .map(|key| s(image, key))
+                .find(|name| !name.is_empty())?;
+            (!base.is_empty()).then(|| format!("{}/{}", base.trim_end_matches('/'), file.trim_start_matches('/')))
+        })
+        .collect()
+}
+
+fn parse_gb_mod(id: u64, v: &serde_json::Value) -> Result<GbMod, String> {
     if v.get("_sName").is_none() {
         return Err(format!("mod {id} was not found (it may have been removed or made private)"));
     }
-    let m = GbMod {
+    let images = preview_images(v);
+    Ok(GbMod {
         id,
         kind: "Mod".into(),
-        name: s(&v, "_sName"),
+        name: s(v, "_sName"),
         author: v.get("_aSubmitter").map(|a| s(a, "_sName")).unwrap_or_default(),
-        version: s(&v, "_sVersion"),
+        author_url: v.pointer("/_aSubmitter/_sProfileUrl").map(|x| x.as_str().unwrap_or_default().to_string()).unwrap_or_default(),
+        version: s(v, "_sVersion"),
+        description: plain_text(&s(v, "_sText")),
+        thumbnail: images.first().cloned().unwrap_or_default(),
+        images,
         likes: 0,
-        url: s(&v, "_sProfileUrl"),
-    };
+        url: s(v, "_sProfileUrl"),
+    })
+}
+
+pub fn gb_mod(id: u64) -> Result<(GbMod, Vec<GbFile>), String> {
+    let v = json(&format!("https://gamebanana.com/apiv11/Mod/{id}?_csvProperties={GB_DETAIL_PROPS}"))?;
+    let m = parse_gb_mod(id, &v)?;
     let files = v
         .get("_aFiles")
         .and_then(|f| f.as_array())
@@ -2122,6 +2218,66 @@ pub fn gb_mod(id: u64) -> Result<(GbMod, Vec<GbFile>), String> {
         })
         .unwrap_or_default();
     Ok((m, files))
+}
+
+/// The card-sized metadata for one mod: no file list, so a preview for an
+/// installed mod does not fetch the whole download table it already has.
+pub fn gb_info(id: u64) -> Result<GbMod, String> {
+    let v = json(&format!("https://gamebanana.com/apiv11/Mod/{id}?_csvProperties={GB_CARD_PROPS}"))?;
+    parse_gb_mod(id, &v)
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct InfoCache {
+    entries: std::collections::BTreeMap<u64, CachedInfo>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CachedInfo {
+    fetched: u64,
+    m: GbMod,
+}
+
+fn info_cache_path() -> Option<PathBuf> {
+    crate::config::Config::dir().map(|dir| dir.join("mod-info-cache.json"))
+}
+
+fn read_info_cache() -> InfoCache {
+    info_cache_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// A card cached less than a day ago. Older entries are still returned when
+/// `allow_stale`, so an offline launcher keeps the last known page instead of
+/// showing nothing.
+pub fn cached_info(id: u64, allow_stale: bool) -> Option<GbMod> {
+    let cached = read_info_cache().entries.remove(&id)?;
+    let now = now();
+    (allow_stale || now.saturating_sub(cached.fetched) < 86_400).then_some(cached.m)
+}
+
+/// Record a page read for the next launcher start. A failed write is not fatal:
+/// the card is still shown from memory this session.
+pub fn remember_info(m: &GbMod) {
+    let Some(path) = info_cache_path() else { return };
+    let mut cache = read_info_cache();
+    cache.entries.insert(m.id, CachedInfo { fetched: now(), m: m.clone() });
+    // Keep the cache bounded; an old mod's card can be fetched again.
+    while cache.entries.len() > 512 {
+        let Some(oldest) = cache.entries.iter().min_by_key(|(_, v)| v.fetched).map(|(k, _)| *k) else { break };
+        cache.entries.remove(&oldest);
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string(&cache) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 /// Download one of a mod's files and unpack it, ready for `finish`.
@@ -3155,6 +3311,34 @@ mod tests {
         assert_eq!(gb_id("gamebanana.com/mods/737235/"), Some(737235));
         assert_eq!(gb_id("737235"), Some(737235));
         assert_eq!(gb_id("https://example.com"), None);
+    }
+
+    #[test]
+    fn gamebanana_page_details_become_a_readable_card() {
+        let page = serde_json::json!({
+            "_sName": "NoOutlines",
+            "_sText": "<b>Removes Outlines</b>&nbsp;by modifying shaders.<br><br>Back up first.",
+            "_sVersion": "2",
+            "_sProfileUrl": "https://gamebanana.com/mods/739555",
+            "_aSubmitter": {
+                "_sName": "pandavova",
+                "_sProfileUrl": "https://gamebanana.com/members/2470309"
+            },
+            "_aPreviewMedia": {
+                "_aImages": [{
+                    "_sBaseUrl": "https://images.gamebanana.com/img/ss/mods",
+                    "_sFile": "full.jpg",
+                    "_sFile530": "530-90.jpg"
+                }]
+            }
+        });
+        let m = parse_gb_mod(739555, &page).unwrap();
+        assert_eq!(m.name, "NoOutlines");
+        assert_eq!(m.author, "pandavova");
+        assert_eq!(m.author_url, "https://gamebanana.com/members/2470309");
+        assert_eq!(m.description, "Removes Outlines by modifying shaders. Back up first.");
+        assert_eq!(m.thumbnail, "https://images.gamebanana.com/img/ss/mods/530-90.jpg");
+        assert_eq!(m.images.len(), 1);
     }
 
     /// Reads real mod pages and downloads (network): what the Mods page

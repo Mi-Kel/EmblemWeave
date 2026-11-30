@@ -114,6 +114,29 @@ pub struct Ui {
     /// A periodic rescan panicked: no more until the next synchronous scan,
     /// so a scan that always panics does not write a crash report every second.
     rescan_failed: bool,
+    /// GameBanana page details for installed mods, by mod id. `None` is not
+    /// stored: an absent entry means "not read yet", so a failed read can be
+    /// retried on the next visit without erasing a working card.
+    info: HashMap<u64, GbMod>,
+    info_loading: Vec<(u64, Slot<GbMod>)>,
+    info_failed: HashMap<u64, String>,
+    /// A page read was started this session. Stale cache entries show at once
+    /// and are refreshed once, not on every frame.
+    info_attempted: std::collections::HashSet<u64>,
+    /// Thumbnail downloads, decoded on the UI thread after the bytes arrive.
+    thumbs: HashMap<u64, Slot<Vec<u8>>>,
+    textures: HashMap<u64, egui::TextureHandle>,
+    hover: Option<HoverCard>,
+}
+
+/// The contextual card the pointer is over (or was, within the grace period).
+struct HoverCard {
+    id: u64,
+    anchor: egui::Rect,
+    since: std::time::Instant,
+    seen: std::time::Instant,
+    area: Option<egui::Rect>,
+    focused: bool,
 }
 
 /// A pending Install again: which mod, and how much background work had
@@ -350,6 +373,196 @@ fn spawn<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'stat
 
 fn take<T>(slot: &Option<Slot<T>>) -> Option<Result<T, String>> {
     slot.as_ref().and_then(|s| s.lock().unwrap().take())
+}
+
+fn trinity_info() -> GbMod {
+    GbMod {
+        id: 0,
+        kind: "Runtime".into(),
+        name: "Trinity Core".into(),
+        author: "XiØN".into(),
+        author_url: "https://github.com/XiONDiGiTaL".into(),
+        version: String::new(),
+        description: "A unified code-mod plugin for EmblemWeave, fefw-recomp, and ObeliskChamber.".into(),
+        thumbnail: String::new(),
+        images: Vec::new(),
+        likes: 0,
+        url: "https://github.com/XiONDiGiTaL/Trinity".into(),
+    }
+}
+
+fn ensure_info(app: &mut App, id: u64) {
+    if app.mods_ui.info_loading.iter().any(|(loading, _)| *loading == id) {
+        return;
+    }
+    let fresh = mods::cached_info(id, false);
+    let cached = fresh.clone().or_else(|| mods::cached_info(id, true));
+    if let Some(cached) = cached {
+        ensure_thumb(app, &cached);
+        app.mods_ui.info.entry(id).or_insert(cached);
+    }
+    if fresh.is_some() || app.mods_ui.info_attempted.contains(&id) || app.mods_ui.info_failed.contains_key(&id) {
+        return;
+    }
+    app.mods_ui.info_attempted.insert(id);
+    app.mods_ui.info_loading.push((id, spawn(move || mods::gb_info(id))));
+}
+
+fn ensure_thumb(app: &mut App, m: &GbMod) {
+    if m.thumbnail.is_empty() || app.mods_ui.thumbs.contains_key(&m.id) || app.mods_ui.textures.contains_key(&m.id) {
+        return;
+    }
+    let url = m.thumbnail.clone();
+    app.mods_ui.thumbs.insert(m.id, spawn(move || mods::fetch_image(&url)));
+}
+
+fn poll_info(app: &mut App) {
+    let mut ready = Vec::new();
+    app.mods_ui.info_loading.retain(|(id, slot)| {
+        match slot.lock().ok().and_then(|mut slot| slot.take()) {
+            Some(result) => {
+                ready.push((*id, result));
+                false
+            }
+            None => true,
+        }
+    });
+    for (id, result) in ready {
+        match result {
+            Ok(m) => {
+                mods::remember_info(&m);
+                ensure_thumb(app, &m);
+                app.mods_ui.info.insert(id, m);
+                app.mods_ui.info_failed.remove(&id);
+            }
+            Err(e) => {
+                app.mods_ui.info_failed.insert(id, e);
+                // A stale card is more useful than nothing when the network is
+                // down; a later visit retries because no fresh entry exists.
+                if let Some(stale) = mods::cached_info(id, true) {
+                    ensure_thumb(app, &stale);
+                    app.mods_ui.info.insert(id, stale);
+                }
+            }
+        }
+    }
+}
+
+fn poll_thumbs(app: &mut App, ctx: &egui::Context) {
+    let mut ready = Vec::new();
+    app.mods_ui.thumbs.retain(|id, slot| {
+        match slot.lock().ok().and_then(|mut slot| slot.take()) {
+            Some(result) => {
+                ready.push((*id, result));
+                false
+            }
+            None => true,
+        }
+    });
+    for (id, result) in ready {
+        let Ok(bytes) = result else { continue };
+        let Ok(decoded) = image::load_from_memory(&bytes) else { continue };
+        let decoded = decoded.to_rgba8();
+        let size = [decoded.width() as usize, decoded.height() as usize];
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, decoded.as_raw());
+        let texture = ctx.load_texture(format!("mod-preview-{id}"), pixels, egui::TextureOptions::LINEAR);
+        app.mods_ui.textures.insert(id, texture);
+    }
+}
+
+fn card_for(app: &App, id: u64) -> Option<(GbMod, bool)> {
+    if id == 0 {
+        return Some((trinity_info(), true));
+    }
+    app.mods_ui.info.get(&id).cloned().map(|m| (m, false))
+}
+
+fn draw_hover_card(app: &mut App, ctx: &egui::Context, p: &theme::Palette) {
+    let Some(mut hover) = app.mods_ui.hover.take() else { return };
+    let now = std::time::Instant::now();
+    let pointer = ctx.pointer_hover_pos();
+    let in_anchor = pointer.is_some_and(|pos| hover.anchor.contains(pos));
+    let in_area = pointer.zip(hover.area).is_some_and(|(pos, area)| area.contains(pos));
+    if in_anchor || in_area || hover.focused {
+        hover.seen = now;
+    }
+    if now.duration_since(hover.seen) > std::time::Duration::from_millis(220) {
+        return;
+    }
+    if now.duration_since(hover.since) < std::time::Duration::from_millis(320) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        app.mods_ui.hover = Some(hover);
+        return;
+    }
+    let Some((m, trinity)) = card_for(app, hover.id) else {
+        return;
+    };
+    let screen = ctx.screen_rect();
+    let mut pos = egui::pos2(hover.anchor.right() + 10.0, hover.anchor.top());
+    if pos.x + 330.0 > screen.right() - 8.0 {
+        pos.x = (hover.anchor.left() - 340.0).max(screen.left() + 8.0);
+    }
+    pos.y = pos.y.min(screen.bottom() - 220.0).max(screen.top() + 8.0);
+    let texture = app.mods_ui.textures.get(&hover.id).cloned();
+    let trinity_logo = if trinity { crate::pages::trinity::logo_texture(ctx) } else { None };
+    let frame = egui::Frame::new()
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0_f32, p.line_strong))
+        .corner_radius(theme::CARD)
+        .inner_margin(egui::Margin::same(12))
+        .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: egui::Color32::from_black_alpha(170) });
+    let shown = egui::Area::new(egui::Id::new(("mod-info-card", hover.id)))
+        .fixed_pos(pos)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+            ui.set_width(306.0);
+            if trinity {
+                if let Some(logo) = &trinity_logo {
+                    let width = 180.0_f32.min(ui.available_width());
+                    let height = width * logo.size()[1] as f32 / logo.size()[0].max(1) as f32;
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+                    ui.painter().image(logo.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                }
+            } else if let Some(texture) = &texture {
+                let iw = texture.size()[0].max(1) as f32;
+                let ih = texture.size()[1].max(1) as f32;
+                let height = (306.0 * ih / iw).min(172.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(306.0, height), egui::Sense::hover());
+                ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(&m.name).font(theme::semibold(14.5)).color(p.ink));
+            if !m.author.is_empty() {
+                if m.author_url.starts_with("https://") {
+                    ui.hyperlink_to(format!("by {}", m.author), &m.author_url);
+                } else {
+                    ui.label(RichText::new(format!("by {}", m.author)).size(12.0).color(p.muted));
+                }
+            }
+            if !m.version.is_empty() {
+                ui.label(RichText::new(format!("Version {}", m.version)).size(11.5).color(p.muted));
+            }
+            if !m.description.is_empty() {
+                ui.add_space(3.0);
+                let text: String = m.description.chars().take(420).collect();
+                ui.label(RichText::new(text).size(12.0).color(p.body));
+            }
+            if !trinity && m.url.starts_with("https://") {
+                ui.add_space(4.0);
+                ui.hyperlink_to("View on GameBanana", &m.url);
+            }
+            if trinity {
+                ui.add_space(4.0);
+                ui.hyperlink_to("Trinity on GitHub", &m.url);
+            }
+            });
+        });
+    hover.area = Some(shown.response.rect);
+    if shown.response.hovered() {
+        hover.seen = now;
+    }
+    app.mods_ui.hover = Some(hover);
 }
 
 fn installed_message(what: &str, r: Result<Installed, String>) -> (String, Tone) {
@@ -1038,6 +1251,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .as_ref()
         .map(|scan| scan.installed.clone())
         .unwrap_or_default();
+    poll_info(app);
+    poll_thumbs(app, ui.ctx());
+    let info_ids: Vec<u64> = installed.iter().filter_map(|m| m.info.gamebanana_id).collect();
+    for id in info_ids {
+        ensure_info(app, id);
+    }
     // ReWeaver's own section exists only while its files validate; the
     // GameBanana section carries the install offer when they do not.
     let reweaver_present = app.reweaver_ui.present();
@@ -1085,7 +1304,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .map(|scan| scan.settings.clone())
         .unwrap_or_default();
     let running = app.mods_ui.scan.as_ref().is_some_and(|scan| scan.running);
-    let busy = !app.mods_ui.jobs.is_empty() || !app.mods_ui.removing.is_empty() || !app.mods_ui.queued.is_empty() || !app.mods_ui.fetching.is_empty() || app.mods_ui.listing.is_some() || app.mods_ui.checking.is_some();
+    let busy = !app.mods_ui.jobs.is_empty()
+        || !app.mods_ui.removing.is_empty()
+        || !app.mods_ui.queued.is_empty()
+        || !app.mods_ui.fetching.is_empty()
+        || app.mods_ui.listing.is_some()
+        || app.mods_ui.checking.is_some()
+        || !app.mods_ui.info_loading.is_empty()
+        || !app.mods_ui.thumbs.is_empty();
     if busy {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
     }
@@ -1319,7 +1545,39 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 ui.vertical(|ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&m.info.title).font(theme::semibold(14.0)).color(if m.enabled { p.ink } else { p.muted }));
+                        let title = ui.add(
+                            egui::Label::new(
+                                RichText::new(&m.info.title)
+                                    .font(theme::semibold(14.0))
+                                    .color(if m.enabled { p.ink } else { p.muted }),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        let card_id = if m.is_trinity_core() {
+                            Some(0)
+                        } else {
+                            m.info.gamebanana_id.filter(|id| app.mods_ui.info.contains_key(id))
+                        };
+                        if let Some(id) = card_id {
+                            if title.hovered() || title.has_focus() {
+                                let now = std::time::Instant::now();
+                                let (since, area) = app
+                                    .mods_ui
+                                    .hover
+                                    .as_ref()
+                                    .filter(|card| card.id == id)
+                                    .map(|card| (card.since, card.area))
+                                    .unwrap_or((now, None));
+                                app.mods_ui.hover = Some(HoverCard {
+                                    id,
+                                    anchor: title.rect,
+                                    since,
+                                    seen: now,
+                                    area,
+                                    focused: title.has_focus(),
+                                });
+                            }
+                        }
                         if let Some((_, g, f)) = update {
                             widgets::pill(ui, &p, &update_label(m, g, f), Tone::Accent).on_hover_text(format!("{}\n{}", f.name, file_meta(f)));
                         }
@@ -1444,6 +1702,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.label(RichText::new("Changes apply the next time the game starts. When two mods change the same file, the one later in the list wins. A code mod is a DLL that runs inside the game with the game's own rights: install only mods you trust. Close the game before updating a code mod: Windows keeps a running mod's DLL locked.").size(12.5).color(p.muted));
     });
+
+    draw_hover_card(app, ui.ctx(), &p);
 
     // Trinity's information belongs to the Mods page, not to a page of its own:
     // folded, so the installed mods stay the subject of the page.
@@ -1871,7 +2131,7 @@ mod tests {
     }
 
     fn gbmod(id: u64, name: &str) -> GbMod {
-        GbMod { id, kind: "Mod".into(), name: name.into(), author: String::new(), version: String::new(), likes: 0, url: String::new() }
+        GbMod { id, kind: "Mod".into(), name: name.into(), ..GbMod::default() }
     }
 
     fn with_file(id: u64, file: &str) -> Mod {

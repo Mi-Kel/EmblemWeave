@@ -856,7 +856,7 @@ fn code_mods(ui: &mut egui::Ui, p: &Palette, installed: &[Mod]) {
     });
 }
 
-fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+pub(crate) fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     static TEXTURE: Mutex<Option<egui::TextureHandle>> = Mutex::new(None);
     let mut guard = TEXTURE.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(texture) = guard.as_ref() {

@@ -1,0 +1,42 @@
+name: NSO tooling tests
+
+# `engine/fefw-recomp/tools/nso` turns the console's ExeFS `main` into the plain copy the lifter and the
+# runtime read. Its tests build synthetic NSOs, so they need only the standard library: the ZBIC and LZ4
+# decoders are imported lazily and mocked. `release-validation.yml` covers `tools/`; this job covers the
+# engine's Python tools, so a change to the NSO validation cannot land without its tests.
+on:
+  push:
+    paths:
+      - 'engine/fefw-recomp/tools/nso/**'
+      - '.github/workflows/nso-python-tests.yml'
+  pull_request:
+    paths:
+      - 'engine/fefw-recomp/tools/nso/**'
+      - '.github/workflows/nso-python-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nso-python-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    name: python -m unittest discover -s tools/nso
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compile the NSO tools
+        working-directory: engine/fefw-recomp
+        run: python -m py_compile tools/nso/*.py
+
+      - name: NSO preparation tests
+        working-directory: engine/fefw-recomp
+        run: python -m unittest discover -s tools/nso -v

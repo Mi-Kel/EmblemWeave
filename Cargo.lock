@@ -1125,6 +1125,7 @@ dependencies = [
  "ew-lift",
  "ew-runtime",
  "image",
+ "libc",
  "regex",
  "rfd",
  "roxmltree",

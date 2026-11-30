@@ -532,7 +532,11 @@ impl Slot {
 
     pub fn player(&self) -> Option<Player> {
         let at = self.user_data()?;
-        Some(Player { gold: u32_at(&self.payload, at + 6)?, renown: u32_at(&self.payload, at + 10)? })
+        Some(Player {
+            gold: u32_at(&self.payload, at + 6)?,
+            renown: u32_at(&self.payload, at + 10)?,
+            karma: u32_at(&self.payload, at + 15).unwrap_or(0),
+        })
     }
 
     /// What the Saves page shows about a slot without changing it: gold and renown from the player record, the playthrough,
@@ -562,9 +566,53 @@ impl Slot {
 
     pub fn set_player(&mut self, p: &Player) -> bool {
         let Some(at) = self.user_data() else { return false };
+        if at + 19 > self.payload.len() {
+            return false;
+        }
         self.payload[at + 6..at + 10].copy_from_slice(&p.gold.to_le_bytes());
         self.payload[at + 10..at + 14].copy_from_slice(&p.renown.to_le_bytes());
+        self.payload[at + 15..at + 19].copy_from_slice(&p.karma.to_le_bytes());
         true
+    }
+
+    /// Every named flag list in `GameUserData`, with the exact byte of each
+    /// value. Only values already present are exposed; adding or removing an
+    /// entry would resize the list and move every pointer after it.
+    pub fn flag_maps(&self) -> Vec<FlagMap> {
+        let Some(b) = self.block("GameUserData") else { return Vec::new() };
+        scan_flag_maps(&self.payload, b.start, b.end)
+    }
+
+    /// Change the values of existing flags in place. The flags must be the ones
+    /// this slot returned: an entry is matched by list, hash and offset, so a
+    /// stale editor list is rejected instead of writing at a guessed offset.
+    /// A compact flag cannot be promoted to an i32 here (that would resize the
+    /// list); use a value of 254 or less for it.
+    pub fn set_flag_values(&mut self, flags: &[Flag]) -> Result<usize, String> {
+        if flags.is_empty() {
+            return Ok(0);
+        }
+        let maps = self.flag_maps();
+        for flag in flags {
+            if !(0..=0x7FFF_FFFF).contains(&flag.value) {
+                return Err(format!("flag {:08x}: a value must be between 0 and 2147483647", flag.hash));
+            }
+            let map = maps.get(flag.map).ok_or_else(|| format!("flag {:08x}: its list is no longer present", flag.hash))?;
+            let hits: Vec<&Flag> = map.flags.iter().filter(|f| f.hash == flag.hash).collect();
+            if hits.len() != 1 || hits[0].value_at != flag.value_at || hits[0].wide != flag.wide {
+                return Err(format!("flag {:08x}: it is missing, duplicated or has moved; reopen the slot", flag.hash));
+            }
+            if !flag.wide && flag.value > 254 {
+                return Err(format!(
+                    "flag {:08x}: this save stores it in one byte, so the largest value is 254; wider values would move the list",
+                    flag.hash
+                ));
+            }
+        }
+        for flag in flags {
+            write_flag(&mut self.payload, flag)?;
+        }
+        Ok(flags.len())
     }
 
     /// The units recorded in the slot: every place a known person id is
@@ -680,47 +728,106 @@ pub struct Summary {
     pub flags: Option<usize>,
 }
 
-/// How many named flags the lists between `start` and `end` hold. A list is a header whose fifth byte is 0 and whose `u16` at
-/// +5 is its count; entries are a u32 name plus either one byte of value or a 0xFF marker and an i32. A walk that runs past
-/// the list's own end is abandoned, which is how a false hit on the header pattern is skipped.
-fn count_flags(p: &[u8], start: usize, end: usize) -> Option<usize> {
+/// Every named flag list between `start` and `end`. A list is a header whose
+/// fifth byte is 0 and whose `u16` at +5 is its count; entries are a u32 name
+/// plus either one byte of value or a 0xFF marker and an i32. A walk that runs
+/// past the list's own end is abandoned, which is how a false hit on the
+/// header pattern is skipped.
+fn scan_flag_maps(p: &[u8], start: usize, end: usize) -> Vec<FlagMap> {
     let end = end.min(p.len());
-    let mut total = 0usize;
+    let mut out = Vec::new();
     let mut i = start;
     while i + 7 <= end {
         if p[i + 4] != 0 {
             i += 1;
             continue;
         }
-        let count = u16::from_le_bytes([p[i + 5], p[i + 6]]);
+        let count = u16::from_le_bytes([p[i + 5], p[i + 6]]) as usize;
         let next = u32_at(p, i).map(ptr).unwrap_or(0);
         if count == 0 || next <= i || next > end {
             i += 1;
             continue;
         }
         let mut at = i + 7;
+        let mut flags = Vec::with_capacity(count);
         let mut ok = true;
         for _ in 0..count {
             if at + 5 > next {
                 ok = false;
                 break;
             }
-            at += if p[at + 4] == 0xFF { 9 } else { 5 };
+            let hash = u32_at(p, at).unwrap();
+            if p[at + 4] == 0xFF {
+                if at + 9 > next {
+                    ok = false;
+                    break;
+                }
+                let value = i32::from_le_bytes(p[at + 5..at + 9].try_into().unwrap());
+                flags.push(Flag { map: out.len(), hash, value_at: at + 5, wide: true, value });
+                at += 9;
+            } else {
+                flags.push(Flag { map: out.len(), hash, value_at: at + 4, wide: false, value: p[at + 4] as i32 });
+                at += 5;
+            }
         }
         if ok && at <= next && next - at <= 4 {
-            total += count as usize;
+            out.push(FlagMap { start: i, flags });
             i = at;
         } else {
             i += 1;
         }
     }
+    out
+}
+
+fn count_flags(p: &[u8], start: usize, end: usize) -> Option<usize> {
+    let total: usize = scan_flag_maps(p, start, end).iter().map(|m| m.flags.len()).sum();
     (total > 0).then_some(total)
+}
+
+fn write_flag(p: &mut [u8], flag: &Flag) -> Result<(), String> {
+    let width = if flag.wide { 4 } else { 1 };
+    let value = p
+        .get_mut(flag.value_at..flag.value_at + width)
+        .ok_or_else(|| format!("flag {:08x}: its value is outside the save payload", flag.hash))?;
+    if flag.wide {
+        value.copy_from_slice(&flag.value.to_le_bytes());
+    } else {
+        value[0] = flag.value as u8;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Player {
     pub gold: u32,
     pub renown: u32,
+    /// Karma Shards, the currency the boon shrines spend. The player record has
+    /// room for this word even in slots written before the editor exposed it;
+    /// a slot that does not carry it reads as zero.
+    pub karma: u32,
+}
+
+/// One entry in the save's named flag store (`GameUserData`). The value is
+/// edited in place: a compact byte stays a byte and a wide entry stays an
+/// i32, so no list, pointer or record changes size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flag {
+    /// Index of the flag list this entry belongs to, in [`Slot::flag_maps`] order.
+    pub map: usize,
+    /// FNV-1 32 of the game's flag name.
+    pub hash: u32,
+    pub value_at: usize,
+    /// A 0xFF marker followed by an i32, rather than one byte.
+    pub wide: bool,
+    pub value: i32,
+}
+
+/// One `[u32 next][u8 0][u16 count]` list of named flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagMap {
+    pub start: usize,
+    pub flags: Vec<Flag>,
 }
 
 pub const STAT_NAMES: [&str; 9] = ["HP", "Str", "Mag", "Dex", "Spd", "Lck", "Def", "Res", "Cha"];
@@ -1084,6 +1191,49 @@ mod tests {
     }
 
     #[test]
+    fn named_flags_are_scanned_and_rewritten_in_place() {
+        let mut p = vec![0u8; 160];
+        let start = 32usize;
+        let next = start + 7 + 10;
+        p[start..start + 4].copy_from_slice(&((next as u32 + 32) & 0x00FF_FFFF).to_le_bytes());
+        p[start + 4] = 0;
+        p[start + 5..start + 7].copy_from_slice(&2u16.to_le_bytes());
+        for (i, at) in [start + 7, start + 12].into_iter().enumerate() {
+            p[at..at + 4].copy_from_slice(&(0x10 + i as u32).to_le_bytes());
+            p[at + 4] = i as u8 + 1;
+        }
+        let wide_start = next;
+        let wide_next = wide_start + 7 + 9;
+        p[wide_start..wide_start + 4].copy_from_slice(&((wide_next as u32 + 32) & 0x00FF_FFFF).to_le_bytes());
+        p[wide_start + 4] = 0;
+        p[wide_start + 5..wide_start + 7].copy_from_slice(&1u16.to_le_bytes());
+        p[wide_start + 7..wide_start + 11].copy_from_slice(&0x20u32.to_le_bytes());
+        p[wide_start + 11] = 0xFF;
+        p[wide_start + 12..wide_start + 16].copy_from_slice(&(-5i32).to_le_bytes());
+
+        let maps = super::scan_flag_maps(&p, start, wide_next);
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[0].flags.len(), 2);
+        assert_eq!((maps[0].flags[0].hash, maps[0].flags[0].value, maps[0].flags[0].wide), (0x10, 1, false));
+        assert_eq!((maps[0].flags[1].hash, maps[0].flags[1].value), (0x11, 2));
+        assert_eq!((maps[1].flags[0].hash, maps[1].flags[0].value, maps[1].flags[0].wide), (0x20, -5, true));
+        assert_eq!(maps[1].flags[0].map, 1);
+
+        let mut compact = maps[0].flags[0];
+        compact.value = 7;
+        super::write_flag(&mut p, &compact).unwrap();
+        assert_eq!(p[compact.value_at], 7);
+        let mut wide = maps[1].flags[0];
+        wide.value = 123_456;
+        super::write_flag(&mut p, &wide).unwrap();
+        assert_eq!(&p[wide.value_at..wide.value_at + 4], &123_456i32.to_le_bytes());
+
+        // A compact flag keeps its one-byte width; the value limit is enforced by set_flag_values before any write.
+        compact.value = 255;
+        assert_eq!(super::scan_flag_maps(&p, start, wide_next)[0].flags[0].value, 7);
+    }
+
+    #[test]
     fn raw_frames_decode() {
         for n in [0usize, 1, 1000, 128 * 1024, 300_000] {
             let data: Vec<u8> = (0..n).map(|i| (i * 7 % 251) as u8).collect();
@@ -1276,7 +1426,15 @@ mod edits {
         s.write_unit(&u);
         let mut pl = s.player().unwrap();
         pl.gold = 123_456;
+        pl.karma = 1234;
         s.set_player(&pl);
+        // Change one existing flag in place, when the slot has one. The value
+        // stays within the entry's own width, so the list cannot move.
+        let flag_edit = s.flag_maps().into_iter().flat_map(|m| m.flags).next().map(|mut flag| {
+            flag.value = if flag.value == 1 { 0 } else { 1 };
+            s.set_flag_values(&[flag]).unwrap();
+            flag
+        });
         let mut convoy_before = s.convoy().map(|c| {
             let quantities: Vec<u16> = c
                 .slots
@@ -1302,6 +1460,16 @@ mod edits {
         let again = super::Slot::open(&copy).unwrap();
         assert!(again.verify().is_empty(), "{:?}", again.verify());
         assert_eq!(again.player().unwrap().gold, 123_456);
+        assert_eq!(again.player().unwrap().karma, 1234);
+        if let Some(flag) = flag_edit {
+            let after = again
+                .flag_maps()
+                .into_iter()
+                .flat_map(|m| m.flags)
+                .find(|f| f.value_at == flag.value_at)
+                .expect("the edited flag is still in its list");
+            assert_eq!(after.value, flag.value);
+        }
         let v = again.units(&ids).into_iter().find(|x| x.at == u.at).unwrap();
         assert_eq!(v.masteries[0].2, 2560);
         assert_eq!(v.items[0].1, other);

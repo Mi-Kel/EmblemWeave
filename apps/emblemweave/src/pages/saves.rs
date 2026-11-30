@@ -7,7 +7,7 @@
 //! loading is a separate, backup-first copy into the account folder the game
 //! reads.
 
-use crate::savefile::{grade, Convoy, Ids, Player, Slot, Unit, GRADES, MASTERY_NAMES, STAT_NAMES};
+use crate::savefile::{grade, Convoy, Flag, Ids, Player, Slot, Unit, GRADES, MASTERY_NAMES, STAT_NAMES};
 use crate::saves::{self, Profile, ProfileMeta};
 use crate::theme;
 use crate::widgets::{self, Tone};
@@ -129,7 +129,11 @@ pub struct Editor {
     name: Option<String>,
     convoy: Option<Convoy>,
     convoy_qty: Vec<u16>,
-    original: (Option<Player>, Vec<Unit>, Option<String>, Option<Convoy>, Vec<u16>),
+    /// Existing named flags. Values are edited in place; the lists never gain
+    /// or lose an entry, so no stored pointer moves.
+    flags: Vec<Flag>,
+    flag_filter: String,
+    original: (Option<Player>, Vec<Unit>, Option<String>, Option<Convoy>, Vec<u16>, Vec<Flag>),
     /// The user pressed Restore original once; the second press is the
     /// confirmation that replaces the edited slot.
     restore_confirm: bool,
@@ -350,15 +354,29 @@ fn relocalize_editor(app: &mut App) {
     let Some(ed) = app.saves_ui.editor.as_mut() else {
         return;
     };
-    if (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty)
-        != (&ed.original.0, &ed.original.1, &ed.original.2, &ed.original.3, &ed.original.4)
+    if (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty, &ed.flags)
+        != (
+            &ed.original.0,
+            &ed.original.1,
+            &ed.original.2,
+            &ed.original.3,
+            &ed.original.4,
+            &ed.original.5,
+        )
     {
         return;
     }
     let player = ed.slot.player();
     let units = ed.slot.units(&ids);
     let name = ed.slot.character_name();
-    ed.original = (player, units.clone(), name.clone(), ed.original.3.clone(), ed.original.4.clone());
+    ed.original = (
+        player,
+        units.clone(),
+        name.clone(),
+        ed.original.3.clone(),
+        ed.original.4.clone(),
+        ed.original.5.clone(),
+    );
     ed.player = player;
     ed.units = units;
     ed.name = name;
@@ -387,14 +405,17 @@ pub fn open_slot(app: &mut App, path: &std::path::Path) -> Result<(), String> {
                 .collect()
         })
         .unwrap_or_default();
+    let flags: Vec<Flag> = slot.flag_maps().into_iter().flat_map(|m| m.flags).collect();
     app.saves_ui.editor = Some(Editor {
-        original: (player, units.clone(), name.clone(), convoy.clone(), convoy_qty.clone()),
+        original: (player, units.clone(), name.clone(), convoy.clone(), convoy_qty.clone(), flags.clone()),
         slot,
         player,
         units,
         name,
         convoy,
         convoy_qty,
+        flags,
+        flag_filter: String::new(),
         restore_confirm: false,
     });
     Ok(())
@@ -2733,6 +2754,13 @@ fn editor(
                         .color(p.ink),
                 );
                 ui.add(egui::DragValue::new(&mut pl.renown).range(0..=999_999));
+                ui.add_space(18.0);
+                ui.label(
+                    crate::i18n::text("Karma Shards")
+                        .font(theme::semibold(14.0))
+                        .color(p.ink),
+                );
+                ui.add(egui::DragValue::new(&mut pl.karma).range(0..=9_999_999));
             });
             ui.add_space(6.0);
         } else {
@@ -2887,9 +2915,72 @@ fn editor(
                     });
                 });
         }
+        if !ed.flags.is_empty() {
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new(crate::i18n::text(format!("Named flags ({})", ed.flags.len())))
+                .id_salt("flags")
+                .show(ui, |ui| {
+                    ui.label(
+                        crate::i18n::text("Only values already stored in the save are editable here. Adding or removing a flag would resize its list and move every pointer after it, so the editor leaves that to the game. A byte flag accepts 0-254; a wide flag accepts the full i32 range.")
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(crate::i18n::text("Filter").color(p.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ed.flag_filter)
+                                .desired_width(220.0)
+                                .hint_text(crate::i18n::text("hash, list or byte/i32")),
+                        );
+                    });
+                    let filter = ed.flag_filter.trim().to_ascii_lowercase();
+                    let matches: Vec<usize> = ed
+                        .flags
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| {
+                            filter.is_empty()
+                                || format!("#{} {:08x} {}", f.map + 1, f.hash, if f.wide { "i32 wide" } else { "byte" })
+                                    .contains(&filter)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    ui.label(crate::i18n::text(format!(
+                        "{} of {} flags shown{}",
+                        matches.len(),
+                        ed.flags.len(),
+                        if matches.len() > 400 { "; refine the filter to see the rest" } else { "" }
+                    ))
+                    .size(12.0)
+                    .color(p.muted));
+                    egui::ScrollArea::vertical().max_height(280.0).id_salt("flags-scroll").show(ui, |ui| {
+                        egui::Grid::new("flags-grid").num_columns(4).spacing([12.0, 4.0]).striped(true).show(ui, |ui| {
+                            for idx in matches.iter().take(400) {
+                                let flag = &mut ed.flags[*idx];
+                                ui.label(crate::i18n::text(format!("#{}", flag.map + 1)).color(p.muted));
+                                ui.label(crate::i18n::text(format!("{:08x}", flag.hash)).color(p.ink))
+                                    .on_hover_text(crate::i18n::text("FNV-1 32 of the game's flag name"));
+                                ui.label(crate::i18n::text(if flag.wide { "i32" } else { "byte" }).color(p.muted));
+                                ui.add(
+                                    egui::DragValue::new(&mut flag.value)
+                                        .range(0..=if flag.wide { i32::MAX } else { 254 }),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+        }
         ui.add_space(8.0);
-        let dirty = (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty)
-            != (&ed.original.0, &ed.original.1, &ed.original.2, &ed.original.3, &ed.original.4);
+        let dirty = (&ed.player, &ed.units, &ed.name, &ed.convoy, &ed.convoy_qty, &ed.flags)
+            != (
+                &ed.original.0,
+                &ed.original.1,
+                &ed.original.2,
+                &ed.original.3,
+                &ed.original.4,
+                &ed.original.5,
+            );
         ui.horizontal(|ui| {
             if widgets::primary_button(ui, p, "Save changes", dirty && !running).clicked() {
                 // Stage every edit on a copy: a rejected name, convoy value or
@@ -2903,7 +2994,8 @@ fn editor(
                     (Some(c), q) => staged.set_convoy_quantities(c, q),
                     (None, _) => Ok(0),
                 };
-                message = Some(match name_result.and(convoy_result) {
+                let flag_result = staged.set_flag_values(&ed.flags);
+                message = Some(match name_result.and(convoy_result).and(flag_result) {
                     Err(e) => (format!("Could not save the edit: {e}"), Tone::Bad),
                     Ok(_) => {
                         if let Some(pl) = ed.player {
@@ -2921,6 +3013,7 @@ fn editor(
                                     ed.name.clone(),
                                     ed.convoy.clone(),
                                     ed.convoy_qty.clone(),
+                                    ed.flags.clone(),
                                 );
                                 ed.restore_confirm = false;
                                 saved = true;
@@ -2948,6 +3041,7 @@ fn editor(
                 ed.name = ed.original.2.clone();
                 ed.convoy = ed.original.3.clone();
                 ed.convoy_qty = ed.original.4.clone();
+                ed.flags = ed.original.5.clone();
                 ed.restore_confirm = false;
             }
             if widgets::button(ui, p, "Restore original", ed.slot.has_original() && !running).clicked() {

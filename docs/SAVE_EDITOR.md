@@ -8,16 +8,23 @@ the user's game data, not from a bundled ID table.
 
 | Area | Fields |
 | --- | --- |
-| Player | Gold, renown |
+| Player | Gold, renown, Karma Shards |
 | Unit | Level, experience, max HP, the eight stat gains, current class |
 | Unit equipment | Weapon mastery values, item slots, spell slots |
 | Convoy | Quantity of each existing stack |
+| Flags | Value of each existing named flag in `GameUserData` |
 
 Class editing changes the current class id only. Learned-class history, class
 skills and weapon compatibility are separate data and are not recomputed. The
 editor says so beside the class picker. Convoy rows are fixed-size list nodes;
 the editor changes quantities but never inserts or removes a row, because that
 would move every pointer after it.
+
+Named flags are the save's `GameUserData` lists. The editor shows every entry
+it can validate (hash, list, byte or wide i32) and edits values in place. A
+byte flag accepts 0-254; a wide flag accepts the full i32 range. Adding or
+removing a flag would resize its list and move every stored pointer after it,
+so the editor does not offer that.
 
 Playthrough and difficulty are shown but not written: the inspected saves all
 carry the same payload header (`0f 02 00 00`), so the field interpretation is
@@ -51,9 +58,10 @@ therefore reversible too.
 ## Tests
 
 `savefile::tests` covers checksums, frame decoding, names, convoy quantities,
-class-id placement and malformed-name rejection. `savefile::edits` copies a
-real Auto slot to a temporary folder, edits gold, a mastery, an item and a
-convoy quantity, saves, reopens, rechecks every value and rechecks the
-original via `restore_original`. Those are file-level checks. They prove the
-edited file round-trips through EmblemWeave's reader and native decoder; they
-do not prove every edit is visible in a running game.
+class-id placement, flag scanning and in-place flag writes, and malformed-name
+rejection. `savefile::edits` copies a real Auto slot to a temporary folder,
+edits gold, Karma Shards, a mastery, an item, a convoy quantity and an existing
+flag, saves, reopens, rechecks every value and rechecks the original via
+`restore_original`. Those are file-level checks. They prove the edited file
+round-trips through EmblemWeave's reader and native decoder; they do not prove
+every edit is visible in a running game.

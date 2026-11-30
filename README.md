@@ -88,6 +88,8 @@ game code, no assets and no keys, and it only ever reads your files.
 | [Screenshots](docs/SCREENSHOTS.md) | The launcher's pages, from the current source tree. |
 | 📚 **Reference** |  |
 | [Key capabilities](docs/CAPABILITIES.md) | The deeper technical capabilities behind the feature list. |
+| [Trinity Core](docs/TRINITY.md) | The managed plugin layer, in-launcher updates, verification and runtime evidence. |
+| [GameBanana menu investigation](docs/GAMEBANANA_MENU.md) | The DLC/main-menu text and eShop path, and what a safe in-game GameBanana entry would require. |
 | [Engine](docs/ENGINE.md) | The engine research log and the supporting Rust crates. |
 | [Graphics](docs/GRAPHICS.md) | Upscalers, frame generation and ReShade. |
 | [Performance](docs/PERFORMANCE.md) | Measured performance and the hardware matrix. |

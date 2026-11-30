@@ -60,6 +60,8 @@ The complete walkthrough, including the account-folder layout, is in [Save recov
 3. Switch a mod on or off with its toggle. A mod with settings files gets **Settings**; the launcher opens the file in the app Windows associates with it and does not edit it itself.
 4. ExeFS code patches live under `mods/<name>/exefs` and are applied to the launcher's copy of `main` before the lift. Rebuild after changing the active set.
 
+Trinity Core has its own expandable section under the installed list. It shows the installed version, checks the official releases, and can update, reinstall or verify the payload; the section keeps `.nxp-settings.ini` and user files and never reports a file check as runtime success. See [Trinity Core](TRINITY.md).
+
 Mods are made and hosted by their authors. EmblemWeave does not review or host them; install only what you trust.
 
 ## Cheats

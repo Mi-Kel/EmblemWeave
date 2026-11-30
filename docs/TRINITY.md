@@ -1,0 +1,175 @@
+# Trinity Core in EmblemWeave
+
+Trinity Core is the shared plugin layer used by code mods across EmblemWeave,
+fefw-recomp and ObeliskChamber. EmblemWeave treats it as a managed component,
+not as an ordinary RomFS mod: the Mods page can install, update, verify and
+diagnose it without a separate download or file copy.
+
+This page covers the launcher integration. The framework and registry API are
+documented in the [Trinity repository](https://github.com/XiONDiGiTaL/Trinity),
+including its [registry documentation](https://github.com/XiONDiGiTaL/Trinity/blob/main/docs/REGISTRY.md).
+
+## Where it lives
+
+The launcher installs into the same play folder as every other code mod:
+
+```text
+<profile>/play/mods/TrinityCore/exefs/Trinity.dll
+<profile>/play/mods/TrinityCore/plugin.json
+```
+
+A portable copy uses `data/play/mods/TrinityCore`; an account install uses
+`%APPDATA%\EmblemWeave\play\mods\TrinityCore`. The Mods section reads the same
+scan as the rest of the page, so it does not assume one storage mode.
+
+The launcher ships a verified 0.3.0 payload for the first install and for
+repair. The online updater is separate and never changes the bundled copy; it
+changes only the installed `TrinityCore` folder. The previous folder is moved
+to the sibling `mods-removed` folder, not deleted in place.
+
+## The Mods-page section
+
+The section is collapsed by default. Its header carries the installed version
+and a short state: installed, current, update available, updating, switched
+off, DLL missing, or needs attention. Expanding it shows:
+
+- the Trinity identity and logo, installed version and status;
+- **Check for updates**, **Update**, **Install** or **Reinstall** as applicable;
+- the latest stable version, release date, asset name, release notes, and links
+  to the release, repository and documentation;
+- a compatibility summary with the manifest's NXP ABI range and any detected
+  host API from the last game log;
+- runtime evidence, integrity checking, and a collapsed Diagnostics area;
+- the framework catalog and installed code mods that use Trinity or NxModApi.
+
+The layout uses the page's existing card, button, pill and section widgets, so
+the section follows the active theme and the launcher's spacing conventions.
+The whole section stays one compact row when collapsed.
+
+## Checking and updating
+
+**Check for updates** calls GitHub's `releases/latest` endpoint on a worker
+thread. It does not use a hardcoded version. A release is usable only when it
+is published (not a draft or pre-release), has a `Trinity-*-windows-x64.zip`
+asset, and has a `SHA256SUMS` asset. The release date and body are displayed
+from the same response.
+
+The Windows x64 runtime asset is selected on every launcher platform because
+the game executable is a Windows binary; Linux launches it through Proton.
+Installing a Linux `.so` would not give that runtime a loadable Trinity.
+
+**Update** and **Reinstall** run these steps off the UI thread:
+
+1. Download `SHA256SUMS` and require the archive to be listed in it.
+2. Reject the release if GitHub's published asset digest and `SHA256SUMS`
+   disagree.
+3. Download the archive with bounded retries and an overall timeout.
+4. Verify the declared size and SHA-256. Nothing is installed on a mismatch.
+5. Reject path traversal, absolute paths, backslashes, control characters,
+   links, duplicate entries, oversized entries and any file outside the known
+   `TrinityCore/` payload.
+6. Require the manifest identity `org.xion.trinity.core`, the release version,
+   a Windows PE DLL, and the `trinity_get_interface` export.
+7. Stage a new folder, copy the old folder's unowned files and settings into
+   it, write the launcher checksum marker, and verify the staged copy.
+8. Move the old folder to `mods-removed` and move the staged folder into place.
+9. Verify the installed copy again. If that fails, remove the new folder and
+   restore the backup.
+
+The updater refuses to install a release older than the installed manifest
+version. If the installed copy is newer than the latest stable release, the
+section says so and leaves Update/Reinstall disabled rather than silently
+downgrading.
+
+It also refuses to start or finish an update while the game is running, because
+Windows holds the loaded DLL open. The button explains why it is unavailable,
+and the worker checks again immediately before the replacement in case the game
+started during the download. A failed download or install leaves the old folder
+in place; the page offers **Try again**.
+
+Checks and downloads are asynchronous. The page polls the worker and repaints
+while it runs, so the section does not freeze the launcher. GitHub rate limits,
+missing releases, network errors, malformed JSON, missing assets, checksum
+mismatches and an unavailable mods folder are shown as readable errors.
+
+## Settings and user files
+
+`.nxp-settings.ini` is never treated as a release file. Files in the old folder
+that the new payload does not own are copied into the staged folder before the
+swap. That includes user-created configuration files and non-DLL files in
+`exefs/`. Release files win when the same path exists in both copies; the old
+Trinity DLL is never carried forward.
+
+The `mods-removed` backup is deliberately retained after a successful update.
+It is the recovery copy until the new install has been verified and the user no
+longer needs it.
+
+## What the indicators mean
+
+The page separates four different claims:
+
+| Indicator | What it proves | What it does not prove |
+| --- | --- | --- |
+| Trinity Core is installed | The mod scan found the folder and its manifest; `has_code` also requires the DLL | That the runtime can load or initialize it |
+| Files verified | The DLL is a Windows PE and matches the checksum recorded by the launcher | That the game started in this session, or that the DLL initialized |
+| Runtime initialized | The last game log contains Trinity's own `Trinity Core <version> on <host>` line; registry and panel lines are shown separately | That a panel was drawn, a registry consumer used an interface, or gameplay changed |
+| Functional | Requires evidence beyond loading and initialization; this page does not infer it from a file check or a log line | Any gameplay or third-party mod result |
+
+`Check installation integrity` verifies the installed manifest, the DLL, and
+the launcher's checksum record. A copy made before the marker existed reports a
+missing record as a warning and offers Reinstall; it is not silently called
+valid.
+
+Runtime evidence is read from the game's `fefw.log` and refreshed about every
+five seconds while the section is open. If the log predates the installed DLL,
+the page says so instead of presenting an old result as current. A loaded DLL
+is distinct from an initialized plugin; an initialized plugin is distinct from
+a drawn panel or a working feature.
+
+## Recovery
+
+- **Reinstall** from the latest release when the manifest or DLL is damaged.
+- **Try again** after a download or network failure; the previous install is
+  untouched.
+- The previous folder is under `mods-removed`, named with the release that
+  replaced it.
+- Restarting EmblemWeave restores the bundled payload only when the installed
+  copy is missing or older; an equal or newer install is kept.
+- If the game is running, close it before updating. The launcher cannot replace
+  a DLL that the game has mapped.
+
+## Tests and evidence
+
+The updater's unit tests cover release parsing, Windows asset selection,
+`SHA256SUMS` parsing and disagreement, unexpected payload paths, settings and
+user-file preservation, backups, downgrade refusal, update-while-running
+refusal, integrity checks, and traversal rejection. On 30 November 2026:
+
+```text
+cargo test -p emblemweave trinity --locked
+27 passed, 0 failed, 1 ignored
+```
+
+The ignored test performs a live official-release download and install; it is
+opt-in because it uses the network. The installed 0.3.0 payload was also
+verified in the real runtime by the provider/consumer session recorded in
+[Trinity's compatibility evidence](https://github.com/XiONDiGiTaL/Trinity/blob/main/docs/evidence/emblemweave-registry-runtime.log).
+The Mods section was rendered and checked in a Linux/WSLg development build:
+collapsed header, expanded section, live check, reinstall, preserved settings,
+retained backup, and `files verified`. That visual check used the launcher UI;
+it did not click through every state or test gameplay.
+
+## Limits
+
+- The updater uses the official stable release channel only; it does not choose
+  draft, pre-release or arbitrary tags.
+- It verifies the release digest and the archive checksum, not an independent
+  code signature. Users still trust the official repository and GitHub serving
+  the release.
+- The launcher does not hot-reload a running game. The new DLL is used on the
+  next game start.
+- A successful update is an installation result, not a claim that every code
+  mod using Trinity is compatible with the new release. Mod compatibility is
+  the mod author's and Trinity's compatibility documentation's subject.
+- Linux uses the Windows runtime archive by design; the launcher itself does
+  not load Trinity's DLL.

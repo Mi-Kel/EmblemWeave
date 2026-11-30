@@ -45,6 +45,7 @@ mod portable;
 mod process;
 mod portraits;
 mod report;
+mod reweaver;
 mod savefile;
 mod saves;
 mod scan_helper;

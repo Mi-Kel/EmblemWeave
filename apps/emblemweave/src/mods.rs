@@ -1883,6 +1883,8 @@ pub struct GbFile {
     pub date: u64,
     /// The author marked it as an old version.
     pub archived: bool,
+    /// The MD5 GameBanana publishes for this file, when it publishes one.
+    pub md5: String,
 }
 
 impl GbFile {
@@ -2043,7 +2045,7 @@ fn fetch_within(url: &str, secs: u32) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-fn json(url: &str) -> Result<serde_json::Value, String> {
+pub(crate) fn json(url: &str) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&fetch_within(url, 45)?).map_err(|e| format!("GameBanana answered with something unexpected: {e}"))
 }
 
@@ -2114,6 +2116,7 @@ pub fn gb_mod(id: u64) -> Result<(GbMod, Vec<GbFile>), String> {
                     version: s(f, "_sVersion"),
                     date: f.get("_tsDateAdded").and_then(|x| x.as_u64()).unwrap_or(0),
                     archived: f.get("_bIsArchived").and_then(|x| x.as_bool()).unwrap_or(false),
+                    md5: s(f, "_sMd5Checksum").to_ascii_lowercase(),
                 })
                 .collect()
         })

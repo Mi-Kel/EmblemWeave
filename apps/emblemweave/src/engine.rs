@@ -2790,6 +2790,39 @@ fn choose_jobs(logical: usize, available: Option<u64>, override_jobs: Option<usi
     )
 }
 
+/// Why `patch_lifted_exefs` stopped: the plan was refused (shown with the build-stopped sentence) or writing failed.
+#[derive(Debug)]
+pub(crate) enum PatchStop {
+    Refused(String),
+    Failed(String),
+}
+
+/// The uncompressed `main` the lifter reads: `prepare_exefs.py` writes it from the user's dump.
+fn lifted_main(root: &Path) -> PathBuf {
+    root.join("game").join("dump").join("exefs").join("main")
+}
+
+/// Apply the active IPS/IPS32/pchtxt patches to the launcher-owned copy in `game/dump/exefs`. The user's dump
+/// (the folder `prepare_exefs.py` copied from) is never opened for writing: patching it would leave the lifter
+/// reading an unpatched copy and change the user's files. `prepare_exefs.py` rewrites the copy from the dump on
+/// every build, so each run starts from a clean `main`.
+pub(crate) fn patch_lifted_exefs(
+    root: &Path,
+    mods_dir: &Path,
+) -> Result<(crate::patches::Inspection, crate::patches::Applied), PatchStop> {
+    let main = lifted_main(root);
+    let plan = crate::patches::inspect(
+        mods_dir,
+        crate::patches::main_build_id(&main),
+        std::fs::metadata(&main).ok().map(|m| m.len()),
+    );
+    if !plan.can_build() {
+        return Err(PatchStop::Refused(plan.refusal()));
+    }
+    let applied = crate::patches::apply(&plan, &main).map_err(PatchStop::Failed)?;
+    Ok((plan, applied))
+}
+
 /// The build job's work: every step in order.
 pub fn build(
     ctx: &Ctx,
@@ -3068,20 +3101,19 @@ pub fn build(
         &["-I", "tools\\nso\\prepare_exefs.py", "--exefs", &ex],
     )?;
     let mods_dir = run_dir().map(|d| d.join("mods")).unwrap_or_default();
-    let main = exefs.join("main");
-    let patch_plan = crate::patches::inspect(
-        &mods_dir,
-        crate::patches::main_build_id(&main),
-        std::fs::metadata(&main).ok().map(|m| m.len()),
-    );
-    if !patch_plan.can_build() {
-        event_emitter.stage_failed("exefs", "patches cannot be applied").ok();
-        return Err(format!(
-            "the installed ExeFS patches cannot be applied, so the build stopped before lifting any code:\n{}",
-            patch_plan.refusal()
-        ));
-    }
-    let patch_applied = crate::patches::apply(&patch_plan, &main)?;
+    let (patch_plan, patch_applied) = match patch_lifted_exefs(&root, &mods_dir) {
+        Ok(done) => done,
+        Err(PatchStop::Refused(why)) => {
+            event_emitter.stage_failed("exefs", "patches cannot be applied").ok();
+            return Err(format!(
+                "the installed ExeFS patches cannot be applied, so the build stopped before lifting any code:\n{why}"
+            ));
+        }
+        Err(PatchStop::Failed(why)) => {
+            event_emitter.stage_failed("exefs", &why).ok();
+            return Err(why);
+        }
+    };
     if patch_applied.count > 0 {
         ctx.log(format!(
             "exefs patches: {} active file(s), {} record(s), main {} -> {}",
@@ -6098,7 +6130,7 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     // ExeFS patches are compiled into the built executable. If the active set
     // has changed since the last successful build, Play must not start a game
     // that silently lacks them (or still contains a removed one).
-    let main = root.join("game").join("dump").join("exefs").join("main");
+    let main = lifted_main(&root);
     let patch_plan = crate::patches::inspect(
         &dir.join("mods"),
         crate::patches::main_build_id(&main),
@@ -6226,6 +6258,86 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exefs_patches_land_on_the_lifted_copy_and_never_on_the_dump() {
+        let d = tempfile::tempdir().unwrap();
+        // The user's dump, and the copy prepare_exefs.py makes for the lifter.
+        let dump = d.path().join("dump").join("exefs");
+        let root = d.path().join("engine");
+        let lifted = lifted_main(&root);
+        std::fs::create_dir_all(&dump).unwrap();
+        std::fs::create_dir_all(lifted.parent().unwrap()).unwrap();
+        let mut bytes = vec![0u8; 0x400];
+        bytes[..4].copy_from_slice(b"NSO0");
+        bytes[0x40..0x54].copy_from_slice(&(0..20).map(|i| i as u8).collect::<Vec<_>>());
+        std::fs::write(dump.join("main"), &bytes).unwrap();
+        std::fs::copy(dump.join("main"), &lifted).unwrap();
+        let id = crate::patches::main_build_id(&lifted).unwrap();
+        // One plain-IPS record at file offset 0x120, named for the build id.
+        let mods = d.path().join("mods");
+        let ex = mods.join("Patch only").join("exefs");
+        std::fs::create_dir_all(&ex).unwrap();
+        let mut ips = b"PATCH".to_vec();
+        ips.extend_from_slice(&[0x00, 0x01, 0x20, 0x00, 0x02, 0xAA, 0xBB]);
+        ips.extend_from_slice(b"EOF");
+        std::fs::write(ex.join(format!("{id}.ips")), ips).unwrap();
+
+        // build() calls this function; it is the only place ExeFS patches are applied.
+        let (plan, applied) = patch_lifted_exefs(&root, &mods).unwrap();
+        assert!(plan.has_active());
+        assert_eq!(applied.count, 1);
+        assert_ne!(applied.original_sha256, applied.patched_sha256);
+        let after = std::fs::read(&lifted).unwrap();
+        assert_eq!(&after[0x120..0x122], &[0xAA, 0xBB], "the lifter reads game/dump/exefs/main, so it must carry the patch");
+        assert_eq!(std::fs::read(dump.join("main")).unwrap(), bytes, "the user's dump stays untouched");
+    }
+
+    /// Real files, not committed: EW_REAL_DUMP_MAIN (an uncompressed `main`), EW_REAL_IPS (an `.ips`/IPS32 named for its
+    /// build id) and EW_REAL_WORDS (a json `{"words": [{"addr": "0x71...", "new": "0x..."}]}`, one 32-bit little-endian
+    /// instruction word each, file offset = addr - 0x7100000000 + 0x100). Run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn real_ips32_lands_on_the_lifted_copy_word_for_word() {
+        let (Ok(main_src), Ok(ips_src), Ok(words_src)) = (
+            std::env::var("EW_REAL_DUMP_MAIN"),
+            std::env::var("EW_REAL_IPS"),
+            std::env::var("EW_REAL_WORDS"),
+        ) else {
+            panic!("set EW_REAL_DUMP_MAIN, EW_REAL_IPS and EW_REAL_WORDS");
+        };
+        let original = std::fs::read(&main_src).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let dump = d.path().join("dump").join("exefs");
+        let root = d.path().join("engine");
+        let lifted = lifted_main(&root);
+        std::fs::create_dir_all(&dump).unwrap();
+        std::fs::create_dir_all(lifted.parent().unwrap()).unwrap();
+        std::fs::write(dump.join("main"), &original).unwrap();
+        std::fs::write(&lifted, &original).unwrap();
+        let ex = d.path().join("mods").join("Real").join("exefs");
+        std::fs::create_dir_all(&ex).unwrap();
+        std::fs::copy(&ips_src, ex.join(Path::new(&ips_src).file_name().unwrap())).unwrap();
+
+        let mut expected = original.clone();
+        let words: serde_json::Value = serde_json::from_slice(&std::fs::read(&words_src).unwrap()).unwrap();
+        let words = words["words"].as_array().unwrap();
+        let hex = |v: &serde_json::Value| u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+        for w in words {
+            let at = (hex(&w["addr"]) - 0x71_0000_0000 + 0x100) as usize;
+            expected[at..at + 4].copy_from_slice(&(hex(&w["new"]) as u32).to_le_bytes());
+        }
+
+        let (plan, applied) = patch_lifted_exefs(&root, &d.path().join("mods")).unwrap();
+        assert!(plan.has_active());
+        assert!(applied.count > 0);
+        let after = std::fs::read(&lifted).unwrap();
+        assert_eq!(after.len(), original.len());
+        assert!(after == expected, "the lifted main differs from the expected words");
+        assert_ne!(after, original);
+        assert_eq!(std::fs::read(dump.join("main")).unwrap(), original, "the dump copy stays untouched");
+        eprintln!("records {}, words {}, patched sha256 {}", applied.count, words.len(), applied.patched_sha256);
+    }
 
     #[test]
     fn the_last_error_is_the_newest_failure_line() {

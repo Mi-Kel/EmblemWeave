@@ -746,11 +746,22 @@ fn setup_stages(app: &App) -> Vec<SetupStage> {
         ok: control,
         counts: true,
     });
-    stages.push(SetupStage {
-        name: "Build tools",
-        ok: tools,
-        counts: true,
-    });
+    // The Linux launcher does not build the engine, so a "Build tools" row would never be true and
+    // would make a finished setup look incomplete. The row that can be true there is the runtime
+    // the engine needs.
+    if crate::platform::build_supported() {
+        stages.push(SetupStage {
+            name: "Build tools",
+            ok: tools,
+            counts: true,
+        });
+    } else {
+        stages.push(SetupStage {
+            name: "Proton / Wine",
+            ok: crate::platform::compat_runner_available(),
+            counts: true,
+        });
+    }
     stages.push(SetupStage {
         name: "Game built",
         ok: built,

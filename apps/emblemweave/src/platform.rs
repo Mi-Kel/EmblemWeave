@@ -37,10 +37,26 @@ pub fn name() -> &'static str {
 
 /// Whether the game's process is running.
 ///
-/// On Windows this reads the process list; elsewhere there is no list to read,
-/// so the answer is "no", which is what a save editor needs before it writes.
+/// Windows reads its process list; Linux reads `/proc`, where Proton's Wine process carries the
+/// Windows executable's name. Both are the answer a save editor needs before it writes, and the
+/// answer the Overview shows while the game runs. A platform with neither has no list, which reads
+/// as "not running" rather than as a claim that it is.
+///
+/// The scan is kept for half a second because several pages ask every frame, and enumerating a
+/// process list that often is more work than the answer changes. A game that starts or exits is
+/// noticed within that half second.
 pub fn game_running() -> bool {
-    cfg!(windows) && crate::cheats::process::find(crate::cheats::GAME_EXE).is_some()
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+    const TTL: std::time::Duration = std::time::Duration::from_millis(500);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, running)) = *cache {
+        if at.elapsed() < TTL {
+            return running;
+        }
+    }
+    let running = crate::cheats::process::find(crate::cheats::GAME_EXE).is_some();
+    *cache = Some((std::time::Instant::now(), running));
+    running
 }
 
 /// Whether the launcher can start a dependency installer itself.
@@ -70,6 +86,27 @@ pub fn install_unsupported_reason() -> String {
 /// before it starts a job that would fail 90 steps in.
 pub fn build_supported() -> bool {
     WINDOWS
+}
+
+/// Whether a Windows compatibility runner (Steam's Proton, `umu-run` or Wine) is present.
+///
+/// Only Linux has one; the Windows build runs the engine directly. Setup asks this to tell a
+/// player whether Play can work before they press it.
+pub fn compat_runner_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::runtime_available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Forget the cached compatibility-runner answer, after the player installs one.
+pub fn forget_compat_runner() {
+    #[cfg(target_os = "linux")]
+    crate::linux::refresh_runtime();
 }
 
 /// Why `build_supported` said no.

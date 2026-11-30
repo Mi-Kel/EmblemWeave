@@ -10825,6 +10825,9 @@ exit /b 0
         image[0] = b'X';
         let exe = write_exe(dir.path(), &image);
         let problem = launch_problem(&exe).expect("a damaged image is refused");
+        // The recovery depends on the host: Windows can link the image again, while a Linux
+        // install carries a prebuilt one and must replace it. Both messages must name it.
+        let recovery = if cfg!(target_os = "linux") { "rebuild" } else { "Build the game" };
         assert!(
             problem.contains("cannot start"),
             "{problem}"

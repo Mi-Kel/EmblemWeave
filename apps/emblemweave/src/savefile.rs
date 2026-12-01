@@ -650,6 +650,15 @@ impl Slot {
         if end > self.payload.len() {
             return Err("the support table is outside the save payload".into());
         }
+        // The rows must sit inside GameUserData, where `support_points` found
+        // them. Matching pair hashes alone are not enough: the same sequence
+        // can be copied elsewhere in the payload, or left over from a slot the
+        // editor has since replaced, and writing there would corrupt an
+        // unrelated block.
+        let block = self.block("GameUserData").ok_or("this save has no GameUserData block")?;
+        if table.at < block.start || end > block.end {
+            return Err("the support table is not inside the GameUserData block; reopen the slot".into());
+        }
         for (i, row) in table.points.iter().enumerate() {
             if row.points > SUPPORT_MAX_POINTS {
                 return Err(format!(
@@ -1558,21 +1567,9 @@ mod tests {
 
     #[test]
     fn the_dense_support_table_is_found_and_only_points_are_written() {
-        let names: Vec<String> = ["A", "B", "C", "D"].iter().map(|s| s.to_string()).collect();
-        let known: HashMap<u32, (usize, usize)> = (0..names.len())
-            .flat_map(|a| (a + 1..names.len()).map(move |b| (a, b)))
-            .map(|(a, b)| (super::support_pair_hash(&names[a], &names[b]), (a, b)))
-            .collect();
-        let mut payload = vec![0u8; 256];
-        let start = 20usize;
-        for (i, (&hash, &(a, b))) in known.iter().enumerate() {
-            let at = start + i * 12;
-            payload[at..at + 4].copy_from_slice(&hash.to_le_bytes());
-            payload[at + 4..at + 8].copy_from_slice(&(100 * (i as u32 + 1)).to_le_bytes());
-            payload[at + 8..at + 12].copy_from_slice(&(0xAA00 + a as u32 * 16 + b as u32).to_le_bytes());
-        }
-        let table = super::scan_support_table(&payload, 0, payload.len(), &known, &names, &names).unwrap();
-        assert_eq!(table.at, start);
+        let (payload, table, _) = support_payload();
+        let start = table.at;
+        assert_eq!(start, 0x48);
         assert_eq!(table.points.len(), 6);
         assert_eq!(table.points[0].points, 100);
         let mut slot = super::Slot {
@@ -1591,6 +1588,57 @@ mod tests {
         edited.points[0].points = 1;
         edited.points[0].hash ^= 1;
         assert!(slot.set_support_points(&edited).is_err());
+    }
+
+    /// A payload with a GameUserData block holding a dense support table, and
+    /// the same pair hashes copied outside the block.
+    fn support_payload() -> (Vec<u8>, SupportTable, usize) {
+        let names: Vec<String> = ["A", "B", "C", "D"].iter().map(|s| s.to_string()).collect();
+        let known: HashMap<u32, (usize, usize)> = (0..names.len())
+            .flat_map(|a| (a + 1..names.len()).map(move |b| (a, b)))
+            .map(|(a, b)| (super::support_pair_hash(&names[a], &names[b]), (a, b)))
+            .collect();
+        let mut payload = vec![0u8; 0x400];
+        let table_at = 0x20usize;
+        payload[..4].copy_from_slice(&((table_at + 32) as u32).to_le_bytes());
+        payload[table_at..table_at + 4].copy_from_slice(&super::fnv1_32(b"GameUserData").to_le_bytes());
+        payload[table_at + 4..table_at + 8].copy_from_slice(&((0x40usize + 32) as u32).to_le_bytes());
+        payload[0x40..0x44].copy_from_slice(&((0x180usize + 32) as u32).to_le_bytes());
+        let inside = 0x48usize;
+        let mut rows = Vec::new();
+        for (i, (&hash, &(a, b))) in known.iter().enumerate() {
+            rows.extend_from_slice(&hash.to_le_bytes());
+            rows.extend_from_slice(&(100 * (i as u32 + 1)).to_le_bytes());
+            rows.extend_from_slice(&(0xAA00 + a as u32 * 16 + b as u32).to_le_bytes());
+        }
+        payload[inside..inside + rows.len()].copy_from_slice(&rows);
+        let outside = 0x300usize;
+        payload[outside..outside + rows.len()].copy_from_slice(&rows);
+        let table = super::scan_support_table(&payload, 0x40, 0x180, &known, &names, &names).unwrap();
+        (payload, table, outside)
+    }
+
+    #[test]
+    fn set_support_points_refuses_a_table_outside_game_user_data() {
+        let (payload, table, outside) = support_payload();
+        let mut slot = super::Slot {
+            path: std::path::PathBuf::from("Auto"),
+            raw: Vec::new(),
+            zstd_at: 0,
+            payload,
+        };
+        let mut wrong = table.clone();
+        // Every hash matches at this offset, but the rows are not in the block.
+        wrong.at = outside;
+        let before = slot.payload.clone();
+        let err = slot.set_support_points(&wrong).unwrap_err();
+        assert!(err.contains("not inside the GameUserData block"), "{err}");
+        assert_eq!(slot.payload, before, "a refused support table must not write");
+
+        let mut edited = table.clone();
+        edited.points[0].points = 1234;
+        assert_eq!(slot.set_support_points(&edited).unwrap(), 6);
+        assert_eq!(&slot.payload[table.at + 4..table.at + 8], &1234u32.to_le_bytes());
     }
 
     #[test]

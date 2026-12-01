@@ -59,6 +59,12 @@ pub fn id_hash(id: &str) -> u32 {
     fnv1_64(id.as_bytes()) as u32
 }
 
+/// The key of a support pair: FNV-1 32 of `RID_<a>_RID_<b>`, in the canonical
+/// order of `GameData/Reliance.bin`. No bundled pair table is needed.
+pub fn support_pair_hash(a: &str, b: &str) -> u32 {
+    fnv1_32(format!("RID_{a}_RID_{b}").as_bytes())
+}
+
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     b.get(at..at + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
 }
@@ -615,6 +621,49 @@ impl Slot {
         Ok(flags.len())
     }
 
+    /// Locate the dense support-point table in `GameUserData`. The pair hashes
+    /// and names come from the player's own `Reliance.bin`; the save supplies
+    /// the 12-byte rows. Only a complete table for the loaded game data is
+    /// accepted, so a half-recognised region is never offered for editing.
+    pub fn support_points(&self, ids: &Ids) -> Option<SupportTable> {
+        let b = self.block("GameUserData")?;
+        let known = ids.support_pair_hashes();
+        scan_support_table(&self.payload, b.start, b.end, &known, &ids.support_people, &ids.support_ids)
+    }
+
+    /// Write point values into the rows the editor returned. Every row is
+    /// matched by offset and pair hash before anything is written, and the
+    /// extra word and every other save field stay untouched.
+    pub fn set_support_points(&mut self, table: &SupportTable) -> Result<usize, String> {
+        if table.points.is_empty() {
+            return Ok(0);
+        }
+        let end = table
+            .at
+            .checked_add(table.points.len().checked_mul(12).ok_or("the support table is too large")?)
+            .ok_or("the support table is too large")?;
+        if end > self.payload.len() {
+            return Err("the support table is outside the save payload".into());
+        }
+        for (i, row) in table.points.iter().enumerate() {
+            if row.points > SUPPORT_MAX_POINTS {
+                return Err(format!(
+                    "{} and {}: support points must be between 0 and {SUPPORT_MAX_POINTS}",
+                    row.a, row.b
+                ));
+            }
+            let at = table.at + i * 12;
+            if u32_at(&self.payload, at) != Some(row.hash) {
+                return Err("the support table changed while it was being edited; reopen the slot".into());
+            }
+        }
+        for (i, row) in table.points.iter().enumerate() {
+            let at = table.at + i * 12 + 4;
+            self.payload[at..at + 4].copy_from_slice(&row.points.to_le_bytes());
+        }
+        Ok(table.points.len())
+    }
+
     /// The units recorded in the slot: every place a known person id is
     /// followed by a known class id and a stat block. A unit can appear more
     /// than once (the party, a restart copy); each copy is listed.
@@ -789,6 +838,63 @@ fn count_flags(p: &[u8], start: usize, end: usize) -> Option<usize> {
     (total > 0).then_some(total)
 }
 
+/// Find the dense `[hash][points][extra]` table. Its alignment differs between
+/// saves, so the phase is taken from the recognised hashes themselves. A
+/// result is returned only when the full cross-product of the loaded RID list
+/// is present in one contiguous run.
+fn scan_support_table(
+    p: &[u8],
+    start: usize,
+    end: usize,
+    known: &HashMap<u32, (usize, usize)>,
+    names: &[String],
+    raw_names: &[String],
+) -> Option<SupportTable> {
+    let end = end.min(p.len());
+    let count = names.len();
+    if count < 2 || known.len() != count * (count - 1) / 2 || start >= end {
+        return None;
+    }
+    let mut hits = Vec::new();
+    for at in start..end.saturating_sub(11) {
+        if u32_at(p, at).is_some_and(|v| known.contains_key(&v)) {
+            hits.push(at);
+        }
+    }
+    if hits.len() < 3 {
+        return None;
+    }
+    let mut phases = [0usize; 12];
+    for &at in &hits {
+        phases[(at - start) % 12] += 1;
+    }
+    let phase = (0..12).max_by_key(|&i| phases[i])?;
+    let first = *hits.iter().find(|&&at| (at - start) % 12 == phase)?;
+    let last = *hits.iter().rev().find(|&&at| (at - start) % 12 == phase)?;
+    if (last - first) % 12 != 0 {
+        return None;
+    }
+    let rows = (last - first) / 12 + 1;
+    if rows != known.len() {
+        return None;
+    }
+    let mut points = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let at = first + i * 12;
+        let hash = u32_at(p, at)?;
+        let (a, b) = *known.get(&hash)?;
+        points.push(SupportPoint {
+            at,
+            hash,
+            points: u32_at(p, at + 4)?,
+            extra: u32_at(p, at + 8)?,
+            a: names.get(a).or_else(|| raw_names.get(a))?.clone(),
+            b: names.get(b).or_else(|| raw_names.get(b))?.clone(),
+        });
+    }
+    Some(SupportTable { at: first, points })
+}
+
 fn write_flag(p: &mut [u8], flag: &Flag) -> Result<(), String> {
     let width = if flag.wide { 4 } else { 1 };
     let value = p
@@ -832,6 +938,39 @@ pub struct Flag {
 pub struct FlagMap {
     pub start: usize,
     pub flags: Vec<Flag>,
+}
+
+/// The game's support point ceiling (level 5).
+pub const SUPPORT_MAX_POINTS: u32 = 3200;
+
+/// The cumulative points at which support levels 2-5 begin.
+pub const SUPPORT_LEVEL_POINTS: [u32; 4] = [400, 1400, 2400, 3200];
+
+pub fn support_level(points: u32) -> u8 {
+    1 + SUPPORT_LEVEL_POINTS.iter().filter(|&&need| points >= need).count() as u8
+}
+
+pub fn support_next_level(points: u32) -> Option<u32> {
+    SUPPORT_LEVEL_POINTS.iter().copied().find(|&need| points < need)
+}
+
+/// One `[u32 pair hash][u32 points][u32 extra]` support row. The pair hash is
+/// derived from `Reliance.bin`; `extra` is never written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportPoint {
+    pub at: usize,
+    pub hash: u32,
+    pub points: u32,
+    pub extra: u32,
+    pub a: String,
+    pub b: String,
+}
+
+/// The dense support-point table inside `GameUserData`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportTable {
+    pub at: usize,
+    pub points: Vec<SupportPoint>,
 }
 
 pub const STAT_NAMES: [&str; 9] = ["HP", "Str", "Mag", "Dex", "Spd", "Lck", "Def", "Res", "Cha"];
@@ -1040,6 +1179,12 @@ pub struct Ids {
     pub raw_classes: HashMap<u32, String>,
     pub raw_items: HashMap<u32, String>,
     pub raw_skills: HashMap<u32, String>,
+    /// The `RID_` names from `GameData/Reliance.bin`, in the game's canonical
+    /// order. Support pair hashes are derived from these, so the editor needs
+    /// no bundled pair table.
+    pub support_ids: Vec<String>,
+    /// The same names after the game's message files are applied.
+    pub support_people: Vec<String>,
     pub texts_loaded: bool,
 }
 
@@ -1087,6 +1232,9 @@ impl Ids {
             }
             let Ok(bytes) = std::fs::read(&path) else { continue };
             ids.harvest(&bytes);
+            if path.file_name().and_then(|n| n.to_str()) == Some("Reliance.bin") {
+                ids.harvest_reliance(&bytes);
+            }
         }
         let texts = gamedata::Texts::load(romfs);
         ids.localize(&texts);
@@ -1112,6 +1260,9 @@ impl Ids {
             if game_bin {
                 if let Ok(bytes) = nup.read(index) {
                     ids.harvest(&bytes);
+                    if rel.ends_with("GameData/Reliance.bin") {
+                        ids.harvest_reliance(&bytes);
+                    }
                 }
             } else if let Some(stem) = message_stem(&rel, "Msg/JPja/") {
                 if let Ok(bytes) = nup.read(index) {
@@ -1156,6 +1307,39 @@ impl Ids {
         }
     }
 
+    /// Collect the `RID_` names in `GameData/Reliance.bin`. Their first-seen
+    /// order is the canonical index order the support table uses.
+    pub fn harvest_reliance(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while let Some(k) = bytes[i..].windows(4).position(|w| w == b"RID_") {
+            let start = i + k;
+            let end = bytes[start..]
+                .iter()
+                .position(|&c| c == 0 || c < 0x20)
+                .map_or(bytes.len(), |n| start + n);
+            if let Ok(s) = std::str::from_utf8(&bytes[start..end]) {
+                let raw = &s[4..];
+                if !raw.is_empty() && raw.len() < 96 && !self.support_ids.iter().any(|x| x == raw) {
+                    self.support_ids.push(raw.to_string());
+                }
+            }
+            i = end.max(start + 4);
+        }
+        self.support_people = self.support_ids.clone();
+    }
+
+    /// `RID_<a>_RID_<b>` hashed with the same FNV-1 32 the game uses for ids.
+    /// `a` and `b` are in canonical order.
+    pub fn support_pair_hashes(&self) -> HashMap<u32, (usize, usize)> {
+        let mut out = HashMap::new();
+        for a in 0..self.support_ids.len() {
+            for b in a + 1..self.support_ids.len() {
+                out.insert(support_pair_hash(&self.support_ids[a], &self.support_ids[b]), (a, b));
+            }
+        }
+        out
+    }
+
     /// Replace the Japanese id parts with the game's own English text. When
     /// the message files are absent (a save copied without its game), the raw
     /// ids stay visible instead of turning into empty labels.
@@ -1163,6 +1347,11 @@ impl Ids {
         if !texts.loaded() {
             return;
         }
+        self.support_people = self
+            .support_ids
+            .iter()
+            .map(|raw| gamedata::person_name(raw, texts))
+            .collect();
         self.people = self
             .raw_people
             .iter()
@@ -1262,6 +1451,56 @@ mod tests {
         // A compact flag keeps its one-byte width; the value limit is enforced by set_flag_values before any write.
         compact.value = 255;
         assert_eq!(super::scan_flag_maps(&p, start, wide_next)[0].flags[0].value, 7);
+    }
+
+    #[test]
+    fn support_pair_hashes_follow_the_reliance_names() {
+        // The first canonical pair in Reliance.bin: Eshmel, Cai.
+        assert_eq!(super::support_pair_hash("イシュマール", "カイ"), 681_462_366);
+        assert_eq!(super::support_pair_hash("カイ", "イシュマール"), 1_497_386_334);
+        assert_eq!(super::support_level(0), 1);
+        assert_eq!(super::support_level(399), 1);
+        assert_eq!(super::support_level(400), 2);
+        assert_eq!(super::support_level(3200), 5);
+        assert_eq!(super::support_next_level(0), Some(400));
+        assert_eq!(super::support_next_level(3200), None);
+    }
+
+    #[test]
+    fn the_dense_support_table_is_found_and_only_points_are_written() {
+        let names: Vec<String> = ["A", "B", "C", "D"].iter().map(|s| s.to_string()).collect();
+        let known: HashMap<u32, (usize, usize)> = (0..names.len())
+            .flat_map(|a| (a + 1..names.len()).map(move |b| (a, b)))
+            .map(|(a, b)| (super::support_pair_hash(&names[a], &names[b]), (a, b)))
+            .collect();
+        let mut payload = vec![0u8; 256];
+        let start = 20usize;
+        for (i, (&hash, &(a, b))) in known.iter().enumerate() {
+            let at = start + i * 12;
+            payload[at..at + 4].copy_from_slice(&hash.to_le_bytes());
+            payload[at + 4..at + 8].copy_from_slice(&(100 * (i as u32 + 1)).to_le_bytes());
+            payload[at + 8..at + 12].copy_from_slice(&(0xAA00 + a as u32 * 16 + b as u32).to_le_bytes());
+        }
+        let table = super::scan_support_table(&payload, 0, payload.len(), &known, &names, &names).unwrap();
+        assert_eq!(table.at, start);
+        assert_eq!(table.points.len(), 6);
+        assert_eq!(table.points[0].points, 100);
+        let mut slot = super::Slot {
+            path: std::path::PathBuf::from("Auto"),
+            raw: Vec::new(),
+            zstd_at: 0,
+            payload,
+        };
+        let mut edited = table.clone();
+        edited.points[0].points = 3200;
+        assert_eq!(slot.set_support_points(&edited).unwrap(), 6);
+        assert_eq!(&slot.payload[start + 4..start + 8], &3200u32.to_le_bytes());
+        assert_eq!(&slot.payload[start + 8..start + 12], &table.points[0].extra.to_le_bytes());
+        edited.points[0].points = 3201;
+        assert!(slot.set_support_points(&edited).is_err());
+        edited.points[0].points = 1;
+        edited.points[0].hash ^= 1;
+        assert!(slot.set_support_points(&edited).is_err());
     }
 
     #[test]
@@ -1520,6 +1759,18 @@ mod edits {
             s.set_flag_values(&[flag]).unwrap();
             flag
         });
+        // The real table is the full cross-product of the RID list. Change one
+        // existing row's points; the table is dense, so no other byte moves.
+        assert!(ids.support_ids.len() >= 2, "Reliance.bin should provide the support names");
+        let mut support_table = s.support_points(&ids).expect("the real support table is locatable");
+        assert_eq!(
+            support_table.points.len(),
+            ids.support_ids.len() * (ids.support_ids.len() - 1) / 2
+        );
+        let row = support_table.points.first_mut().expect("a support pair");
+        row.points = super::SUPPORT_MAX_POINTS;
+        let support_edit = (row.at, row.hash);
+        s.set_support_points(&support_table).unwrap();
         let mut convoy_before = s.convoy().map(|c| {
             let quantities: Vec<u16> = c
                 .slots
@@ -1555,6 +1806,10 @@ mod edits {
                 .expect("the edited flag is still in its list");
             assert_eq!(after.value, flag.value);
         }
+        let (at, hash) = support_edit;
+        let table = again.support_points(&ids).expect("the support table is still locatable");
+        let row = table.points.iter().find(|p| p.at == at).expect("the edited support row is still there");
+        assert_eq!((row.hash, row.points), (hash, super::SUPPORT_MAX_POINTS));
         let v = again.units(&ids).into_iter().find(|x| x.at == u.at).unwrap();
         assert_eq!(v.masteries[0].2, 2560);
         assert_eq!(v.items[0].1, other);

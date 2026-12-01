@@ -1453,6 +1453,71 @@ mod tests {
         assert_eq!(super::scan_flag_maps(&p, start, wide_next)[0].flags[0].value, 7);
     }
 
+    /// A payload with one GameUserData block holding two flag lists: two
+    /// compact entries and one wide entry.
+    fn payload_with_flag_lists() -> Vec<u8> {
+        let mut p = vec![0u8; 0x200];
+        let table = 0x20usize;
+        p[..4].copy_from_slice(&((table + 32) as u32).to_le_bytes());
+        p[table..table + 4].copy_from_slice(&super::fnv1_32(b"GameUserData").to_le_bytes());
+        p[table + 4..table + 8].copy_from_slice(&((0x40usize + 32) as u32).to_le_bytes());
+        p[0x40..0x44].copy_from_slice(&((0x180usize + 32) as u32).to_le_bytes());
+        let start = 0x48usize;
+        let next = start + 7 + 10;
+        p[start..start + 4].copy_from_slice(&((next as u32 + 32) & 0x00FF_FFFF).to_le_bytes());
+        p[start + 4] = 0;
+        p[start + 5..start + 7].copy_from_slice(&2u16.to_le_bytes());
+        for (i, at) in [start + 7, start + 12].into_iter().enumerate() {
+            p[at..at + 4].copy_from_slice(&(0x10 + i as u32).to_le_bytes());
+            p[at + 4] = i as u8 + 1;
+        }
+        let wide_start = next;
+        let wide_next = wide_start + 7 + 9;
+        p[wide_start..wide_start + 4].copy_from_slice(&((wide_next as u32 + 32) & 0x00FF_FFFF).to_le_bytes());
+        p[wide_start + 4] = 0;
+        p[wide_start + 5..wide_start + 7].copy_from_slice(&1u16.to_le_bytes());
+        p[wide_start + 7..wide_start + 11].copy_from_slice(&0x20u32.to_le_bytes());
+        p[wide_start + 11] = 0xFF;
+        p[wide_start + 12..wide_start + 16].copy_from_slice(&(-5i32).to_le_bytes());
+        p
+    }
+
+    fn slot_with_flags() -> super::Slot {
+        super::Slot {
+            path: std::path::PathBuf::from("Auto"),
+            raw: Vec::new(),
+            zstd_at: 0,
+            payload: payload_with_flag_lists(),
+        }
+    }
+
+    #[test]
+    fn set_flag_values_rejects_a_stale_list() {
+        let mut slot = slot_with_flags();
+        let mut moved = slot.flag_maps()[0].flags[0];
+        assert!(!moved.wide);
+        moved.value_at += 1;
+        let err = slot.set_flag_values(&[moved]).unwrap_err();
+        assert!(err.contains("missing, duplicated or has moved"), "{err}");
+
+        let mut stale_map = slot.flag_maps()[0].flags[0];
+        stale_map.map = 9;
+        let err = slot.set_flag_values(&[stale_map]).unwrap_err();
+        assert!(err.contains("its list is no longer present"), "{err}");
+    }
+
+    #[test]
+    fn set_flag_values_rejects_a_compact_value_above_one_byte() {
+        let mut slot = slot_with_flags();
+        let before = slot.payload.clone();
+        let mut flag = slot.flag_maps()[0].flags[0];
+        assert!(!flag.wide);
+        flag.value = 255;
+        let err = slot.set_flag_values(&[flag]).unwrap_err();
+        assert!(err.contains("largest value is 254"), "{err}");
+        assert_eq!(slot.payload, before, "a refused flag must not write");
+    }
+
     #[test]
     fn support_pair_hashes_follow_the_reliance_names() {
         // The first canonical pair in Reliance.bin: Eshmel, Cai.

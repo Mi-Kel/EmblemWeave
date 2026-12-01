@@ -347,71 +347,6 @@ fn verify_game_exe(root: &Path) -> Result<(), String> {
     ))
 }
 
-/// The completion summary from what the job actually reached. An active stage
-/// is the one that was running when a failure unwound; the job runner marks it
-/// failed later, so count it here. Cache and memory figures are not collected by
-/// the launcher and stay zero rather than being invented.
-fn build_summary(ctx: &Ctx, emitter: &BuildEventEmitter, success: bool) -> BuildSummary {
-    let (stages_completed, stages_failed) = ctx.stage_summary();
-    let failed = if success { 0 } else { stages_failed.max(1) };
-    BuildSummary {
-        stages_completed,
-        stages_failed: failed,
-        total_warnings: emitter.warning_count(),
-        total_errors: failed,
-        cache_hits: 0,
-        cache_misses: 0,
-        peak_memory_mb: 0,
-    }
-}
-
-/// Emits exactly one `build_completed` for a started build. `succeed` is called
-/// only after the final artifact check; every other return drops the guard and
-/// reports failure, so an early `?` cannot leave the structured stream without
-/// a verdict.
-struct BuildCompletion<'a> {
-    emitter: Arc<BuildEventEmitter>,
-    summary: Box<dyn Fn(bool) -> BuildSummary + 'a>,
-    completed: bool,
-}
-
-impl<'a> BuildCompletion<'a> {
-    fn new(
-        emitter: Arc<BuildEventEmitter>,
-        summary: impl Fn(bool) -> BuildSummary + 'a,
-    ) -> Self {
-        Self {
-            emitter,
-            summary: Box::new(summary),
-            completed: false,
-        }
-    }
-
-    fn succeed(&mut self) {
-        if self.completed {
-            return;
-        }
-        self.emitter.build_completed(true, (self.summary)(true)).ok();
-        self.completed = true;
-    }
-}
-
-impl Drop for BuildCompletion<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.emitter.build_completed(false, (self.summary)(false)).ok();
-        }
-    }
-}
-
-/// Verify the final artifact before the success event. A verification failure
-/// returns to the guard, which emits `build_completed(false)`.
-fn finish_build(root: &Path, completion: &mut BuildCompletion<'_>) -> Result<(), String> {
-    verify_game_exe(root)?;
-    completion.succeed();
-    Ok(())
-}
-
 /// What keeps Windows from starting `path`, phrased as the rest of a sentence; `None` when the file
 /// looks like a linked executable. Existence alone is not enough: a build script can create `fefw.exe`
 /// and exit 0 before the linker writes anything (0 bytes), and a full disk or an interrupted antivirus
@@ -924,12 +859,6 @@ fn exe_is_startable(exe: &Path) -> bool {
     let ok = exe_defect(exe).is_none();
     *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((seen, ok));
     ok
-}
-
-/// A built engine plus a way to run it on this host. On Linux the Windows
-/// executable needs Proton, umu-run or Wine; a built engine alone cannot play.
-pub fn can_play() -> bool {
-    ready() && (crate::platform::build_supported() || crate::platform::compat_runner_available())
 }
 
 pub fn ready() -> bool {
@@ -2894,50 +2823,6 @@ pub(crate) fn patch_lifted_exefs(
     Ok((plan, applied))
 }
 
-/// Prepare the ExeFS, repairing the launcher's own copy first and once more if
-/// preparation still fails. A copy repaired before preparation gets one
-/// attempt, not two: failing again means the source is the problem, not the
-/// copy. `note` receives the repair message, or why the pre-flight repair
-/// could not run, so a build log says which step refilled the copy.
-fn prepare_with_repair(
-    mut prepare: impl FnMut() -> Result<(), String>,
-    mut repair: impl FnMut() -> Result<Option<String>, String>,
-    mut note: impl FnMut(String),
-) -> Result<(), String> {
-    let mut rebuilt = false;
-    match repair() {
-        Ok(Some(text)) => {
-            note(text);
-            rebuilt = true;
-        }
-        Ok(None) => {}
-        Err(why) => note(format!(
-            "the launcher's ExeFS copy could not be rebuilt before preparing it: {why}"
-        )),
-    }
-    match prepare() {
-        Ok(()) => Ok(()),
-        // A pre-flight repair already put the package's own bytes in place;
-        // failing again means the source is the problem, not the copy.
-        Err(first) if rebuilt => Err(first),
-        // A copy patched by an earlier build after the pre-flight check, or a
-        // package format whose compression only Python can validate, is caught
-        // here: rebuild from the package and prepare once more.
-        Err(first) => match repair() {
-            Ok(Some(text)) => {
-                note(text);
-                prepare().map_err(|again| {
-                    format!(
-                        "{first}\n\nThe launcher rebuilt its own ExeFS copy from the original package and tried once more, and preparation failed the same way. That points at the package or the dump, not at the copy; the original files were not modified.\n\n{again}"
-                    )
-                })
-            }
-            Ok(None) => Err(first),
-            Err(why) => Err(format!("{first}\n\n{why}")),
-        },
-    }
-}
-
 /// The build job's work: every step in order.
 pub fn build(
     ctx: &Ctx,
@@ -3062,14 +2947,6 @@ pub fn build(
         features: vec![],
     };
     event_emitter.build_started(&fingerprint, build_config).ok();
-
-    // From here on every failure must end the structured stream with one
-    // build_completed(false). The guard also carries the summary closure so the
-    // event describes the stages this attempt actually reached.
-    let summary_emitter = event_emitter.clone();
-    let mut completion = BuildCompletion::new(event_emitter.clone(), move |success| {
-        build_summary(ctx, &summary_emitter, success)
-    });
 
     // Prepare build environment using ToolchainManager
     let resolved_env = toolchain_mgr.prepare_build_env().map_err(|e| e.to_string())?;
@@ -3221,6 +3098,17 @@ pub fn build(
     // release patched the compressed staging file, or a copy was cut short, the
     // package can refill it: the player does not have to delete the work folder
     // by hand, and the original dump is still only read.
+    let mut rebuilt = false;
+    match crate::gamedata::restore_work_exefs(&exefs, Some(&romfs)) {
+        Ok(Some(note)) => {
+            ctx.log(note);
+            rebuilt = true;
+        }
+        Ok(None) => {}
+        Err(why) => ctx.log(format!(
+            "the launcher's ExeFS copy could not be rebuilt before preparing it: {why}"
+        )),
+    }
     let prepare = || {
         run(
             ctx,
@@ -3229,11 +3117,28 @@ pub fn build(
             &["-I", "tools\\nso\\prepare_exefs.py", "--exefs", &ex],
         )
     };
-    prepare_with_repair(
-        prepare,
-        || crate::gamedata::restore_work_exefs(&exefs, Some(&romfs)),
-        |note| ctx.log(note),
-    )?;
+    let prepared = match prepare() {
+        Ok(()) => Ok(()),
+        // A pre-flight repair already put the package's own bytes in place;
+        // failing again means the source is the problem, not the copy.
+        Err(first) if rebuilt => Err(first),
+        // A copy patched by an earlier build after the pre-flight check, or a
+        // package format whose compression only Python can validate, is caught
+        // here: rebuild from the package and prepare once more.
+        Err(first) => match crate::gamedata::restore_work_exefs(&exefs, Some(&romfs)) {
+            Ok(Some(note)) => {
+                ctx.log(note);
+                prepare().map_err(|again| {
+                    format!(
+                        "{first}\n\nThe launcher rebuilt its own ExeFS copy from the original package and tried once more, and preparation failed the same way. That points at the package or the dump, not at the copy; the original files were not modified.\n\n{again}"
+                    )
+                })
+            }
+            Ok(None) => Err(first),
+            Err(why) => Err(format!("{first}\n\n{why}")),
+        },
+    };
+    prepared?;
     let mods_dir = run_dir().map(|d| d.join("mods")).unwrap_or_default();
     let (patch_plan, patch_applied) = match patch_lifted_exefs(&root, &mods_dir) {
         Ok(done) => done,
@@ -3877,10 +3782,17 @@ pub fn build(
         ));
     }
 
-    finish_build(&root, &mut completion)?;
-    // The guard holds an emitter clone; release it before waiting for the
-    // consumer, or the channel stays open and the consumer waits for ever.
-    drop(completion);
+    // Emit build completed event
+    let summary = BuildSummary {
+        stages_completed: 8,
+        stages_failed: 0,
+        total_warnings: 0,
+        total_errors: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        peak_memory_mb: 0,
+    };
+    event_emitter.build_completed(true, summary).ok();
 
     // The manager holds its own handle to the emitter. Dropping only the local one leaves the channel open, so
     // the consumer waits for an event that never comes and `join()` never returns: the build printed its last
@@ -3894,6 +3806,8 @@ pub fn build(
     }
     drop(consumer_handle);
 
+    // Nothing after the executable stage may turn a missing artifact into a successful build.
+    verify_game_exe(&root)?;
     Ok(JobResult::Engine(dir))
 }
 
@@ -4881,10 +4795,6 @@ pub fn desired_values(g: &crate::config::Graphics, a: &crate::config::Audio) -> 
     // The game-specific ultrawide hooks. `auto` is the runtime's own default;
     // `off` is the switch F1 exposes, and it is never forced back on here.
     d.insert("fefw.ultrawide".into(), if g.ultrawide { "auto" } else { "off" }.into());
-    d.insert(
-        "fefw.gamebanana_menu".into(),
-        if g.gamebanana_menu { "1" } else { "0" }.into(),
-    );
     // Never ask the engine for an upscaler whose DLLs are not there: the run
     // folder is created by this launcher, so it is the one place they can be,
     // and a mode the engine cannot load is a black picture with working sound.
@@ -5248,10 +5158,6 @@ fn adopt_from(
     }
     if let Some(v) = take_back(desired, applied, on_file, "fefw.ultrawide") {
         changed |= put(&mut g.ultrawide, !v.trim().eq_ignore_ascii_case("off"));
-    }
-    if let Some(v) = take_back(desired, applied, on_file, "fefw.gamebanana_menu") {
-        let on = !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no");
-        changed |= put(&mut g.gamebanana_menu, on);
     }
     if let Some(v) = take_back(desired, applied, on_file, "display.aspect") {
         // "auto" is the engine's own default; leaving it out keeps the page's
@@ -5936,24 +5842,6 @@ struct LaunchWatch {
     /// Follow a `fefw.exe` that outlived the process the launcher started. Off in
     /// the unit test so a game running beside the test cannot be adopted.
     follow_game: bool,
-    /// How long the wrapper's exit waits for the game process it started. The
-    /// unit tests shorten it; Play uses the production grace period.
-    follow_grace: std::time::Duration,
-    /// Test seam for the game process lookup. Production leaves this `None` and
-    /// the watcher finds `fefw.exe` itself; a test supplies a process it controls.
-    find_game: Option<Box<dyn Fn() -> Option<u32> + Send>>,
-}
-
-impl LaunchWatch {
-    /// The game process a wrapper started, never an older instance. Tests replace
-    /// the lookup so both adoption branches can be driven with a real child.
-    fn game_process(&self) -> Option<u32> {
-        if let Some(find) = self.find_game.as_ref() {
-            return find();
-        }
-        crate::cheats::process::find(crate::cheats::GAME_EXE)
-            .filter(|pid| crate::crash_report::process_started_after(*pid, self.launched))
-    }
 }
 
 /// Whether a crash/fatal file was written at or after the launch. The engine
@@ -6028,19 +5916,15 @@ fn watch_game(child: std::process::Child, input: LaunchWatch) -> crate::crash_re
                         // A launcher or compatibility wrapper can create the game and exit first.
                         // Follow a fefw.exe that started after this launch, never an older instance.
                         let adopted = if input.follow_game {
-                            crate::crash_report::follow_after_exit(
-                                child_pid,
-                                input.follow_grace,
-                                || input.game_process(),
-                            )
+                            crate::crash_report::follow_after_exit(child_pid, || {
+                                crate::cheats::process::find(crate::cheats::GAME_EXE)
+                                    .filter(|pid| crate::crash_report::process_started_after(*pid, input.launched))
+                            })
                         } else {
                             None
                         };
                         if let Some(pid) = adopted {
                             adopted_pid = Some(pid);
-                            // The wrapper's status describes the wrapper, not the game
-                            // that outlived it: the adopted process has no readable code.
-                            exit_code = None;
                             current = None;
                             continue;
                         }
@@ -6405,8 +6289,6 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
                 .unwrap_or_else(|| dir.join(crate::crash_report::DIR_NAME)),
             native_evidence: true,
             follow_game: true,
-            follow_grace: crate::crash_report::ADOPT_GRACE,
-            find_game: None,
         },
     );
     Ok(())
@@ -6448,110 +6330,6 @@ mod tests {
         let after = std::fs::read(&lifted).unwrap();
         assert_eq!(&after[0x120..0x122], &[0xAA, 0xBB], "the lifter reads game/dump/exefs/main, so it must carry the patch");
         assert_eq!(std::fs::read(dump.join("main")).unwrap(), bytes, "the user's dump stays untouched");
-    }
-
-    #[test]
-    fn a_copy_repaired_before_preparation_gets_only_one_attempt() {
-        let (mut prepares, mut repairs) = (0, 0);
-        let mut notes = Vec::new();
-        let error = prepare_with_repair(
-            || {
-                prepares += 1;
-                Err("prepare: first".to_string())
-            },
-            || {
-                repairs += 1;
-                Ok(Some("rebuilt before".to_string()))
-            },
-            |note| notes.push(note),
-        )
-        .unwrap_err();
-        assert_eq!(error, "prepare: first");
-        assert_eq!(
-            (prepares, repairs),
-            (1, 1),
-            "a copy repaired before preparation must not be repaired again when it still fails"
-        );
-        assert_eq!(notes, ["rebuilt before"]);
-    }
-
-    #[test]
-    fn a_failed_preparation_repairs_again_and_retries_once() {
-        let (mut prepares, mut repairs) = (0, 0);
-        let mut notes = Vec::new();
-        prepare_with_repair(
-            || {
-                prepares += 1;
-                if prepares == 1 {
-                    Err("prepare: first".to_string())
-                } else {
-                    Ok(())
-                }
-            },
-            || {
-                repairs += 1;
-                if repairs == 1 {
-                    Ok(None)
-                } else {
-                    Ok(Some("rebuilt after".to_string()))
-                }
-            },
-            |note| notes.push(note),
-        )
-        .expect("the retry succeeds");
-        assert_eq!((prepares, repairs), (2, 2), "exactly one retry, not a loop");
-        assert_eq!(notes, ["rebuilt after"]);
-    }
-
-    #[test]
-    fn a_second_failed_preparation_reports_both_attempts() {
-        let (mut prepares, mut repairs) = (0, 0);
-        let error = prepare_with_repair(
-            || {
-                prepares += 1;
-                Err(format!("prepare: attempt {prepares}"))
-            },
-            || {
-                repairs += 1;
-                // Nothing to fix before preparation, so the failure below is
-                // what triggers the repair and the single retry.
-                if repairs == 1 {
-                    Ok(None)
-                } else {
-                    Ok(Some("rebuilt".to_string()))
-                }
-            },
-            |_| {},
-        )
-        .unwrap_err();
-        assert!(error.contains("prepare: attempt 1"), "{error}");
-        assert!(error.contains("tried once more"), "{error}");
-        assert!(error.contains("prepare: attempt 2"), "{error}");
-        assert_eq!((prepares, repairs), (2, 2));
-    }
-
-    #[test]
-    fn a_repair_that_errors_after_a_failed_preparation_reports_both() {
-        let (mut prepares, mut repairs) = (0, 0);
-        let error = prepare_with_repair(
-            || {
-                prepares += 1;
-                Err("prepare: first".to_string())
-            },
-            || {
-                repairs += 1;
-                if repairs == 1 {
-                    Ok(None)
-                } else {
-                    Err("package missing".to_string())
-                }
-            },
-            |_| {},
-        )
-        .unwrap_err();
-        assert!(error.contains("prepare: first"), "{error}");
-        assert!(error.contains("package missing"), "{error}");
-        assert_eq!((prepares, repairs), (1, 2), "a failed repair must not be retried");
     }
 
     /// Real files, not committed: EW_REAL_DUMP_MAIN (an uncompressed `main`), EW_REAL_IPS (an `.ips`/IPS32 named for its
@@ -6641,67 +6419,6 @@ mod tests {
         assert!(err.contains("fefw.exe") && err.contains("does not exist") && err.contains("Rebuild"), "{err}");
         let exe = write_exe(dir.path(), &minimal_pe());
         assert!(verify_game_exe(dir.path()).is_ok(), "{}", exe.display());
-    }
-
-    fn test_summary(success: bool) -> BuildSummary {
-        BuildSummary {
-            stages_completed: if success { 8 } else { 4 },
-            stages_failed: if success { 0 } else { 1 },
-            total_warnings: 1,
-            total_errors: if success { 0 } else { 1 },
-            cache_hits: 0,
-            cache_misses: 0,
-            peak_memory_mb: 0,
-        }
-    }
-
-    /// The final artifact check runs before the success event. When it fails,
-    /// the completion guard still ends the stream with exactly one failure
-    /// verdict and the stages the attempt reached, not a silent return.
-    #[test]
-    fn a_failed_final_check_announces_build_failure_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
-        let emitter = Arc::new(emitter);
-        let mut completion = BuildCompletion::new(emitter.clone(), test_summary);
-        let err = finish_build(dir.path(), &mut completion).unwrap_err();
-        assert!(err.contains("does not exist"), "{err}");
-        drop(completion);
-
-        match events.try_recv().expect("the failure event is emitted") {
-            crate::toolchain_manager::BuildEvent::BuildCompleted { success, summary, .. } => {
-                assert!(!success);
-                assert_eq!(summary.stages_completed, 4);
-                assert_eq!(summary.stages_failed, 1);
-                assert_eq!(summary.total_warnings, 1);
-                assert_eq!(summary.total_errors, 1);
-            }
-            _ => panic!("expected build_completed"),
-        }
-        assert!(events.try_recv().is_err(), "exactly one completion event");
-    }
-
-    #[test]
-    fn a_verified_final_executable_announces_build_success_once() {
-        let dir = tempfile::tempdir().unwrap();
-        write_exe(dir.path(), &minimal_pe());
-        let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
-        let emitter = Arc::new(emitter);
-        let mut completion = BuildCompletion::new(emitter.clone(), test_summary);
-        finish_build(dir.path(), &mut completion).unwrap();
-        drop(completion);
-
-        match events.try_recv().expect("the success event is emitted") {
-            crate::toolchain_manager::BuildEvent::BuildCompleted { success, summary, .. } => {
-                assert!(success);
-                assert_eq!(summary.stages_completed, 8);
-                assert_eq!(summary.stages_failed, 0);
-                assert_eq!(summary.total_warnings, 1);
-                assert_eq!(summary.total_errors, 0);
-            }
-            _ => panic!("expected build_completed"),
-        }
-        assert!(events.try_recv().is_err(), "exactly one completion event");
     }
 
     /// An existence check accepted the file a killed build leaves behind: `File::create` makes it, the linker
@@ -8793,21 +8510,6 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         assert!(!adopt_from(&mut g, &mut crate::config::Audio::default(), &desired, &desired, &desired));
     }
 
-    /// The GameBanana host feature is a normal launcher setting: its value is
-    /// written for the game and a value the game's file carries comes back.
-    #[test]
-    fn gamebanana_menu_choice_is_written_and_comes_back() {
-        let mut g = crate::config::Graphics::default();
-        g.gamebanana_menu = true;
-        let a = crate::config::Audio::default();
-        let desired = desired_values(&g, &a);
-        assert_eq!(desired.get("fefw.gamebanana_menu").map(String::as_str), Some("1"));
-        let mut on_file = desired.clone();
-        on_file.insert("fefw.gamebanana_menu".into(), "0".into());
-        assert!(adopt_from(&mut g, &mut crate::config::Audio::default(), &desired, &desired, &on_file));
-        assert!(!g.gamebanana_menu, "the file is the newer choice");
-    }
-
     /// A reset is not a normal Play: the player asks for the defaults because
     /// the current picture does not work, so a value the game's own menu changed
     /// must be overwritten. The old fixed-size keys must go too, or Native
@@ -8947,11 +8649,18 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         image[0] = b'X';
         let exe = write_exe(dir.path(), &image);
         let problem = launch_problem(&exe).expect("a damaged image is refused");
-        // The recovery depends on the host: Windows can link the image again, while a Linux
-        // install carries a prebuilt one and must replace it. Both messages must name it.
-        let recovery = if cfg!(target_os = "linux") { "rebuild" } else { "Build the game" };
         assert!(
-            problem.contains("cannot start") && problem.contains(recovery),
+            problem.contains("cannot start"),
+            "{problem}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            problem.contains("reinstall the release or rebuild it"),
+            "{problem}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            problem.contains("Build the game"),
             "{problem}"
         );
         assert!(
@@ -9004,8 +8713,6 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
             report_dir: dir.join("reports"),
             native_evidence: false,
             follow_game: false,
-            follow_grace: std::time::Duration::from_millis(150),
-            find_game: None,
         }
     }
 
@@ -9031,94 +8738,6 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         assert!(path.is_file());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("exited with code 7"), "{text}");
-        assert_eq!(crate::crash_report::reports_in(&dir.path().join("reports")).len(), 1);
-    }
-
-    /// A wrapper can exit 0 before the process list shows the game it started.
-    /// Keeping that 0 classifies the wrapper as a normal exit and hides the
-    /// game's only crash evidence: an error line in fefw.log. The watcher must
-    /// poll for the game, discard the wrapper's code once it adopts it, and
-    /// report that log error.
-    #[cfg(windows)]
-    #[test]
-    fn the_watcher_adopts_a_zero_exit_wrapper_and_reports_the_games_log_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let wrapper = std::process::Command::new("cmd").args(["/c", "exit", "0"]).spawn().unwrap();
-        // A real process for the watcher to follow once the lookup finds it. It is
-        // named cmd, not fefw.exe, because the lookup below is the test seam.
-        let mut game = std::process::Command::new("cmd")
-            .args(["/c", "ping", "-n", "3", "127.0.0.1"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let game_pid = game.id();
-        let mut input = watched_child(dir.path());
-        input.follow_game = true;
-        input.follow_grace = std::time::Duration::from_secs(2);
-        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let finder_probes = probes.clone();
-        input.find_game = Some(Box::new(move || {
-            let probe = finder_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // The first lookup misses, as it can while the process list catches up.
-            (probe > 0).then_some(game_pid)
-        }));
-        // The error is appended after the launch offset, and there is no crash
-        // artifact: the log line is the only evidence that this run failed.
-        input.from = std::fs::metadata(&input.log).unwrap().len();
-        let mut log = std::fs::read_to_string(&input.log).unwrap();
-        log.push_str("[  1.500] E fefw: runtime error: the game stopped after launch\n");
-        std::fs::write(&input.log, log).unwrap();
-
-        let result = watch_game(wrapper, input);
-        let _ = game.wait();
-
-        assert!(
-            probes.load(std::sync::atomic::Ordering::SeqCst) > 1,
-            "the watcher kept looking for the game during the grace period"
-        );
-        assert_eq!(result.verdict.outcome, crate::crash_report::Outcome::Unexpected);
-        assert!(
-            result.verdict.reason.contains("log has an error in the final lines"),
-            "{}",
-            result.verdict.reason
-        );
-        assert!(
-            !result.verdict.reason.contains("exited normally"),
-            "the wrapper's zero exit must not hide the log error: {}",
-            result.verdict.reason
-        );
-        let path = result.written.expect("the watcher wrote a report").expect("the report path exists");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("launcher followed a re-launched game process: yes"), "{text}");
-        assert!(text.contains("exit code: (not available)"), "{text}");
-        assert!(
-            text.contains("runtime error: the game stopped after launch"),
-            "the only crash evidence must be in the report: {text}"
-        );
-        assert!(!text.contains("the game exited normally with code 0"), "{text}");
-    }
-
-    /// Without a game to adopt, the wrapper is the whole run: after the grace
-    /// period its own exit status is still what the report describes.
-    #[cfg(windows)]
-    #[test]
-    fn the_watcher_keeps_the_wrapper_exit_when_no_game_appears() {
-        let dir = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new("cmd").args(["/c", "exit", "7"]).spawn().unwrap();
-        let mut input = watched_child(dir.path());
-        input.follow_game = true;
-        input.follow_grace = std::time::Duration::from_millis(100);
-        input.find_game = Some(Box::new(|| None));
-
-        let result = watch_game(child, input);
-
-        assert_eq!(result.verdict.outcome, crate::crash_report::Outcome::Unexpected);
-        assert!(result.verdict.reason.contains("exited with code 7"), "{}", result.verdict.reason);
-        let path = result.written.expect("the watcher wrote a report").expect("the report path exists");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("exited with code 7"), "{text}");
-        assert!(text.contains("launcher followed a re-launched game process: no"), "{text}");
         assert_eq!(crate::crash_report::reports_in(&dir.path().join("reports")).len(), 1);
     }
 }

@@ -18,6 +18,7 @@
   <a href="https://gitgud.io/xiondigital/EmblemWeave">GitGud</a> ·
   <a href="https://gitflic.ru/project/xiondigital-mirror/emblemweave">GitFlic</a> ·
   <a href="https://sourcecraft.dev/xiondigital/emblemweave">SourceCraft</a> ·
+    <a href="https://git.disroot.org/XiONDiGiTaL/EmblemWeave">Disroot</a> ·
   <a href="https://emblemweave.xiondigital.workers.dev">Fallback</a>
 </p>
 
@@ -115,6 +116,7 @@ The canonical repository and releases are on GitHub. The other repositories are 
 | [GitLab](https://gitlab.com/XiONDiGiTaL/emblemweave) | Source mirror. |
 | [GitGud](https://gitgud.io/xiondigital/EmblemWeave) | Source mirror. |
 | [SourceCraft](https://sourcecraft.dev/xiondigital/emblemweave) | Source mirror. |
+| [Disroot](https://git.disroot.org/XiONDiGiTaL/EmblemWeave) | Source mirror. |
 | [GitFlic](https://gitflic.ru/project/xiondigital-mirror/emblemweave) | Source mirror. |
 | [Project site](https://xiondigital.net/EmblemWeave/) | Project page and release links. |
 | [Fallback site](https://emblemweave.xiondigital.workers.dev) | Static copy of the project page outside GitHub. |

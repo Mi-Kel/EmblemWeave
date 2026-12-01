@@ -1300,8 +1300,21 @@ fn error_line(l: &str) -> bool {
             || lower.contains("error:")
             || lower.contains(": error")
             || lower.contains("fatal error")
+            || lower.contains("path too long")
+            || lower.contains("filename or extension is too long")
+            || lower.contains("out of memory")
+            || lower.contains("not enough memory")
+            || lower.contains("paging file is too small")
             || lower.contains("is not recognized as an internal or external command")
             || lower.contains("is not recognized as the name of a cmdlet"))
+}
+
+/// Whether a failed build line is Windows refusing a path as too long. Ninja
+/// prints this bare (`path too long`) when it cannot resolve a generated object,
+/// depfile or PCH path, so it has to be recognized without an `error:` prefix.
+fn path_too_long(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("path too long") || lower.contains("filename or extension is too long")
 }
 
 fn reason_from(lines: &[String]) -> String {
@@ -1367,6 +1380,9 @@ pub fn verify_log_text(text: &str) -> String {
     }
     if stale_build_cache(text) {
         repairs.push("the build folder holds a CMake cache from another toolchain; the launcher clears it and configures again");
+    }
+    if path_too_long(text) {
+        repairs.push("Windows refused a generated path as too long; the launcher builds through a short temporary junction, or the project must be moved closer to the drive root");
     }
     if repairs.is_empty() {
         out.push_str("\nno automatic repair matches this log\n");
@@ -1459,6 +1475,25 @@ fn needs_cache_reset(error: &str) -> bool {
 /// (`CMakeFiles\G_\Games\PC_Ports_`) instead of naming the folder.
 const CMD_BREAKERS: [char; 8] = ['&', '|', '<', '>', '^', '(', ')', '%'];
 
+/// Windows' path limit and the part of a build path that sits below the checkout root. The longest generated path in
+/// the engine build is a dependency object under `game-build\fefw\build\release\_deps` (about 110 characters);
+/// CMake itself warns once a generated object path passes 250. Leave a margin below both, because Ninja fails with
+/// its opaque `path too long` before the API limit is reached.
+const WINDOWS_BUILD_PATH_LIMIT: usize = 240;
+const BUILD_PATH_SUFFIX: usize = 120;
+
+/// The length Windows counts for a path: UTF-16 code units, not UTF-8 bytes.
+fn path_units(path: &Path) -> usize {
+    path.to_string_lossy().encode_utf16().count()
+}
+
+/// Whether a checkout is deep enough that the paths CMake and Ninja generate below it can hit Windows' limit. A
+/// normal `C:\EmblemWeave` is never shortened; a deeply nested install is reached through the same kind of junction
+/// as a path cmd.exe would split.
+fn needs_short_view(root: &Path) -> bool {
+    path_units(root) + BUILD_PATH_SUFFIX >= WINDOWS_BUILD_PATH_LIMIT
+}
+
 /// The first character in `path` that cmd.exe cannot carry through a build, if any.
 pub fn cmd_breaker(path: &Path) -> Option<char> {
     path.to_string_lossy()
@@ -1468,13 +1503,13 @@ pub fn cmd_breaker(path: &Path) -> Option<char> {
 
 /// The folder the game is built from, as the build's commands spell it.
 ///
-/// A path containing a character cmd.exe splits a command line at is reached through a directory junction in the temporary
-/// folder, whose spelling has none of those characters. An 8.3 short name is not enough on its own: CMake writes a custom
+/// A path containing a character cmd.exe splits a command line at, or one deep enough that the object and PCH paths below
+/// it approach Windows' limit, is reached through a directory junction in the temporary folder. An 8.3 short name is not
+/// enough on its own: CMake writes a custom
 /// command's `WORKING_DIRECTORY` (the engine's lift command sets it to the checkout root, NxRecomp.cmake) and a target's
 /// output folder as absolute paths, and it turns a short name back into the real long spelling there. The junction gives
-/// the same files another name, so the working directory the build actually runs in has no separator in it, and every
-/// path CMake generates from it stays that way. It is removed when the build is over; the checkout, saves and build
-/// outputs never move.
+/// the same files another name, so the working directory the build actually runs in has no separator in it and the
+/// generated paths stay short. It is removed when the build is over; the checkout, saves and build outputs never move.
 #[derive(Debug)]
 struct BuildDir {
     /// What the build commands run in.
@@ -1493,7 +1528,7 @@ impl Drop for BuildDir {
 }
 
 fn build_dir(root: &Path) -> Result<BuildDir, String> {
-    if cmd_breaker(root).is_none() {
+    if cmd_breaker(root).is_none() && !needs_short_view(root) {
         return Ok(BuildDir {
             path: root.to_path_buf(),
             link: None,
@@ -1504,6 +1539,16 @@ fn build_dir(root: &Path) -> Result<BuildDir, String> {
         return Ok(BuildDir {
             path: link.clone(),
             link: Some(link),
+        });
+    }
+    // A long path that could not be shortened can still be tried as it is: the
+    // build may fit, and a failure now names the refused path instead of only
+    // Ninja's summary. A path cmd.exe would split has no safe spelling, so it
+    // still gets the explanation below.
+    if cmd_breaker(root).is_none() {
+        return Ok(BuildDir {
+            path: root.to_path_buf(),
+            link: None,
         });
     }
     let bad = cmd_breaker(root).unwrap_or('?');
@@ -1712,8 +1757,9 @@ fn run_env(
             // machine policy kills exits exactly like this, so saying "the log
             // has the output" would point at an empty file.
             Err(format!(
-                "`{command}` failed ({status}) and printed nothing at all. That is what a script looks like when machine \
-                 policy or security software stops it before its first line; the log has the command and the lines around it"
+                "`{command}` failed ({status}) and printed nothing at all. That is what a script or compiler looks like when \
+                 machine policy, security software, or memory pressure stops it before its first line; the log has the \
+                 command and the lines around it"
             ))
         } else if let Some(missing) =
             missing_program(&said).or_else(|| missing_program(&block.join(" ")))
@@ -1724,6 +1770,22 @@ fn run_env(
             Err(format!(
                 "`{command}` called `{missing}`, which is not installed or not on PATH (exit {status}). Install it, restart \
                  the launcher, then press Build the game again"
+            ))
+        } else if path_too_long(&said) || path_too_long(&block.join(" ")) {
+            // Ninja prints this without an `error:` prefix, and its next line is
+            // only "build stopped: subcommand failed", so name the refused path
+            // and the remedy instead of showing the summary.
+            let detail = if block.is_empty() {
+                said
+            } else {
+                block.join(" | ")
+            };
+            Err(format!(
+                "`{command}` failed ({status}): {detail}\n\nWindows refused a path the build wrote as too long. This \
+                 happens when the checkout is deep (for example under a nested OneDrive or Desktop folder) or when the \
+                 build folder is deeper still. EmblemWeave normally builds through a short temporary junction; if this \
+                 came from a manual build, move the folder closer to the drive root (for example C:\\EmblemWeave), then \
+                 press Build the game again."
             ))
         } else if !block.is_empty() {
             // The error that was printed, wherever in the run it was printed,
@@ -3276,6 +3338,12 @@ pub fn build(
     // Recomps` became a command called `CMakeFiles\G_\Games\PC_Ports_`. The build runs through a spelling of the checkout
     // that has none of those characters, or stops with that explanation instead of building.
     let build_view = build_dir(&root)?;
+    if build_view.path.as_path() != root.as_path() {
+        ctx.log(format!(
+            "building through the short path {}: the checkout path is too long, or contains a character cmd.exe splits on",
+            build_view.path.display()
+        ));
+    }
     // CMake copies this path into the generated lift command; it gets the same spelling as the build folder, so the
     // generated `WORKING_DIRECTORY`/output paths and this argument agree and neither is cut.
     let site_path = site_list
@@ -3404,10 +3472,11 @@ pub fn build(
     if let Some(vc) = &vc_env {
         fefw_envs.push(("NX_VCVARS", vc));
     }
+    let fefw_root = build_view.path.as_path();
     let fefw = || {
         run_env(
             ctx,
-            &root,
+            fefw_root,
             shell(),
             &[
                 "-NoProfile",
@@ -3431,7 +3500,7 @@ pub fn build(
     // - A build folder left by an older launcher names a compiler, generator or CMake
     //   that is no longer installed, and CMake refuses to configure in it until its
     //   cache goes. The downloads and the fetched sources stay.
-    let builds = root.join("game-build").join("fefw").join("build");
+    let builds = fefw_root.join("game-build").join("fefw").join("build");
     for dir in std::fs::read_dir(&builds).into_iter().flatten().flatten() {
         if let Some(why) =
             crate::toolchain::cache_mismatch_in(&dir.path(), &resolved.compiler, "Ninja", "")
@@ -7484,6 +7553,23 @@ mod tests {
     }
 
     #[test]
+    fn a_ninja_path_too_long_is_the_reason_not_the_summary() {
+        let lines: Vec<String> = [
+            "[340/620] Building C object _deps/sdl3-build/CMakeFiles/SDL3-static.dir/src/render/vulkan/SDL_render_vulkan.c.obj",
+            "path too long",
+            "ninja: build stopped: subcommand failed.",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let said = reason_from(&lines);
+        assert_eq!(said, "path too long");
+        assert!(super::path_too_long(&said), "{said}");
+        let block = super::first_error_block(&lines.join("\n")).unwrap();
+        assert!(block.contains("path too long"), "{block}");
+    }
+
+    #[test]
     fn a_failed_step_is_named_by_the_script_it_ran() {
         assert_eq!(
             super::step_name(
@@ -7524,7 +7610,9 @@ mod tests {
             Some('%')
         );
 
-        assert!(super::build_dir(Path::new(r"C:\Users\me\EmblemWeave")).is_ok());
+        let normal = super::build_dir(Path::new(r"C:\Users\me\EmblemWeave")).unwrap();
+        assert_eq!(normal.path, Path::new(r"C:\Users\me\EmblemWeave"));
+        assert!(normal.link.is_none(), "a normal path needs no junction");
         let said =
             super::build_dir(Path::new(r"G:\Games\PC Ports & Recomps\emblemweave")).unwrap_err();
         assert!(said.contains("contains '&'"), "names the character: {said}");
@@ -7536,6 +7624,47 @@ mod tests {
             said.contains("PC Ports & Recomps"),
             "names the folder: {said}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_checkout_gets_a_short_build_view() {
+        use std::path::Path;
+
+        assert!(!super::needs_short_view(Path::new(r"C:\EmblemWeave")));
+        let deep = std::path::PathBuf::from(format!(r"C:\{}", "a".repeat(130)));
+        assert!(super::needs_short_view(&deep), "a 133-character path must be shortened");
+
+        let dir = std::env::temp_dir()
+            .join(format!("EmblemWeave long path {}", std::process::id()))
+            .join("a".repeat(50))
+            .join("b".repeat(50));
+        let _ = std::fs::remove_dir_all(dir.parent().and_then(Path::parent).unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            super::needs_short_view(&dir),
+            "the test checkout must be long enough to need the view: {}",
+            dir.display()
+        );
+        let view = super::build_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(view.path, dir, "a long checkout needs another spelling");
+        assert!(
+            super::path_units(&view.path) < super::path_units(&dir),
+            "the view must be shorter: {} vs {}",
+            view.path.display(),
+            dir.display()
+        );
+        // The same folder: the build writes into the checkout, not a copy.
+        std::fs::write(dir.join("long-marker.txt"), "kept").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(view.path.join("long-marker.txt")).unwrap(),
+            "kept"
+        );
+        let link = view.link.clone().expect("a long path must use a junction");
+        drop(view);
+        assert!(!link.exists(), "removing the view removes only the junction");
+        assert!(dir.join("long-marker.txt").is_file(), "the checkout is untouched");
+        let _ = std::fs::remove_dir_all(dir.parent().and_then(Path::parent).unwrap());
     }
 
     #[cfg(windows)]
@@ -8102,6 +8231,11 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         assert!(report.contains("the source is not there"), "{report}");
         assert!(report.contains("half written"), "{report}");
         assert!(!report.contains("another toolchain"), "{report}");
+
+        // Ninja's bare long-path failure is an error and names its remedy.
+        let long = super::verify_log_text("-- building\npath too long\nninja: build stopped: subcommand failed.\n");
+        assert!(long.contains("first error:\npath too long"), "{long}");
+        assert!(long.contains("short temporary junction"), "{long}");
 
         // A log with nothing in it that looks like an error says so, instead of quoting a summary.
         let quiet = super::verify_log_text("-- building\n-- done\n");

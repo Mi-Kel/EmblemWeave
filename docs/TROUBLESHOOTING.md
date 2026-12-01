@@ -210,7 +210,7 @@ is repaired before it is written, and a configuration the engine cannot accept s
 of starting the game with stale files. `fefw.ini` and `controls.ini` are written through temporary files and rolled
 back together; a failed write never leaves half of the old configuration behind.
 
-After three consecutive graphics-initialization or shader-compilation failures, the crash notice offers **Apply Safe
+After three consecutive startup, graphics-initialization or shader-compilation failures, the crash notice offers **Apply Safe
 Graphics**. Safe Graphics turns ReShade off for the game, writes conservative defaults, and clears the pipeline and
 preload caches. The settings that were active before it are kept separately from the last configuration that actually
 presented a frame. **Troubleshooter > Common fixes > Restore graphics from before Safe Graphics** puts them back; the

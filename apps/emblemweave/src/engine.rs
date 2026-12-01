@@ -1826,6 +1826,142 @@ fn external_build_root(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The per-user root that holds external fallback builds. Only this base is
+/// listed and cleaned: the temporary fallback is left to the operating system.
+pub fn external_build_base() -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    local
+        .is_absolute()
+        .then(|| local.join("EmblemWeaveBuild"))
+}
+
+/// One external fallback build folder, identified by the checkout path in its
+/// `.source` marker. The marker is the launcher's ownership proof; it is read
+/// before a folder is shown or removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalBuild {
+    pub path: PathBuf,
+    pub source: PathBuf,
+    pub bytes: u64,
+}
+
+fn external_build_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("external-") else {
+        return false;
+    };
+    let (hash, attempt) = match rest.split_once('-') {
+        Some((hash, attempt)) => (hash, Some(attempt)),
+        None => (rest, None),
+    };
+    hash.len() == 16
+        && hash.chars().all(|c| c.is_ascii_hexdigit())
+        && matches!(attempt, None | Some("1" | "2" | "3"))
+}
+
+/// Read the ownership marker of a folder this launcher may remove. Anything
+/// that is not a real directory with a non-empty absolute source is refused.
+fn external_build_source(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
+    if !external_build_name(name) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let marker = dir.join(".source");
+    let marker_meta = std::fs::symlink_metadata(&marker).ok()?;
+    if !marker_meta.file_type().is_file() || marker_meta.file_type().is_symlink() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&marker).ok()?;
+    let source = PathBuf::from(text.trim());
+    if source.as_os_str().is_empty() || !source.is_absolute() {
+        return None;
+    }
+    Some(source)
+}
+
+/// Bytes in one fallback tree. Symbolic links are skipped, so a link cannot
+/// make the measurement walk outside the folder or loop.
+fn external_build_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            total += external_build_bytes(&entry.path());
+        } else if kind.is_file() {
+            total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    total
+}
+
+fn list_external_builds_in(base: &Path) -> Result<Vec<ExternalBuild>, String> {
+    if !base.exists() {
+        return Ok(Vec::new());
+    }
+    if !base.is_dir() {
+        return Err(format!("{} is not a directory", base.display()));
+    }
+    let entries = std::fs::read_dir(base)
+        .map_err(|e| format!("reading {}: {e}", base.display()))?;
+    let mut builds = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(source) = external_build_source(&path) else {
+            continue;
+        };
+        builds.push(ExternalBuild {
+            bytes: external_build_bytes(&path),
+            path,
+            source,
+        });
+    }
+    builds.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.path.cmp(&b.path)));
+    Ok(builds)
+}
+
+/// List the external fallback builds under `%LOCALAPPDATA%\\EmblemWeaveBuild`.
+/// Folders without the launcher's `.source` marker are not included.
+pub fn list_external_builds() -> Result<Vec<ExternalBuild>, String> {
+    let base = external_build_base().ok_or_else(|| "LOCALAPPDATA is not set".to_string())?;
+    list_external_builds_in(&base)
+}
+
+fn remove_external_build_in(base: &Path, dir: &Path) -> Result<(), String> {
+    let _source = external_build_source(dir)
+        .ok_or_else(|| format!("{} is not a marked external fallback build", dir.display()))?;
+    let base = std::fs::canonicalize(base)
+        .map_err(|e| format!("resolving {}: {e}", base.display()))?;
+    let target = std::fs::canonicalize(dir)
+        .map_err(|e| format!("resolving {}: {e}", dir.display()))?;
+    if target.parent() != Some(base.as_path()) {
+        return Err(format!(
+            "refusing to remove {}: it is not directly inside {}",
+            dir.display(),
+            base.display()
+        ));
+    }
+    std::fs::remove_dir_all(dir).map_err(|e| format!("removing {}: {e}", dir.display()))
+}
+
+/// Remove one listed external fallback build. The folder must still be a direct
+/// child of `%LOCALAPPDATA%\\EmblemWeaveBuild` and still carry its `.source`
+/// marker; the normal checkout, game build and saves are never touched.
+pub fn remove_external_build(dir: &Path) -> Result<(), String> {
+    let base = external_build_base().ok_or_else(|| "LOCALAPPDATA is not set".to_string())?;
+    remove_external_build_in(&base, dir)
+}
+
 /// A short location for a build stage: a junction when Windows allows one, otherwise an external build folder.
 enum ShortRoot {
     Junction(BuildDir),
@@ -9385,6 +9521,87 @@ exit /b 0
         let _ = std::fs::remove_dir_all(&other_dir);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn external_builds_are_listed_only_when_they_carry_the_source_marker() {
+        assert!(super::external_build_name("external-0123456789abcdef"));
+        assert!(super::external_build_name("external-0123456789abcdef-3"));
+        assert!(!super::external_build_name("external-0123456789abcdef-0"));
+        assert!(!super::external_build_name("external-0123456789abcdef-4"));
+        assert!(!super::external_build_name("external-0123456789abcde"));
+        assert!(!super::external_build_name("external-0123456789abcdeg"));
+        assert!(!super::external_build_name("build-0123456789abcdef"));
+
+        let base = std::env::temp_dir().join(format!("ew-ext-list-{}", std::process::id()));
+        let source = std::env::temp_dir().join(format!("ew-ext-checkout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let marked = base.join("external-0123456789abcdef");
+        let marked_attempt = base.join("external-0123456789abcdef-1");
+        let unmarked = base.join("external-0123456789abcdef-2");
+        let wrong_name = base.join("build-0123456789abcdef");
+        for dir in [&marked, &marked_attempt, &unmarked, &wrong_name] {
+            std::fs::create_dir_all(dir.join("release")).unwrap();
+            std::fs::write(dir.join("release").join("object.obj"), b"four").unwrap();
+        }
+        std::fs::write(marked.join(".source"), source.display().to_string()).unwrap();
+        std::fs::write(
+            marked_attempt.join(".source"),
+            source.display().to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            wrong_name.join(".source"),
+            source.display().to_string(),
+        )
+        .unwrap();
+
+        let builds = super::list_external_builds_in(&base).unwrap();
+        assert_eq!(builds.len(), 2, "markerless and wrongly named folders are skipped");
+        assert_eq!(builds[0].path, marked);
+        assert_eq!(builds[1].path, marked_attempt);
+        for build in &builds {
+            assert_eq!(build.source, source);
+            assert!(build.bytes >= 4, "the nested object is measured");
+        }
+        assert!(super::list_external_builds_in(&base.join("missing")).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn external_build_removal_refuses_unmarked_and_outside_folders() {
+        let base = std::env::temp_dir().join(format!("ew-ext-remove-{}", std::process::id()));
+        let source = std::env::temp_dir().join(format!("ew-ext-remove-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let marked = base.join("external-0123456789abcdef");
+        let unmarked = base.join("external-0123456789abcdef-1");
+        let outside_root = base
+            .parent()
+            .unwrap()
+            .join(format!("ew-ext-outside-{}", std::process::id()));
+        let outside = outside_root.join("external-fedcba9876543210");
+        let _ = std::fs::remove_dir_all(&outside_root);
+        for dir in [&marked, &unmarked, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("file.obj"), b"build").unwrap();
+        }
+        std::fs::write(marked.join(".source"), source.display().to_string()).unwrap();
+        std::fs::write(outside.join(".source"), source.display().to_string()).unwrap();
+
+        super::remove_external_build_in(&base, &marked).expect("the marked direct child is removed");
+        assert!(!marked.exists());
+        assert!(super::remove_external_build_in(&base, &unmarked).is_err());
+        assert!(unmarked.exists(), "a folder without the marker is left alone");
+        assert!(super::remove_external_build_in(&base, &outside).is_err());
+        assert!(outside.exists(), "a folder outside the base is left alone");
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside_root);
     }
 
     #[test]

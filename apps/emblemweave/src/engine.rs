@@ -5702,6 +5702,15 @@ fn alerts() -> &'static std::sync::Mutex<Vec<(String, bool)>> {
     PLAY_ALERT.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+/// Set by the launch watcher when the engine reports a presented frame. This is
+/// the success signal for the last-working graphics snapshot; the notification
+/// text is for the player and must not be parsed as state.
+static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn take_first_frame_success() -> bool {
+    FIRST_FRAME.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The next launch finding, if the watcher made one, and whether it is good
 /// news. Both kinds are recorded: "it presented a frame at 59.9 fps" is what
 /// tells a black-screen report apart from a game that never drew at all.
@@ -6007,6 +6016,7 @@ fn watch_game(child: std::process::Child, input: LaunchWatch) -> crate::crash_re
             if !first_frame_seen {
                 if let Some(fps) = presented_fps(&text) {
                     first_frame_seen = true;
+                    FIRST_FRAME.store(true, std::sync::atomic::Ordering::Relaxed);
                     alert(
                         format!(
                             "The game presented its first frame after {} s ({fps:.1} fps).",

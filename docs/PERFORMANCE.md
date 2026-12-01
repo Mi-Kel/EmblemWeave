@@ -34,7 +34,7 @@ aggregates. The samples are wall time between presented frames; menu frames are 
 
 | Change | Before | After | How it was measured |
 | --- | ---: | ---: | --- |
-| `nxrt_gfx_demo`, headless, 3840x2160, immediate, 120k frames | 15,614 fps median (11,337–16,623 over six runs) | 15,906 fps median (13,756–16,493 over six runs) | six alternating baseline/after runs on the same RX 7900 XT; the 1.9% median difference is inside the ±20% run-to-run spread, so no FPS improvement is claimed |
+| `nxrt_gfx_demo`, headless, 3840x2160, immediate, 120k frames | 15,614 fps median (11,337–16,623 over six runs) | 15,906 fps median (13,756–16,493 over six runs) | six alternating baseline/after runs on the same RX 7900 XT; the 1.9% median difference is inside the observed 11,337–16,623 fps run-to-run range, so no FPS improvement is claimed |
 | Submit-info allocation per `vkQueueSubmit2` | one `std::vector` allocation and free | none for submissions of 64 or fewer command buffers | code-level; the demo has too few submissions to isolate the allocator |
 | Controller refresh allocations | six vectors every 30 frames | none | `gfx_perf`; the controller tests cover the percentiles, lows, classification and history order |
 

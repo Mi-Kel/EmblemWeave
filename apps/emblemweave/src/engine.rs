@@ -22,6 +22,7 @@ use crate::config::Config;
 use crate::jobs::{Ctx, JobResult, StageStatus};
 use crate::process::hidden;
 use crate::toolchain_manager::{BuildConfig, BuildEventEmitter, BuildSummary, ToolchainManager};
+use crate::video_hw;
 use serde_json;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -929,6 +930,8 @@ fn exe_is_startable(exe: &Path) -> bool {
 
 /// A built engine plus a way to run it on this host. On Linux the Windows
 /// executable needs Proton, umu-run or Wine; a built engine alone cannot play.
+/// `ready()` deliberately ignores the runner because the build pages still work
+/// without it; Play must not.
 pub fn can_play() -> bool {
     ready() && (crate::platform::build_supported() || crate::platform::compat_runner_available())
 }
@@ -6508,6 +6511,8 @@ fn write_settings(
     let ctl_path = dir.join("controls.ini");
     let mut ctl = std::fs::read_to_string(&ctl_path)
         .unwrap_or_else(|_| "[meta]\ndefaults_rev = 1\n".to_string());
+    let original_fefw = fefw.clone();
+    let original_ctl = ctl.clone();
 
     let mut touched = false;
     // A folder built before the launcher wrote an absolute mods path still says `mods = mods`. Rewrite it at Play so an update
@@ -6527,10 +6532,44 @@ fn write_settings(
     if !touched {
         return Ok(false);
     }
-    std::fs::write(&fefw_path, fefw)
-        .map_err(|e| format!("writing {}: {e}", fefw_path.display()))?;
-    std::fs::write(&ctl_path, ctl).map_err(|e| format!("writing {}: {e}", ctl_path.display()))?;
+    write_settings_files(&fefw_path, &fefw, &ctl_path, &ctl, &original_fefw, &original_ctl)?;
     Ok(true)
+}
+
+/// Replace a text file through a sibling temporary so a short write cannot
+/// leave a half-written ini. The pair is committed with a rollback of the first
+/// file if the second cannot be replaced: the engine reads both at startup, and
+/// a graphics setting from one file with the old value from the other is a
+/// configuration the player never chose.
+fn write_settings_files(
+    fefw_path: &Path,
+    fefw: &str,
+    ctl_path: &Path,
+    ctl: &str,
+    original_fefw: &str,
+    original_ctl: &str,
+) -> Result<(), String> {
+    replace_text_file(fefw_path, fefw)?;
+    if let Err(e) = replace_text_file(ctl_path, ctl) {
+        let restored = replace_text_file(fefw_path, original_fefw).is_ok();
+        let _ = replace_text_file(ctl_path, original_ctl);
+        return Err(if restored {
+            format!("{e}; the previous graphics files were restored and the game was not started")
+        } else {
+            format!("{e}; restoring the previous fefw.ini also failed. Do not start the game; check the run folder permissions")
+        });
+    }
+    Ok(())
+}
+
+fn replace_text_file(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("ini.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("replacing {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 /// Write `desired` into the two in-memory files. A value the game's own menu
@@ -6706,6 +6745,8 @@ pub fn reset_graphics_on_disk() -> Result<usize, String> {
     let ctl_path = dir.join("controls.ini");
     let mut ctl = std::fs::read_to_string(&ctl_path)
         .unwrap_or_else(|_| "[meta]\ndefaults_rev = 1\n".to_string());
+    let original_fefw = fefw.clone();
+    let original_ctl = ctl.clone();
     let desired = desired_values(
         &crate::config::Graphics::default(),
         &crate::config::Audio::default(),
@@ -6718,10 +6759,8 @@ pub fn reset_graphics_on_disk() -> Result<usize, String> {
     }
     let mut applied = applied_values();
     apply_desired(&mut fefw, &mut ctl, desired, true, &mut applied);
+    write_settings_files(&fefw_path, &fefw, &ctl_path, &ctl, &original_fefw, &original_ctl)?;
     save_applied(&applied);
-    std::fs::write(&fefw_path, &fefw)
-        .map_err(|e| format!("writing {}: {e}", fefw_path.display()))?;
-    std::fs::write(&ctl_path, &ctl).map_err(|e| format!("writing {}: {e}", ctl_path.display()))?;
     Ok(clear_derived_graphics_files(&dir, root().as_deref(), &ini_parse(&fefw)).len())
 }
 
@@ -7154,10 +7193,198 @@ fn launch_problem(exe: &Path) -> Option<String> {
     ))
 }
 
+/// Validate graphics settings against available hardware and SDK capabilities.
+/// Returns a list of warnings (settings that will be downgraded at runtime) and
+/// a list of errors (settings that will prevent launch). The caller decides how
+/// to present these to the user.
+pub fn validate_graphics_config(graphics: &crate::config::Graphics) -> (Vec<String>, Vec<String>) {
+    let sdk = sdk();
+    let devices = crate::gpu::cached().unwrap_or(&[]);
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+
+    // Values the UI should never produce, but a hand-edited config or a future
+    // page could. These are errors rather than warnings because they have no
+    // meaningful runtime fallback.
+    if !graphics.render_scale.is_finite() || !(0.5..=2.0).contains(&graphics.render_scale) {
+        errors.push(format!("Render scale {:.2}× is outside 0.50..2.00", graphics.render_scale));
+    }
+    if !(25..=100).contains(&graphics.scene_scale) {
+        errors.push(format!("Scene scale {}% is outside 25..100", graphics.scene_scale));
+    }
+    if !(24..=360).contains(&graphics.frame_limit) {
+        errors.push(format!("Frame limit {} is outside 24..360", graphics.frame_limit));
+    }
+    if graphics.compile_threads > 8 {
+        errors.push(format!("Compile thread count {} is outside 0..8", graphics.compile_threads));
+    }
+    if graphics.resolution.trim().is_empty() || graphics.display_mode.trim().is_empty() {
+        errors.push("Resolution and display mode must not be empty".into());
+    }
+
+    // Validate upscaler selection
+    match graphics.upscaling.as_str() {
+        "FSR 4.1.2" => {
+            if !sdk.fsr4() {
+                warnings.push(
+                    "FSR 4.1.2 selected but FidelityFX SDK 2.4 loader pair not found; the engine will fall back to FSR 3.1 or FSR 1.0".into()
+                );
+            }
+        }
+        "FSR 3.1" => {
+            if sdk.fsr3.is_none() {
+                warnings.push(
+                    "FSR 3.1 selected but FidelityFX DLLs not found; the engine will fall back to FSR 1.0".into()
+                );
+            }
+        }
+        "DLSS" | "DLAA" => {
+            if sdk.dlss.is_none() {
+                warnings.push(
+                    "DLSS/DLAA selected but NVIDIA Streamline DLLs not found; the engine will use its own upscaler".into()
+                );
+            }
+        }
+        "XeSS" => {
+            if sdk.xess.is_none() {
+                warnings.push(
+                    "XeSS selected but libxess.dll not found; the engine will use its own upscaler".into()
+                );
+            }
+        }
+        "NVIDIA Image Scaling" => {
+            // NIS is built into the driver, no SDK needed
+        }
+        "MAKO (spatial)" | "FSR 1.0" | "Off" => {
+            // Always available
+        }
+        _ => {
+            warnings.push(format!("Unknown upscaler '{}'; will use Off", graphics.upscaling));
+        }
+    }
+
+    // Validate frame generation
+    match graphics.frame_gen.as_str() {
+        "FSR 3 Frame Generation" => {
+            if !sdk.fsr_framegen() {
+                warnings.push(
+                    "FSR 3 Frame Generation selected but amd_fidelityfx_vk.dll (FidelityFX SDK v1.1.4) not found; frame generation will be disabled".into()
+                );
+            }
+            if graphics.vsync {
+                warnings.push(
+                    "FSR 3 Frame Generation requires VSync off; the engine will ignore VSync when frame generation is active".into()
+                );
+            }
+        }
+        "DLSS Frame Generation" => {
+            if !sdk.dlss_framegen() {
+                warnings.push(
+                    "DLSS Frame Generation selected but Streamline frame generation DLLs not found; frame generation will be disabled".into()
+                );
+            }
+            if graphics.vsync {
+                warnings.push(
+                    "DLSS Frame Generation requires VSync off; the engine will ignore VSync when frame generation is active".into()
+                );
+            }
+        }
+        "Off" => {}
+        _ => {
+            warnings.push(format!("Unknown frame generation mode '{}'; will use Off", graphics.frame_gen));
+        }
+    }
+
+    // Validate GPU selection
+    if !graphics.gpu.trim().is_empty()
+        && !graphics.gpu.eq_ignore_ascii_case("automatic")
+        && !graphics.gpu.eq_ignore_ascii_case("discrete")
+        && !graphics.gpu.eq_ignore_ascii_case("integrated")
+    {
+        // It's a specific device name - check if it exists
+        if !devices.iter().any(|d| d.name.eq_ignore_ascii_case(&graphics.gpu)) {
+            warnings.push(format!(
+                "Selected GPU '{}' not detected; the engine will use its default GPU",
+                graphics.gpu
+            ));
+        }
+    }
+
+    // Validate video decoder
+    if graphics.video_decoder == "FFmpeg (libavcodec)" {
+        if sdk.ffmpeg.is_none() {
+            warnings.push(
+                "FFmpeg video decoder selected but runtime not installed; the engine will use dav1d (CPU)".into()
+            );
+        } else if graphics.video_hwaccel {
+            // Check if the selected GPU supports AV1 decode
+            if let Some(device) = video_hw::selected_device(&graphics.gpu, devices) {
+                if !device.av1_decode {
+                    warnings.push(format!(
+                        "GPU '{}' does not report AV1 hardware decode; D3D11VA will fall back to dav1d",
+                        device.name
+                    ));
+                }
+            }
+        }
+    }
+
+    // Validate render scale
+    if graphics.render_scale > 2.0 {
+        warnings.push(format!(
+            "Render scale {:.2}× is very high and may exhaust VRAM; consider 2.0× or lower",
+            graphics.render_scale
+        ));
+    }
+    if graphics.render_scale < 0.5 {
+        warnings.push(format!(
+            "Render scale {:.2}× is very low and may produce poor image quality",
+            graphics.render_scale
+        ));
+    }
+
+    // Validate scene scale
+    if graphics.scene_scale < 50 {
+        warnings.push(format!(
+            "Scene scale {}% is very low and may produce significant blur; consider 50% or higher",
+            graphics.scene_scale
+        ));
+    }
+
+    // Check for incompatible combinations
+    if graphics.frame_gen != "Off" && graphics.upscaling == "Off" {
+        warnings.push("Frame generation requires an upscaler to be selected; frame generation will be disabled".into());
+    }
+
+    // ReShade warning
+    if graphics.re_shade {
+        let reshade_status = reshade_status();
+        if !reshade_status.installed {
+            warnings.push("ReShade is enabled in EmblemWeave but not installed on this system; it will be silently ignored".into());
+        } else if !reshade_status.enabled {
+            warnings.push("ReShade is enabled but this build's fefw.exe is not registered in ReShadeApps.ini; run ReShade setup for this executable".into());
+        }
+    }
+
+    (warnings, errors)
+}
+
 /// Start the game from the run folder. It runs on its own; the launcher
 /// stays open.
 pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), String> {
-    let graphics = &config.graphics;
+    // Normalize a copy at the launch boundary. The config is normalized when it
+    // loads, but a hand-edited file or a page bug must not be able to write a
+    // value outside the engine's documented domain.
+    let requested_graphics = config.graphics.clone();
+    let mut graphics = requested_graphics.clone();
+    graphics.normalize();
+    if graphics != requested_graphics {
+        alert(
+            "Some graphics values were outside the engine's supported range and were clamped for this launch. Review Graphics before reporting a picture problem."
+                .into(),
+            false,
+        );
+    }
     let audio = &config.audio;
     let performance = &config.performance;
     let root = root().ok_or("the engine was not found")?;
@@ -7306,11 +7533,25 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     // launcher gets the same value from the [diag] section of fefw.ini.
     // The picture size, window mode, frame cap and upscaler are the Graphics
     // settings the game can act on today; it reads them from its own ini files
-    // at start. A file that cannot be written must not stop the game starting.
-    let mut applied = applied_values();
-    if write_settings(&dir, graphics, audio, performance, &mut applied).is_ok() {
-        save_applied(&applied);
+    // at start. Validate first, then require both files to be committed; starting
+    // with the previous (possibly crashing) values is not a safe fallback.
+    let (gfx_warnings, gfx_errors) = validate_graphics_config(&graphics);
+    for w in &gfx_warnings {
+        alert(w.clone(), false);
     }
+    if !gfx_errors.is_empty() {
+        return Err(format!(
+            "Graphics configuration cannot be applied:\n{}",
+            gfx_errors.join("\n")
+        ));
+    }
+    let mut applied = applied_values();
+    if let Err(e) = write_settings(&dir, &graphics, audio, performance, &mut applied) {
+        return Err(format!(
+            "The graphics settings could not be written, so the game was not started: {e}. This avoids applying the previous, possibly unsafe configuration. Check that the run folder is writable and press Play again."
+        ));
+    }
+    save_applied(&applied);
     // ReShade is a third-party overlay; this writes only its documented custom
     // style keys and never patches a binary. A missing ReShade.ini is not a
     // reason to refuse to start the game.
@@ -7371,6 +7612,8 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
         exe.display(),
         if graphics.re_shade { "on" } else { "off" }
     ));
+    let mut launch_config = config.clone();
+    launch_config.graphics = graphics.clone();
     watch_launch(
         child,
         LaunchWatch {
@@ -7380,7 +7623,7 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
             reshade_on: graphics.re_shade,
             reshade_from,
             launched,
-            config: config.clone(),
+            config: launch_config,
             exe,
             run_dir: dir.clone(),
             root,
@@ -11051,5 +11294,44 @@ exit /b 0
             crate::crash_report::reports_in(&dir.path().join("reports")).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_failed_second_settings_write_rolls_the_first_file_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let fefw = dir.path().join("fefw.ini");
+        let blocked = dir.path().join("blocked.ini");
+        std::fs::write(&fefw, "old graphics\n").unwrap();
+        // A directory is a reliable rename target failure on Windows and Unix,
+        // without depending on read-only permissions (which an elevated test
+        // process can bypass).
+        std::fs::create_dir(&blocked).unwrap();
+
+        let error = write_settings_files(
+            &fefw,
+            "new graphics\n",
+            &blocked,
+            "new controls\n",
+            "old graphics\n",
+            "old controls\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("restored"), "{error}");
+        assert_eq!(std::fs::read_to_string(&fefw).unwrap(), "old graphics\n");
+        assert!(!dir.path().join("fefw.ini.tmp").exists());
+    }
+
+    #[test]
+    fn both_settings_files_are_committed_before_the_launch_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let fefw = dir.path().join("fefw.ini");
+        let controls = dir.path().join("controls.ini");
+        std::fs::write(&fefw, "old graphics\n").unwrap();
+        std::fs::write(&controls, "old controls\n").unwrap();
+        write_settings_files(&fefw, "new graphics\n", &controls, "new controls\n", "old graphics\n", "old controls\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&fefw).unwrap(), "new graphics\n");
+        assert_eq!(std::fs::read_to_string(&controls).unwrap(), "new controls\n");
+        assert!(!dir.path().join("fefw.ini.tmp").exists());
+        assert!(!dir.path().join("controls.ini.tmp").exists());
     }
 }

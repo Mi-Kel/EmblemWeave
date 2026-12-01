@@ -58,6 +58,12 @@ int count_entry(::Ctx*, uint64_t, void* user) {
     return 1;
 }
 
+// Entry hook that counts and lets the rest of the chain run (used when churn hooks share its address).
+int count_entry_zero(::Ctx*, uint64_t, void* user) {
+    static_cast<std::atomic<uint64_t>*>(user)->fetch_add(1);
+    return 0;
+}
+
 // Entry hook that records its address and user pointer.
 struct Probe {
     int calls = 0;
@@ -349,6 +355,54 @@ NXTEST(concurrent_entry_calls_with_registration_churn) {
     CHECK_EQ(hits.load(), static_cast<uint64_t>(kThreads) * kCallsPerThread);
     CHECK_EQ(nxrt::hook_calls(perm_id), static_cast<uint64_t>(kThreads) * kCallsPerThread);
     CHECK_EQ(nxrt::hook_site_calls(HookKind::Entry), static_cast<uint64_t>(kThreads) * kCallsPerThread);
+    CHECK_EQ(nxrt::hook_count(), 1u);
+    CHECK_EQ(nxrt::hook_count_at(kHotAddr, HookKind::Entry), 1u);
+    nxrt::hooks_clear();
+}
+
+NXTEST(concurrent_same_address_registration_churn) {
+    nxrt::hooks_clear();
+    constexpr uint64_t kHotAddr = 0x7100004000ull;
+    constexpr int kThreads = 4;
+    constexpr int kChurn = 200;
+
+    std::atomic<uint64_t> hits{0}, calls{0};
+    const uint32_t perm_id = nxrt::hook_add_entry(kHotAddr, count_entry_zero, &hits);
+    CHECK(perm_id != 0);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> ready{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; t++) {
+        workers.emplace_back([&stop, &ready, &calls] {
+            ::Ctx own{};
+            ready.fetch_add(1);
+            while (!stop.load()) {
+                calls.fetch_add(1);
+                nx_hook_entry(&own, kHotAddr);
+            }
+        });
+    }
+    while (ready.load() < kThreads) std::this_thread::yield();
+
+    // Other hooks at the hot address are added and removed while the workers walk the same chain. Older snapshots keep them (and the
+    // permanent hook) alive; a snapshot that lost the permanent hook or read freed storage shows up as a short count or a crash.
+    std::vector<uint32_t> churn_ids;
+    bool churn_ok = true;
+    for (int i = 0; i < kChurn; i++) {
+        const uint32_t id = nxrt::hook_add_entry(kHotAddr, noop_entry);
+        if (!id) churn_ok = false;
+        churn_ids.push_back(id);
+    }
+    for (uint32_t id : churn_ids)
+        if (!nxrt::hook_remove(id)) churn_ok = false;
+    stop.store(true);
+
+    for (auto& w : workers) w.join();
+
+    CHECK(churn_ok);
+    CHECK(calls.load() > 0);
+    CHECK_EQ(hits.load(), calls.load());
     CHECK_EQ(nxrt::hook_count(), 1u);
     CHECK_EQ(nxrt::hook_count_at(kHotAddr, HookKind::Entry), 1u);
     nxrt::hooks_clear();

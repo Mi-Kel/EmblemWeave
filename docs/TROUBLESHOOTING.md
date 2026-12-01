@@ -202,6 +202,27 @@ Saves page shows **Recover** beside it, and
 original stamped file is left in place. The folder the game reads is
 `<save folder>\account\0100000000000000706d635257464546\000`.
 
+## A graphics change crashes or leaves a black screen
+
+The launcher now checks the selected graphics values before every launch. Values outside the engine's documented
+range are clamped, a configuration with an impossible combination (for example frame generation without an upscaler)
+is repaired before it is written, and a configuration the engine cannot accept stops Play with an explanation instead
+of starting the game with stale files. `fefw.ini` and `controls.ini` are written through temporary files and rolled
+back together; a failed write never leaves half of the old configuration behind.
+
+After three consecutive startup, graphics-initialization or shader-compilation failures, the crash notice offers **Apply Safe
+Graphics**. Safe Graphics turns ReShade off for the game, writes conservative defaults, and clears the pipeline and
+preload caches. The settings that were active before it are kept separately from the last configuration that actually
+presented a frame. **Troubleshooter > Common fixes > Restore graphics from before Safe Graphics** puts them back; the
+next Play validates them again. The normal **Reset graphics to safe defaults** path remains available at any time.
+
+If the launcher or the game still stops, open **Troubleshooter > Graphics diagnostics** and use **Copy graphics
+diagnostics** or **Save graphics diagnostics**. The text includes every detected Vulkan adapter (vendor, device and
+driver identifiers, API version, heaps and budgets), system memory, the complete launcher configuration, the Safe
+Graphics recovery snapshot, ReShade state, cache paths and the newest automatic crash report. It is generated locally
+and is not uploaded automatically. Review it before attaching it to an issue; the Windows profile path is replaced
+with `%USERPROFILE%`.
+
 ## The graphics device was lost on Intel graphics (#72)
 
 `GPU DEVICE LOST` in the first seconds of a launch on an Intel GPU (Iris Xe, UHD, Core Ultra or Arc) has two known

@@ -36,6 +36,50 @@ fn number(ui: &mut egui::Ui, p: &theme::Palette, value: &mut u32, range: std::op
     }
 }
 
+/// The game's own recent frame times. They are measured by the runtime and published once a second; the launcher only draws them.
+fn game_frame_history(s: &crate::performance::RuntimeStatus, ui: &mut egui::Ui, p: &theme::Palette) {
+    if s.frame_history_ms.len() < 2 {
+        return;
+    }
+    ui.add_space(theme::SPACE_S);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(860.0), 110.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, egui::CornerRadius::same(6), crate::theme::alpha(p.panel_hi, 90));
+    let ceil = (s.p99_ms * 1.5).clamp(20.0, 100.0) as f32;
+    let fps = if s.target_fps > 0 { s.target_fps } else { 60 };
+    let target = 1000.0 / fps as f32;
+    let y = |ms: f32| rect.bottom() - (ms / ceil).clamp(0.0, 1.0) * rect.height();
+    for (ms, label) in [(target, format!("{fps} fps")), (target * 2.0, format!("{} fps", (fps / 2).max(1)))] {
+        if ms < ceil {
+            painter.line_segment([egui::pos2(rect.left(), y(ms)), egui::pos2(rect.right(), y(ms))], egui::Stroke::new(1.0_f32, crate::theme::alpha(p.muted, 60)));
+            painter.text(
+                egui::pos2(rect.right() - 4.0, y(ms) - 7.0),
+                egui::Align2::RIGHT_BOTTOM,
+                label,
+                egui::FontId::new(9.5, egui::FontFamily::Proportional),
+                crate::theme::alpha(p.muted, 160),
+            );
+        }
+    }
+    let n = s.frame_history_ms.len();
+    let step = rect.width() / n as f32;
+    for (i, ms) in s.frame_history_ms.iter().enumerate() {
+        let x = rect.left() + i as f32 * step;
+        let h = (ms / ceil).clamp(0.0, 1.0) * rect.height();
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - h), egui::pos2(x + step.max(1.0), rect.bottom())),
+            0,
+            crate::theme::alpha(p.accent, 150),
+        );
+    }
+    ui.add_space(4.0);
+    ui.label(
+        crate::i18n::text(format!("The game's last {} presented frames, oldest on the left. These are the runtime's samples, not the launcher's.", n))
+            .size(11.5)
+            .color(p.muted),
+    );
+}
+
 fn runtime(status: Option<&crate::performance::RuntimeStatus>, ui: &mut egui::Ui, p: &theme::Palette) {
     let Some(s) = status else {
         ui.label(
@@ -82,6 +126,7 @@ fn runtime(status: Option<&crate::performance::RuntimeStatus>, ui: &mut egui::Ui
             widgets::pill(ui, p, &format!("{label}  {value}"), Tone::Neutral);
         }
     });
+    game_frame_history(s, ui, p);
     if !s.profile_reason.is_empty() {
         ui.label(
             crate::i18n::text(format!("Profile: {} · {}", s.scene, s.profile_reason))

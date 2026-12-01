@@ -3,6 +3,7 @@
 // live action it owns (the sampler mip-bias offset).
 #include "test_framework.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -75,6 +76,11 @@ NXTEST(percentiles_and_lows) {
     CHECK_MSG(std::fabs(st.low1_fps - 20.0) < 0.1, "the 1% low must be about 20 fps");
     CHECK_MSG(st.low01_fps > 0.0 && st.low01_fps <= 20.0, "0.1% low must not exceed the 1% low");
     CHECK(st.spikes >= 3);
+    CHECK_EQ(st.frame_history_count, perf::kFrameHistory);
+    CHECK_MSG(std::fabs(st.frame_history_ms[perf::kFrameHistory - 1] - 1000.0 / 60.0) < 0.05, "the history ends with the newest frame");
+    float worst_history = 0;
+    for (int i = 0; i < st.frame_history_count; ++i) worst_history = std::max(worst_history, st.frame_history_ms[i]);
+    CHECK_MSG(worst_history > 40.0, "the history keeps the recent hitch, in presentation order");
 }
 
 NXTEST(classifies_gpu_cpu_vram_shader_streaming) {

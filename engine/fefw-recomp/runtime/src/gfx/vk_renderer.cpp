@@ -5,6 +5,7 @@
 #include <SDL3/SDL_surface.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1023,12 +1024,23 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = t.render_done;
     signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    std::vector<VkCommandBufferSubmitInfo> cbs(prefix ? prefix->count + 1 : 1, VkCommandBufferSubmitInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO});
-    for (uint32_t i = 0; prefix && i < prefix->count; i++) cbs[i].commandBuffer = prefix->cmds[i];
-    cbs.back().commandBuffer = slot.cmd;
+    // One submit info per frame command buffer plus the present's own. The batch is normally a frame's submissions, so keep the infos on
+    // the stack; a larger one falls back to the heap. This runs on every presented frame.
+    constexpr size_t kInlineSubmits = 64;
+    const uint32_t submit_count = (prefix ? prefix->count : 0) + 1;
+    std::array<VkCommandBufferSubmitInfo, kInlineSubmits> inline_cbs;   // every used entry is assigned below
+    std::vector<VkCommandBufferSubmitInfo> heap_cbs;
+    VkCommandBufferSubmitInfo* cbs = inline_cbs.data();
+    if (submit_count > kInlineSubmits) {
+        heap_cbs.resize(submit_count);
+        cbs = heap_cbs.data();
+    }
+    for (uint32_t i = 0; prefix && i < prefix->count; i++)
+        cbs[i] = VkCommandBufferSubmitInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, prefix->cmds[i]};
+    cbs[submit_count - 1] = VkCommandBufferSubmitInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, slot.cmd};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.commandBufferInfoCount = static_cast<uint32_t>(cbs.size());
-    si.pCommandBufferInfos = cbs.data();
+    si.commandBufferInfoCount = submit_count;
+    si.pCommandBufferInfos = cbs;
     VkSemaphoreSubmitInfo signals[3] = {};
     if (!s.headless) {
         si.waitSemaphoreInfoCount = 1;

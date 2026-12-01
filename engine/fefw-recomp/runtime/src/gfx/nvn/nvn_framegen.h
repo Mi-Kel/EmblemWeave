@@ -7,8 +7,9 @@
 // after the scene's post effects (Fortune's Weave: the tone map into a 2560x1440 RGBA8 sRGB target, the UI layer blended over it, then a
 // copy of that target into the window texture). The capture is the target of that blend, just before it: a blended draw after the frame's
 // evaluation, into the window texture itself or into a texture that an unblended draw wrote after the evaluation, of the window texture's
-// NVN and Vulkan formats, and of the size of the picture the evaluator produced (nvn_framegen_select.h). Every candidate of the frame is
-// judged, not only the first: a later one of a better rank, or of the same rank after an earlier one (the last blended draw is the one the
+// Vulkan format (and its NVN format when either image holds a promoted or fallback format), and of the size of the picture the evaluator
+// produced or the region presented (nvn_framegen_select.h). Every candidate of the frame is judged, not only the first: a later one of a
+// better rank, or of the same rank after an earlier one (the last blended draw is the one the
 // copy into the window follows), takes the capture, and only a target a present has already accepted is kept for good. At the present the
 // capture is used when it is the presented window texture, or when it was then drawn into the presented window texture and is the size of
 // the window's crop; it goes through the present pass, as the picture does, into an image of the backbuffer's size and format.

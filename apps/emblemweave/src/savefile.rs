@@ -687,8 +687,12 @@ impl Slot {
                 .unwrap_or_else(|| format!("class {class:08x}"));
             if let Some(mut u) = parse_unit(p, o, name, class, class_name) {
                 if let Some((table, m)) = find_masteries(p, u.level_at + 5) {
-                    let after = table + 1 + 3 * m.len();
+                    let mut after = table + 1 + 3 * m.len();
                     u.masteries = m;
+                    if let Some((classes, next)) = find_classes(p, after, &ids.classes) {
+                        u.classes = classes;
+                        after = next;
+                    }
                     if let Some((items, spells)) = find_items(p, after, &ids.items) {
                         u.items = items;
                         u.spells = spells;
@@ -713,7 +717,7 @@ impl Slot {
         for &(o, _, v) in &u.masteries {
             p[o..o + 2].copy_from_slice(&v.to_le_bytes());
         }
-        for &(o, id) in u.items.iter().chain(&u.spells) {
+        for &(o, id) in u.classes.iter().chain(&u.items).chain(&u.spells) {
             p[o..o + 4].copy_from_slice(&id.to_le_bytes());
         }
         let total = (u.level.max(1) as u16 - 1) * 100 + u.exp.min(99) as u16;
@@ -991,6 +995,10 @@ pub struct Unit {
     /// Weapon and movement masteries: (offset of the value, key, cumulative
     /// experience). Keys are [`MASTERY_NAMES`].
     pub masteries: Vec<(usize, u8, u16)>,
+    /// Registered class history: (offset of the class id, class id). The list
+    /// is fixed-length; editing an existing id cannot move the records after
+    /// it. Adding or removing an entry is deliberately not supported.
+    pub classes: Vec<(usize, u32)>,
     /// Carried items, then known spells: (offset of the item id, item id).
     pub items: Vec<(usize, u32)>,
     pub spells: Vec<(usize, u32)>,
@@ -1036,6 +1044,28 @@ fn find_masteries(p: &[u8], hp_at: usize) -> Option<(usize, Vec<(usize, u8, u16)
         }
     }
     best
+}
+
+/// The registered class history that follows the mastery table: a count byte,
+/// then fixed 6-byte `[class id][class value][flags]` entries. The two trailing
+/// bytes differ between real records, so they are preserved rather than
+/// validated; the ids must come from the loaded game data. Only existing ids
+/// are exposed for editing, because changing the count would resize the record.
+fn find_classes(p: &[u8], at: usize, classes: &HashMap<u32, String>) -> Option<(Vec<(usize, u32)>, usize)> {
+    let n = *p.get(at)? as usize;
+    if n == 0 || n > 64 || at + 1 + 6 * n > p.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let o = at + 1 + 6 * i;
+        let id = u32_at(p, o)?;
+        if !classes.contains_key(&id) {
+            return None;
+        }
+        out.push((o, id));
+    }
+    Some((out, at + 1 + 6 * n))
 }
 
 /// The carried items and spells that follow the mastery table: a u32 marker,
@@ -1128,6 +1158,7 @@ fn parse_unit(p: &[u8], o: usize, name: &str, class: u32, class_name: String) ->
                     max_hp: hp,
                     hp_width: w,
                     masteries: Vec::new(),
+                    classes: Vec::new(),
                     items: Vec::new(),
                     spells: Vec::new(),
                 });
@@ -1568,6 +1599,50 @@ mod tests {
     }
 
     #[test]
+    fn class_history_is_parsed_and_written_in_place() {
+        let mut p = vec![0u8; 64];
+        let at = 8usize;
+        p[at] = 2;
+        p[at + 1..at + 5].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+        p[at + 5] = 15;
+        p[at + 6] = 4;
+        p[at + 7..at + 11].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+        p[at + 11] = 27;
+        p[at + 12] = 4;
+        let classes = HashMap::from([(0x1111_1111, "A".into()), (0x2222_2222, "B".into())]);
+        let (rows, next) = find_classes(&p, at, &classes).expect("a two-entry class history");
+        assert_eq!(next, at + 13);
+        assert_eq!(rows, vec![(at + 1, 0x1111_1111), (at + 7, 0x2222_2222)]);
+        assert!(find_classes(&p, at, &HashMap::new()).is_none(), "unknown classes are not guessed at");
+        let mut slot = super::Slot {
+            path: std::path::PathBuf::from("Auto"),
+            raw: Vec::new(),
+            zstd_at: 0,
+            payload: p,
+        };
+        let unit = Unit {
+            at: 0,
+            name: "Unit".into(),
+            class: 0x1111_1111,
+            class_name: "A".into(),
+            stats_at: 16,
+            stats: [0; 9],
+            level_at: 40,
+            level: 1,
+            exp: 0,
+            max_hp: 10,
+            hp_width: 1,
+            masteries: Vec::new(),
+            classes: rows,
+            items: Vec::new(),
+            spells: Vec::new(),
+        };
+        slot.write_unit(&unit);
+        assert_eq!(&slot.payload[at + 1..at + 5], &0x1111_1111u32.to_le_bytes());
+        assert_eq!(&slot.payload[at + 7..at + 11], &0x2222_2222u32.to_le_bytes());
+    }
+
+    #[test]
     fn a_unit_class_is_written_at_the_record_not_the_person_id() {
         let mut slot = super::Slot {
             path: std::path::PathBuf::from("Auto"),
@@ -1589,6 +1664,7 @@ mod tests {
             max_hp: 20,
             hp_width: 4,
             masteries: Vec::new(),
+            classes: Vec::new(),
             items: Vec::new(),
             spells: Vec::new(),
         };
@@ -1660,6 +1736,14 @@ mod edits {
         let original_gold = s.player().unwrap().gold;
         let mut u = s.units(&ids).into_iter().find(|u| !u.masteries.is_empty() && u.items.len() >= 2).expect("a unit with masteries and two items");
         let other = u.items[1].1;
+        let class_edit = if let Some(&(at, old)) = u.classes.first() {
+            let new = ids.classes.keys().copied().find(|id| *id != old).unwrap_or(old);
+            u.classes[0].1 = new;
+            Some((at, new))
+        } else {
+            None
+        };
+        assert!(class_edit.is_some(), "the real Auto slot has a class-history entry");
         u.masteries[0].2 = 2560;
         u.items[0].1 = other;
         s.write_unit(&u);
@@ -1728,6 +1812,13 @@ mod edits {
         let v = again.units(&ids).into_iter().find(|x| x.at == u.at).unwrap();
         assert_eq!(v.masteries[0].2, 2560);
         assert_eq!(v.items[0].1, other);
+        if let Some((at, new)) = class_edit {
+            assert_eq!(
+                u32::from_le_bytes(again.payload[at..at + 4].try_into().unwrap()),
+                new,
+                "the existing class-history entry keeps its slot"
+            );
+        }
         if let Some((_, quantities)) = convoy_before {
             let after = again.convoy().unwrap();
             for (i, expected) in quantities.iter().enumerate() {
@@ -1762,6 +1853,7 @@ mod probe {
             println!("{} class {} lv{} hp{} at {} stats_at {} stats {:?} hp_width {}", u.name, ids.classes.get(&u.class).map(String::as_str).unwrap_or("?"), u.level, u.max_hp, u.at, u.stats_at, u.stats, u.hp_width);
             println!("  bytes {:02x?}", &s.payload[u.at..(u.at + 64).min(s.payload.len())]);
             println!("  masteries {:?}", u.masteries.iter().map(|(_, k, v)| format!("{}={v}({})", super::MASTERY_NAMES[*k as usize], super::grade(*v))).collect::<Vec<_>>());
+            println!("  classes {:?}", u.classes.iter().map(|(_, c)| ids.classes.get(c).cloned().unwrap_or_else(|| format!("{c:08x}"))).collect::<Vec<_>>());
             println!("  items {:?}", u.items.iter().map(|(_, i)| ids.items.get(i).cloned().unwrap_or_default()).collect::<Vec<_>>());
             println!("  spells {:?}", u.spells.iter().map(|(_, i)| ids.items.get(i).cloned().unwrap_or_default()).collect::<Vec<_>>());
         }

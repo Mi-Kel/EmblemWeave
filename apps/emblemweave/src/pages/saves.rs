@@ -2881,10 +2881,17 @@ fn editor(
                 });
             ui.add_space(6.0);
             for (n, u) in ed.units.iter_mut().enumerate() {
-                if u.masteries.is_empty() && u.items.is_empty() && u.spells.is_empty() {
+                if u.classes.is_empty() && u.masteries.is_empty() && u.items.is_empty() && u.spells.is_empty() {
                     continue;
                 }
-                egui::CollapsingHeader::new(crate::i18n::text(format!("{}: masteries and items", u.name)).color(p.ink)).id_salt(("unit-more", n)).show(ui, |ui| {
+                egui::CollapsingHeader::new(crate::i18n::text(format!("{}: class history, masteries and items", u.name)).color(p.ink)).id_salt(("unit-more", n)).show(ui, |ui| {
+                    if !u.classes.is_empty() {
+                        ui.label(crate::i18n::text("Registered classes (existing entries; the list is not resized)").font(theme::semibold(12.5)).color(p.muted));
+                        for (i, (_, id)) in u.classes.iter_mut().enumerate() {
+                            class_picker(ui, ("known-class", n, i), id, &ids.classes);
+                        }
+                        ui.add_space(4.0);
+                    }
                     if !u.masteries.is_empty() {
                         ui.label(crate::i18n::text("Masteries (experience, grade)").font(theme::semibold(12.5)).color(p.muted));
                         egui::Grid::new(("mastery", n)).num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {

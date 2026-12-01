@@ -28,11 +28,13 @@ pub enum Popup {
 pub fn readiness(app: &App) -> (&'static str, Tone) {
     if app.running(JobKind::Boot).is_some() {
         ("Runtime running", Tone::Accent)
-    } else if crate::engine::ready() {
+    } else if crate::engine::can_play() {
         // The built game is the strongest thing the user can do, and it is what
         // the Overview card says; without this the sidebar still read "Setup
         // incomplete" over a card that read "Ready to play".
         ("Ready to play", Tone::Accent)
+    } else if crate::engine::ready() {
+        ("Runtime missing", Tone::Warn)
     } else if app.game.bootable_inputs() {
         ("Boot test available", Tone::Accent)
     } else if app.game.exefs.is_some() {
@@ -44,6 +46,7 @@ pub fn readiness(app: &App) -> (&'static str, Tone) {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let p = app.config.theme.palette();
+    let host_builds = crate::platform::build_supported();
     ui.add_space(theme::SPACE_L);
 
     // Hero: the lockup over a faint electric wash, then the title card.
@@ -79,26 +82,40 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             .color(p.body),
                     );
                     ui.add_space(theme::SPACE_M);
-                    let ready = crate::engine::ready();
+                    let ready = crate::engine::can_play();
+                    let engine_built = crate::engine::ready();
                     let building = app.running(JobKind::Engine).is_some();
                     ui.horizontal(|ui| {
                         if widgets::primary_button(ui, &p, "▶  Play", ready && !building)
-                            .on_disabled_hover_text("Build the game first: it is compiled from your dump once, on this PC.")
+                            .on_disabled_hover_text(if host_builds {
+                                "Build the game first: it is compiled from your dump once, on this PC."
+                            } else if engine_built {
+                                "Install Proton, umu-run or Wine to play."
+                            } else {
+                                "Point the launcher at a built Windows engine first."
+                            })
                             .clicked()
                         {
                             app.play();
                         }
-                        let label = if ready { "Rebuild" } else { "Build the game" };
-                        let can_build = app.game.exefs.is_some() && app.game.romfs.is_some() && !building;
-                        if widgets::button(ui, &p, label, can_build)
-                            .on_hover_text("Compiles the game from your dump and translates its shaders. The first build takes a while; later ones only redo what changed.")
+                        if host_builds {
+                            let label = if engine_built { "Rebuild" } else { "Build the game" };
+                            let can_build = app.game.files_readable() && !building;
+                            if widgets::button(ui, &p, label, can_build)
+                                .on_hover_text("Compiles the game from your dump and translates its shaders. The first build takes a while; later ones only redo what changed.")
+                                .clicked()
+                            {
+                                app.start(JobKind::Engine);
+                            }
+                        } else if widgets::button(ui, &p, if engine_built { "Engine folder" } else { "Set up the engine" }, !building)
+                            .on_hover_text("Choose the engine folder built on a Windows PC; this Linux launcher runs it through Proton.")
                             .clicked()
                         {
-                            app.start(JobKind::Engine);
+                            app.open(Page::Setup);
                         }
                     });
                     ui.add_space(4.0);
-                    let missing = crate::engine::missing_tools();
+                    let missing = if host_builds { crate::engine::missing_tools() } else { Vec::new() };
                     let damage = crate::portable::damage();
                     let (text, colour) = if building {
                         ("Building the game from your dump; progress is in the status bar and on Diagnostics.".to_string(), p.body)
@@ -106,6 +123,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         ("Some files of the carried build toolchain are missing; Repair restores them.".to_string(), p.warn)
                     } else if ready {
                         ("Ready to play. Saves are kept in EmblemWeave's save folder; RomFS mods go in the run folder's mods folder.".to_string(), p.ok)
+                    } else if !host_builds {
+                        let runtime = crate::platform::compat_runner_available();
+                        if engine_built {
+                            ("The Windows engine is ready, but no Proton, umu-run or Wine was found. Install one to play.".to_string(), p.warn)
+                        } else if runtime {
+                            ("No Windows engine yet. Point the launcher at a built engine folder from Engine setup.".to_string(), p.warn)
+                        } else {
+                            ("No Windows engine yet. Install Proton or umu-run, then point the launcher at a built engine folder.".to_string(), p.warn)
+                        }
                     } else if !missing.is_empty() {
                         (format!("To build the game, install: {}.", missing.join(", ")), p.warn)
                     } else if app.last_pipeline.is_some() {
@@ -258,13 +284,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(theme::SPACE_M);
 
     // Next steps, while setup is incomplete.
+    let build_step = if host_builds {
+        (crate::engine::ready(), "Build the game", "Compile the engine and write fefw.exe from your dump", Page::Overview)
+    } else {
+        (crate::engine::ready(), "Get the Windows engine", "Point the launcher at an engine built on a Windows PC", Page::Setup)
+    };
     let steps = [
-        (app.game.exefs.is_some() && app.game.romfs.is_some(), "Choose your game folder", "Game Setup finds ExeFS, RomFS and control.nacp", Page::Setup),
+        (app.game.files_readable(), "Choose your game folder", "Game Setup finds ExeFS, RomFS and control.nacp", Page::Setup),
         (app.game.bootable_inputs(), "Decode the main module", "One-time decode of the ZBIC-compressed executable", Page::Setup),
         (app.last_pipeline.is_some(), "Run the recompilation pipeline", "Lift, emit, compile and verify the game's code", Page::Recompile),
         // The pipeline only produces the game's code. The executable Play runs comes from the game build, so a green
         // pipeline card must not read as the last step while Play is still disabled (issue #120).
-        (crate::engine::ready(), "Build the game", "Compile the engine and write fefw.exe from your dump", Page::Overview),
+        build_step,
         (app.last_boot.is_some(), "Run the boot test", "Execute the game through startup and see where it stops", Page::Overview),
     ];
     if steps.iter().any(|s| !s.0) {

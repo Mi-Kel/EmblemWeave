@@ -147,6 +147,18 @@ impl GameData {
         self.decoded.is_some() && self.segments.iter().all(|s| s.ok()) && self.romfs.is_some()
     }
 
+    /// The inputs the guide can point at: an ExeFS with a `main` module, and a
+    /// RomFS, NSP or NX with content. Deeper validation (module headers, the
+    /// content index) stays on the Game data card.
+    pub fn files_readable(&self) -> bool {
+        let readable = |label: &str| {
+            self.checks
+                .iter()
+                .any(|c| c.label == label && c.severity != Severity::Error)
+        };
+        readable("ExeFS") && readable("RomFS")
+    }
+
     /// Every check that is not satisfied, in the words of the check that found
     /// it. A status of "Needs attention" says nothing on its own; this is the
     /// reason behind it.

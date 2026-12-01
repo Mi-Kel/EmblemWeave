@@ -133,6 +133,7 @@ enum CrashNoticeAction {
     Copy,
     OpenLocation,
     Dismiss,
+    SafeGraphics,
 }
 
 impl ToastAction {
@@ -1159,9 +1160,7 @@ impl App {
                             // ReShade is off in this profile: its layer loads before the
                             // engine and a bad preset can end the process before
                             // fefw.log says why. The preset files stay for later.
-                            self.config.graphics = crate::config::safe_graphics();
-                            self.config.audio = crate::config::Audio::default();
-                            match crate::engine::reset_graphics_on_disk() {
+                            match self.config.apply_safe_graphics() {
                                 Ok(cleared) => self.notify(
                                     format!(
                                         "Graphics reset to safe defaults and written to the game's files; ReShade is off for this game. Cleared {cleared} cached shader/pipeline file(s); the next start rebuilds them."
@@ -1170,7 +1169,7 @@ impl App {
                                 ),
                                 Err(e) => self.notify(
                                     format!(
-                                        "Graphics reset in the launcher, but the game's settings could not be rewritten: {e}. The next Play writes them."
+                                        "Graphics reset in the launcher, but the game's settings could not be rewritten: {e}. The next Play will not start until the run folder can be written."
                                     ),
                                     Tone::Warn,
                                 ),
@@ -1287,6 +1286,12 @@ impl App {
                 {
                     action = Some(CrashNoticeAction::OpenLocation);
                 }
+                // Offer safe graphics mode if the config indicates repeated graphics failures
+                if self.config.should_offer_safe_mode()
+                    && widgets::button(ui, &p, "Apply Safe Graphics", true).clicked()
+                {
+                    action = Some(CrashNoticeAction::SafeGraphics);
+                }
                 if widgets::button(ui, &p, "Dismiss", true).clicked() {
                     action = Some(CrashNoticeAction::Dismiss);
                 }
@@ -1329,6 +1334,24 @@ impl App {
                     let _ = std::process::Command::new("explorer")
                         .arg(format!("/select,{}", path.display()))
                         .spawn();
+                }
+            }
+            Some(CrashNoticeAction::SafeGraphics) => {
+                match self.config.apply_safe_graphics() {
+                    Ok(cleared) => {
+                        let _ = self.config.save();
+                        self.notify(
+                            format!(
+                                "Safe graphics applied: the next start uses conservative defaults with ReShade off. Cleared {cleared} cached shader/pipeline file(s). The previous settings were kept for recovery."
+                            ),
+                            Tone::Ok,
+                        );
+                        self.crash_notices.remove(0);
+                    }
+                    Err(e) => self.notify(
+                        format!("Safe graphics could not be written to the game folder: {e}. The launcher settings were changed; check the run folder permissions and try Play again."),
+                        Tone::Bad,
+                    ),
                 }
             }
             Some(CrashNoticeAction::Dismiss) => {
@@ -1516,11 +1539,32 @@ impl eframe::App for App {
         // A launch that drew nothing says so here, while the window is still
         // on screen and the player can act on it.
         while let Some((said, good)) = crate::engine::take_play_alert() {
+            let first_frame = good && said.contains("first frame");
             self.notify(said, if good { Tone::Ok } else { Tone::Bad });
+            if first_frame {
+                self.config.record_graphics_success();
+            }
         }
         while let Some(notice) = crate::crash_report::take_notice() {
             // The watcher only queued this after the file was written (or after the
             // write failed and the failure text was ready).
+            // Track graphics-related failures for safe mode auto-recovery
+            if notice.crashed
+                && matches!(
+                    notice.phase,
+                    crate::crash_report::Phase::Startup
+                        | crate::crash_report::Phase::ShaderCompilation
+                        | crate::crash_report::Phase::GraphicsInitialization
+                )
+            {
+                if self.config.record_graphics_failure() {
+                    // Threshold reached - offer safe mode
+                    self.notify(
+                        "The game has failed to start 3 times with the current graphics settings. Safe mode (conservative defaults, ReShade off) is recommended.",
+                        Tone::Warn,
+                    );
+                }
+            }
             self.crash_notices.push(notice);
             ctx.request_repaint();
         }

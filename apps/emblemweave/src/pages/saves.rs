@@ -1144,6 +1144,66 @@ fn current_save(
     message
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CarouselLayout {
+    compact: bool,
+    center_w: f32,
+    center_h: f32,
+    side_w: f32,
+    side_h: f32,
+    create_w: f32,
+    gap: f32,
+}
+
+impl CarouselLayout {
+    fn row_width(&self, with_create: bool) -> f32 {
+        if self.compact {
+            return self.center_w;
+        }
+        if with_create {
+            self.center_w + 2.0 * self.side_w + 2.0 * self.create_w + 4.0 * self.gap
+        } else {
+            self.center_w + 2.0 * self.side_w + 2.0 * self.gap
+        }
+    }
+}
+
+/// The carousel keeps a large centre card for reading the save and two smaller
+/// side cards for moving around it. Below 780 px there is no honest room for
+/// five columns, so the side cards leave and the centre card takes the width.
+/// The navigation row and a Create button remain, so no destination is lost.
+fn carousel_layout(available: f32, gap: f32) -> CarouselLayout {
+    let available = available.max(320.0);
+    let gap = gap.max(10.0);
+    if available < 780.0 {
+        return CarouselLayout {
+            compact: true,
+            center_w: (available - 8.0).clamp(280.0, 380.0),
+            center_h: 352.0,
+            side_w: 0.0,
+            side_h: 0.0,
+            create_w: 0.0,
+            gap,
+        };
+    }
+    let center_w = (available * 0.38).clamp(300.0, 340.0);
+    let mut side_w = ((available - center_w - 2.0 * gap) / 2.0).clamp(120.0, 180.0);
+    let create_w = (side_w * 0.62).clamp(96.0, 116.0);
+    let fixed = center_w + 2.0 * create_w + 4.0 * gap;
+    if fixed + 2.0 * side_w > available {
+        side_w = ((available - fixed) * 0.5).max(84.0);
+    }
+    CarouselLayout {
+        compact: false,
+        center_w,
+        center_h: 352.0,
+        side_w,
+        side_h: 258.0,
+        create_w,
+        gap,
+    }
+}
+
 fn carousel(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -1156,45 +1216,94 @@ fn carousel(
     let idx = selected_index(items, selected, app.saves_ui.create_selected);
     let n = items.len() + 1;
     let available = ui.available_width().max(320.0);
-    let gap = ui.spacing().item_spacing.x.max(8.0);
-    let center_w = (available * 0.42).clamp(270.0, 340.0);
-    let mut side_w = ((available - center_w - 2.0 * gap) / 2.0).clamp(104.0, 178.0);
-    // The creation card stays visible beside the carousel, not only after the
-    // player has walked all the way to the end. Keep the row below the available
-    // width by giving the side cards a little room up when it is needed.
-    let create_w = (side_w * 0.62).clamp(92.0, 118.0);
-    let row_width = center_w + 2.0 * side_w + 2.0 * create_w + 4.0 * gap;
-    if row_width > available {
-        side_w = (side_w - (row_width - available) * 0.5).max(72.0);
-    }
-    let total = if idx == items.len() {
-        center_w + 2.0 * (side_w + gap)
-    } else {
-        center_w + 2.0 * side_w + 2.0 * create_w + 4.0 * gap
-    };
+    let layout = carousel_layout(available, ui.spacing().item_spacing.x);
+    let CarouselLayout {
+        compact,
+        center_w,
+        center_h,
+        side_w,
+        side_h,
+        create_w,
+        gap,
+    } = layout;
+    let total = layout.row_width(idx != items.len());
     let pad = ((available - total) / 2.0).max(0.0);
-    let center_h = 352.0;
-    let side_h = 258.0;
     let mut action = None;
+    let mut carousel_hovered = false;
 
-    let row = ui.horizontal(|ui| {
-        // The spacer after the previous card mirrors the creation card: it
-        // keeps the selected profile on the centre line even though the
-        // creation card sits at the far right.
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(pad);
-        let left = idx.checked_sub(1).and_then(|i| items.get(i));
-        match left {
-            Some(item) => {
+    if compact {
+        ui.vertical_centered(|ui| {
+            if idx == items.len() {
+                if draw_create_card(ui, p, true, center_w, center_h).clicked() {
+                    action = Some(Action::Create);
+                }
+            } else if let Some(item) = items.get(idx) {
                 let (card, portrait) = draw_profile_card(
                     ui,
                     p,
                     item,
                     portrait_key(app, item),
-                    false,
+                    true,
                     active == Some(item.profile.name.as_str()),
-                    side_w,
-                    side_h,
+                    center_w,
+                    center_h,
+                );
+                carousel_hovered = card.hovered();
+                if portrait.is_some_and(|r| r.clicked()) {
+                    action = Some(Action::Portrait(item.profile.name.clone()));
+                } else if card.clicked() {
+                    action = Some(Action::Select(item.profile.name.clone()));
+                }
+            }
+        });
+    } else {
+        let row = ui.horizontal(|ui| {
+            // The spacer after the previous card mirrors the creation card: it
+            // keeps the selected profile on the centre line even though the
+            // creation card sits at the far right.
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(pad);
+            let left = idx.checked_sub(1).and_then(|i| items.get(i));
+            match left {
+                Some(item) => {
+                    let (card, portrait) = draw_profile_card(
+                        ui,
+                        p,
+                        item,
+                        portrait_key(app, item),
+                        false,
+                        active == Some(item.profile.name.as_str()),
+                        side_w,
+                        side_h,
+                    );
+                    if portrait.is_some_and(|r| r.clicked()) {
+                        action = Some(Action::Portrait(item.profile.name.clone()));
+                    } else if card.clicked() {
+                        action = Some(Action::Select(item.profile.name.clone()));
+                    }
+                }
+                None => {
+                    ui.allocate_exact_size(Vec2::new(side_w, side_h), Sense::hover());
+                }
+            }
+            ui.add_space(gap);
+            if idx == items.len() {
+                if draw_create_card(ui, p, true, center_w, center_h).clicked() {
+                    action = Some(Action::Create);
+                }
+            } else if let Some(item) = items.get(idx) {
+                ui.add_space(create_w);
+                ui.add_space(gap);
+                let active_here = active == Some(item.profile.name.as_str());
+                let (card, portrait) = draw_profile_card(
+                    ui,
+                    p,
+                    item,
+                    portrait_key(app, item),
+                    true,
+                    active_here,
+                    center_w,
+                    center_h,
                 );
                 if portrait.is_some_and(|r| r.clicked()) {
                     action = Some(Action::Portrait(item.profile.name.clone()));
@@ -1202,71 +1311,44 @@ fn carousel(
                     action = Some(Action::Select(item.profile.name.clone()));
                 }
             }
-            None => {
-                ui.allocate_exact_size(Vec2::new(side_w, side_h), Sense::hover());
-            }
-        }
-        ui.add_space(gap);
-        if idx == items.len() {
-            if draw_create_card(ui, p, true, center_w, center_h).clicked() {
-                action = Some(Action::Create);
-            }
-        } else if let Some(item) = items.get(idx) {
-            ui.add_space(create_w);
             ui.add_space(gap);
-            let active_here = active == Some(item.profile.name.as_str());
-            let (card, portrait) = draw_profile_card(
-                ui,
-                p,
-                item,
-                portrait_key(app, item),
-                true,
-                active_here,
-                center_w,
-                center_h,
-            );
-            if portrait.is_some_and(|r| r.clicked()) {
-                action = Some(Action::Portrait(item.profile.name.clone()));
-            } else if card.clicked() {
-                action = Some(Action::Select(item.profile.name.clone()));
-            }
-        }
-        ui.add_space(gap);
-        let right = if idx < items.len() {
-            items.get(idx + 1)
-        } else {
-            None
-        };
-        match right {
-            Some(item) => {
-                let (card, portrait) = draw_profile_card(
-                    ui,
-                    p,
-                    item,
-                    portrait_key(app, item),
-                    false,
-                    active == Some(item.profile.name.as_str()),
-                    side_w,
-                    side_h,
-                );
-                if portrait.is_some_and(|r| r.clicked()) {
-                    action = Some(Action::Portrait(item.profile.name.clone()));
-                } else if card.clicked() {
-                    action = Some(Action::Select(item.profile.name.clone()));
+            let right = if idx < items.len() {
+                items.get(idx + 1)
+            } else {
+                None
+            };
+            match right {
+                Some(item) => {
+                    let (card, portrait) = draw_profile_card(
+                        ui,
+                        p,
+                        item,
+                        portrait_key(app, item),
+                        false,
+                        active == Some(item.profile.name.as_str()),
+                        side_w,
+                        side_h,
+                    );
+                    if portrait.is_some_and(|r| r.clicked()) {
+                        action = Some(Action::Portrait(item.profile.name.clone()));
+                    } else if card.clicked() {
+                        action = Some(Action::Select(item.profile.name.clone()));
+                    }
+                }
+                None => {
+                    ui.allocate_exact_size(Vec2::new(side_w, side_h), Sense::hover());
                 }
             }
-            None => {
-                ui.allocate_exact_size(Vec2::new(side_w, side_h), Sense::hover());
+            if idx != items.len() {
+                ui.add_space(gap);
+                if draw_create_card(ui, p, false, create_w, side_h).clicked() {
+                    action = Some(Action::Create);
+                }
             }
-        }
-        if idx != items.len() {
-            ui.add_space(gap);
-            if draw_create_card(ui, p, false, create_w, side_h).clicked() {
-                action = Some(Action::Create);
-            }
-        }
-    });
-    if action.is_none() && row.response.hovered() && n > 1 {
+        });
+        carousel_hovered = row.response.hovered();
+    }
+    if action.is_none() && carousel_hovered && n > 1 {
         let wheel = ui.input(|i| i.raw_scroll_delta.y);
         if wheel.abs() > 4.0 {
             action = Some(Action::Move(if wheel > 0.0 { -1 } else { 1 }));
@@ -1275,8 +1357,9 @@ fn carousel(
 
     ui.add_space(4.0);
     ui.vertical_centered(|ui| {
-        ui.allocate_ui_with_layout(Vec2::new(360.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add_space(50.0);
+        let nav_w = available.min(360.0);
+        ui.allocate_ui_with_layout(Vec2::new(nav_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add_space(((nav_w - 286.0) * 0.5).max(0.0));
             if widgets::button(ui, p, "‹ Previous", n > 1).clicked() {
                 action = Some(Action::Move(-1));
             }
@@ -1296,10 +1379,20 @@ fn carousel(
         });
         ui.add_space(2.0);
         ui.label(
-            crate::i18n::text("Click a side card, scroll over the carousel, or use the arrows and left/right keys. Selecting a card never loads it.")
-                .size(12.0)
-                .color(p.muted),
+            crate::i18n::text(if compact {
+                "Use the arrows or left/right keys. Selecting a card never loads it."
+            } else {
+                "Click a side card, scroll over the carousel, or use the arrows and left/right keys. Selecting a card never loads it."
+            })
+            .size(12.0)
+            .color(p.muted),
         );
+        if compact {
+            ui.add_space(4.0);
+            if widgets::button(ui, p, "Create New Profile", true).clicked() {
+                action = Some(Action::Create);
+            }
+        }
     });
 
     if app.saves_ui.create_selected || items.is_empty() {
@@ -1437,13 +1530,30 @@ fn draw_profile_card(
         return (response, None);
     }
     let painter = ui.painter().clone();
+    let hover = ui
+        .ctx()
+        .animate_bool(response.id.with("card-hover"), response.hovered() && !selected);
+    let focus_ring = response.has_focus();
     painter.rect_filled(rect, theme::CARD, p.surface);
+    if hover > 0.0 {
+        painter.rect_filled(
+            rect.shrink(1.0),
+            CornerRadius::same(theme::RADIUS_M - 1),
+            Color32::from_white_alpha((5.0 * hover) as u8),
+        );
+    }
     painter.rect_stroke(
         rect,
         theme::CARD,
         Stroke::new(
-            if selected { 1.6_f32 } else { 1.0_f32 },
-            if selected { p.accent } else { p.line },
+            if selected { 1.6_f32 } else { 1.0_f32 + hover * 0.4 },
+            if selected {
+                p.accent
+            } else if hover > 0.0 {
+                p.accent_hi.gamma_multiply(0.55 + 0.45 * hover)
+            } else {
+                p.line
+            },
         ),
         StrokeKind::Inside,
     );
@@ -1469,7 +1579,7 @@ fn draw_profile_card(
     if active_badge {
         draw_tag(
             &painter,
-            Pos2::new(art.left() + 12.0, art.top() + 12.0),
+            Pos2::new(art.left() + 12.0, art.bottom() - 31.0),
             p,
             "Active",
             Tone::Ok,
@@ -1477,7 +1587,7 @@ fn draw_profile_card(
     } else if crate::saves::is_empty_profile(&item.profile) {
         draw_tag(
             &painter,
-            Pos2::new(art.left() + 12.0, art.top() + 12.0),
+            Pos2::new(art.left() + 12.0, art.bottom() - 31.0),
             p,
             "Empty",
             Tone::Accent,
@@ -1485,7 +1595,7 @@ fn draw_profile_card(
     } else if item.meta.valid_slots == 0 {
         draw_tag(
             &painter,
-            Pos2::new(art.left() + 12.0, art.top() + 12.0),
+            Pos2::new(art.left() + 12.0, art.bottom() - 31.0),
             p,
             "Check save",
             Tone::Warn,
@@ -1591,36 +1701,93 @@ fn draw_profile_card(
     // click so pressing it does not merely select the profile.
     let button = Rect::from_center_size(
         Pos2::new(art.right() - 16.0, art.top() + 16.0),
-        Vec2::splat(26.0),
+        Vec2::splat(28.0),
     );
     let mut portrait_hit = ui.interact(
         button,
         ui.id().with(("portrait-button", item.profile.name.as_str())),
         Sense::click(),
     );
-    let hover = if portrait_hit.hovered() { 1.0 } else { 0.0 };
-    painter.rect_filled(
-        button,
-        CornerRadius::same(13),
-        Color32::from_black_alpha(if hover > 0.0 { 125 } else { 82 }),
+    let button_hover = ui.ctx().animate_bool(
+        portrait_hit.id.with("hover"),
+        portrait_hit.hovered() || portrait_hit.has_focus(),
     );
-    painter.rect_stroke(
-        button,
-        CornerRadius::same(13),
-        Stroke::new(1.0_f32, theme::alpha(Color32::WHITE, 105)),
-        StrokeKind::Inside,
+    painter.circle_filled(
+        button.center() + Vec2::new(0.0, 1.0),
+        14.0,
+        Color32::from_black_alpha(70),
     );
-    painter.text(
+    painter.circle_filled(
         button.center(),
-        Align2::CENTER_CENTER,
-        "✎",
-        theme::semibold(13.0),
-        theme::alpha(Color32::WHITE, 225),
+        14.0,
+        Color32::from_black_alpha(78 + (58.0 * button_hover) as u8),
     );
+    painter.circle_stroke(
+        button.center(),
+        14.0,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(110 + (65.0 * button_hover) as u8)),
+    );
+    draw_pencil(
+        &painter,
+        button.center(),
+        theme::alpha(Color32::WHITE, 235),
+    );
+    if portrait_hit.has_focus() {
+        painter.circle_stroke(
+            button.center(),
+            15.5,
+            Stroke::new(1.5_f32, p.electric),
+        );
+    }
+    portrait_hit.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Change Portrait")
+    });
     portrait_hit = portrait_hit
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(crate::i18n::tr("Change this profile's portrait"));
+        .on_hover_text(crate::i18n::tr("Change Portrait"));
+    if focus_ring {
+        painter.rect_stroke(
+            rect.shrink(1.5),
+            CornerRadius::same(theme::RADIUS_M - 2),
+            Stroke::new(1.5_f32, p.electric),
+            StrokeKind::Inside,
+        );
+    }
     (response.on_hover_cursor(egui::CursorIcon::PointingHand), Some(portrait_hit))
+}
+
+/// A pencil drawn from two quads and a nib triangle. The project has no icon
+/// font, and the old text glyph varied with whichever fallback font the player
+/// had installed; this stays crisp at the 14 px the overlay uses.
+fn draw_pencil(painter: &egui::Painter, center: Pos2, colour: Color32) {
+    let dir = Vec2::new(0.72, -0.69);
+    let perp = Vec2::new(-dir.y, dir.x);
+    let half = 1.9;
+    let body_start = center - dir * 2.0;
+    let body_end = center + dir * 5.0;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            body_start + perp * half,
+            body_end + perp * half,
+            body_end - perp * half,
+            body_start - perp * half,
+        ],
+        colour,
+        Stroke::NONE,
+    ));
+    let tip = body_start - dir * 3.0;
+    painter.add(egui::Shape::convex_polygon(
+        vec![body_start + perp * half, body_start - perp * half, tip],
+        colour,
+        Stroke::NONE,
+    ));
+    // The eraser band: a dark hairline so the silhouette reads as a pencil and
+    // not as a diagonal dash on a busy portrait.
+    let band = body_end - dir * 1.25;
+    painter.line_segment(
+        [band + perp * half, band - perp * half],
+        Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
+    );
 }
 
 fn draw_create_card(
@@ -1635,13 +1802,29 @@ fn draw_create_card(
         return response;
     }
     let painter = ui.painter();
+    let hover = ui
+        .ctx()
+        .animate_bool(response.id.with("create-hover"), response.hovered() && !selected);
     painter.rect_filled(rect, theme::CARD, p.panel_hi);
+    if hover > 0.0 {
+        painter.rect_filled(
+            rect.shrink(1.0),
+            CornerRadius::same(theme::RADIUS_M - 1),
+            Color32::from_white_alpha((6.0 * hover) as u8),
+        );
+    }
     painter.rect_stroke(
         rect,
         theme::CARD,
         Stroke::new(
             if selected { 1.6_f32 } else { 1.0_f32 },
-            if selected { p.accent } else { p.line_strong },
+            if selected {
+                p.accent
+            } else if hover > 0.0 {
+                p.accent_hi.gamma_multiply(0.5 + 0.5 * hover)
+            } else {
+                p.line_strong
+            },
         ),
         StrokeKind::Inside,
     );
@@ -1703,6 +1886,14 @@ fn draw_create_card(
             p.accent_hi,
         );
     }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.shrink(1.5),
+            CornerRadius::same(theme::RADIUS_M - 2),
+            Stroke::new(1.5_f32, p.electric),
+            StrokeKind::Inside,
+        );
+    }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1727,8 +1918,8 @@ fn draw_art(
         if crate::portraits::paint(&clipped, art, p, key) {
             clipped.line_segment(
                 [
-                    Pos2::new(art.left() + 18.0, art.bottom() - 26.0),
-                    Pos2::new(art.right() - 18.0, art.bottom() - 26.0),
+                    Pos2::new(art.left() + 18.0, art.bottom() - 1.0),
+                    Pos2::new(art.right() - 18.0, art.bottom() - 1.0),
                 ],
                 Stroke::new(1.0_f32, theme::alpha(p.accent_hi, 40)),
             );
@@ -1772,8 +1963,8 @@ fn draw_art(
     );
     clipped.line_segment(
         [
-            Pos2::new(art.left() + 18.0, art.bottom() - 26.0),
-            Pos2::new(art.right() - 18.0, art.bottom() - 26.0),
+            Pos2::new(art.left() + 18.0, art.bottom() - 1.0),
+            Pos2::new(art.right() - 18.0, art.bottom() - 1.0),
         ],
         Stroke::new(1.0_f32, theme::alpha(p.accent_hi, 36)),
     );
@@ -1804,86 +1995,106 @@ fn current_slots(
     message: &mut Option<(String, Tone)>,
     running: bool,
 ) {
-    widgets::section(ui, p, "Slots in the current save", |ui| {
-        // What the last recovery did, still on the page after the notification
-        // has gone: a stamped file fixed here must leave a trace beside the
-        // slots it was fixed for.
-        if let Some(note) = app.saves_ui.recovered.clone() {
-            widgets::status_line(ui, p, Tone::Ok, "Recovered a backup-named save", &note);
-            if widgets::button(ui, p, "Dismiss", true).clicked() {
-                app.saves_ui.recovered = None;
-            }
-            ui.add_space(6.0);
-        }
-        let account = crate::saves::account_dir(save_dir);
-        let slots = crate::saves::slots_with_sizes(save_dir);
-        let account_text = format!("The save the game reads is {}:", account.display());
-        ui.add(
-            egui::Label::new(
-                crate::i18n::text(account_text.clone())
-                    .size(12.5)
-                    .color(p.muted),
-            )
-            .truncate(),
+    let account = crate::saves::account_dir(save_dir);
+    let slots = crate::saves::slots_with_sizes(save_dir);
+    // A per-visit id resets the drawer each time navigation lands on Saves,
+    // without storing anything in the config: the default stays collapsed.
+    let drawer_id = format!("current-slots-{}", app.page_epoch);
+    let summary = if slots.is_empty() {
+        "No save yet".to_string()
+    } else {
+        format!(
+            "{} slot{} · {}",
+            slots.len(),
+            if slots.len() == 1 { "" } else { "s" },
+            megabytes(slots.iter().map(|s| s.2).sum())
         )
-        .on_hover_text(account_text);
-        ui.label(
-            crate::i18n::text(format!(
-                "{} slot{}, {} in total.",
-                slots.len(),
-                if slots.len() == 1 { "" } else { "s" },
-                megabytes(slots.iter().map(|s| s.2).sum())
-            ))
-            .size(12.5)
-            .color(p.muted),
-        );
-        if slots.is_empty() {
-            ui.label(
-                crate::i18n::text("No save yet. Play the game or import a save below.").color(p.muted),
-            );
-        }
-        egui::Grid::new("slots").num_columns(4).spacing([18.0, 6.0]).striped(true).show(ui, |ui| {
-            for (path, when, size) in &slots {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                ui.label(crate::i18n::text(&name).font(theme::mono(13.0)).color(p.ink));
-                ui.label(crate::i18n::text(format!("{}, {}", megabytes(*size), ago(*when))).color(p.muted));
-                ui.horizontal(|ui| {
-                    let open = app.saves_ui.editor.as_ref().is_some_and(|e| &e.slot.path == path);
-                    if widgets::button(ui, p, if open { "Editing" } else { "Edit" }, !open).clicked() {
-                        if let Err(e) = open_slot(app, path) {
-                            *message = Some((format!("{name}: {e}"), Tone::Bad));
-                        }
-                    }
-                    // A slot copied back out of Backups keeps the stamp, and
-                    // the game never opens it: offer the recovery Play does,
-                    // here, next to the file that needs it.
-                    if let Some(slot_name) = stamped_slot_of(path) {
-                        if widgets::button(ui, p, "Recover", !running)
-                            .on_hover_text(format!(
-                                "Copies this file to {slot_name}, the name the game opens; the original is left in place"
-                            ))
-                            .clicked()
-                        {
-                            *message = Some(recover_stamped(app, path, &name, &slot_name));
-                        }
-                    }
-                });
-                if widgets::button(ui, p, "Move to backups", !running)
-                    .on_hover_text(crate::i18n::tr("The game offers a new game in this slot again; the file is kept in the backups folder"))
-                    .clicked()
-                {
-                    *message = Some(match crate::saves::archive_slot(save_dir, path, &stamp()) {
-                        Ok(to) => {
-                            app.saves_ui.editor = None;
-                            (format!("Moved {name} to {}", to.display()), Tone::Ok)
-                        }
-                        Err(e) => (format!("Could not move {name}: {e}"), Tone::Bad),
-                    });
+    };
+    widgets::section_drawer(
+        ui,
+        p,
+        &drawer_id,
+        "Slots in the current save",
+        &summary,
+        false,
+        |ui| {
+            // What the last recovery did, still on the page after the notification
+            // has gone: a stamped file fixed here must leave a trace beside the
+            // slots it was fixed for.
+            if let Some(note) = app.saves_ui.recovered.clone() {
+                widgets::status_line(ui, p, Tone::Ok, "Recovered a backup-named save", &note);
+                if widgets::button(ui, p, "Dismiss", true).clicked() {
+                    app.saves_ui.recovered = None;
                 }
-                ui.end_row();
+                ui.add_space(6.0);
             }
+            let account_text = format!("The save the game reads is {}:", account.display());
+            ui.add(
+                egui::Label::new(
+                    crate::i18n::text(account_text.clone())
+                        .size(12.5)
+                        .color(p.muted),
+                )
+                .truncate(),
+            )
+            .on_hover_text(account_text);
+            ui.label(
+                crate::i18n::text(format!(
+                    "{} slot{}, {} in total.",
+                    slots.len(),
+                    if slots.len() == 1 { "" } else { "s" },
+                    megabytes(slots.iter().map(|s| s.2).sum())
+                ))
+                .size(12.5)
+                .color(p.muted),
+            );
+            if slots.is_empty() {
+                ui.label(
+                    crate::i18n::text("No save yet. Play the game or import a save below.").color(p.muted),
+                );
+            }
+            egui::Grid::new("slots").num_columns(4).spacing([18.0, 6.0]).striped(true).show(ui, |ui| {
+                for (path, when, size) in &slots {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    ui.label(crate::i18n::text(&name).font(theme::mono(13.0)).color(p.ink));
+                    ui.label(crate::i18n::text(format!("{}, {}", megabytes(*size), ago(*when))).color(p.muted));
+                    ui.horizontal(|ui| {
+                        let open = app.saves_ui.editor.as_ref().is_some_and(|e| &e.slot.path == path);
+                        if widgets::button(ui, p, if open { "Editing" } else { "Edit" }, !open).clicked() {
+                            if let Err(e) = open_slot(app, path) {
+                                *message = Some((format!("{name}: {e}"), Tone::Bad));
+                            }
+                        }
+                        // A slot copied back out of Backups keeps the stamp, and
+                        // the game never opens it: offer the recovery Play does,
+                        // here, next to the file that needs it.
+                        if let Some(slot_name) = stamped_slot_of(path) {
+                            if widgets::button(ui, p, "Recover", !running)
+                                .on_hover_text(format!(
+                                    "Copies this file to {slot_name}, the name the game opens; the original is left in place"
+                                ))
+                                .clicked()
+                            {
+                                *message = Some(recover_stamped(app, path, &name, &slot_name));
+                            }
+                        }
+                    });
+                    if widgets::button(ui, p, "Move to backups", !running)
+                        .on_hover_text(crate::i18n::tr("The game offers a new game in this slot again; the file is kept in the backups folder"))
+                        .clicked()
+                    {
+                        *message = Some(match crate::saves::archive_slot(save_dir, path, &stamp()) {
+                            Ok(to) => {
+                                app.saves_ui.editor = None;
+                                (format!("Moved {name} to {}", to.display()), Tone::Ok)
+                            }
+                            Err(e) => (format!("Could not move {name}: {e}"), Tone::Bad),
+                        });
+                    }
+                    ui.end_row();
+                }
+            });
         });
-    });
 }
 
 fn create_dialog(
@@ -3252,6 +3463,39 @@ fn class_picker(
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn carousel_rows_fit_the_width_they_were_given() {
+        for width in [320.0, 480.0, 779.0, 780.0, 800.0, 900.0, 1000.0, 1320.0] {
+            let layout = carousel_layout(width, 12.0);
+            assert!(
+                layout.row_width(true) <= width + 0.01,
+                "{width}px row is {}px",
+                layout.row_width(true)
+            );
+            assert!(layout.center_w <= width);
+            if !layout.compact {
+                assert!(layout.side_w >= 84.0, "{width}px side card is {}", layout.side_w);
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_layouts_keep_one_readable_card() {
+        let narrow = carousel_layout(420.0, 12.0);
+        assert!(narrow.compact);
+        assert_eq!(narrow.center_w, 380.0);
+        assert_eq!(narrow.side_w, 0.0);
+        let normal = carousel_layout(900.0, 12.0);
+        assert!(!normal.compact);
+        assert_eq!(normal.center_h, 352.0);
+        assert_eq!(normal.side_h, 258.0);
+    }
 }
 
 /// A searchable choice of item, by the id names in the player's game data.

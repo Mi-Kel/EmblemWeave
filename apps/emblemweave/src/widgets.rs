@@ -147,9 +147,20 @@ pub fn section_drawer(
         // the drawer, which matters on a handheld where a thumb is the pointer.
         let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.clicked() {
+        // A raw clickable allocation is focusable but does not activate itself
+        // from the keyboard. Treat Enter and Space as the button it presents
+        // itself as, and consume the key so the page does not scroll instead.
+        let keyboard = response.has_focus()
+            && ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+            });
+        if response.clicked() || keyboard {
             open = !open;
         }
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title.clone())
+        });
         if ui.is_rect_visible(rect) {
             let hover = ui.ctx().animate_bool(response.id.with("hover"), response.hovered());
             if hover > 0.0 {

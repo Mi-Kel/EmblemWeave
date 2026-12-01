@@ -1317,6 +1317,28 @@ fn path_too_long(text: &str) -> bool {
     lower.contains("path too long") || lower.contains("filename or extension is too long")
 }
 
+/// The Ninja task line that was running when a bare `path too long` stopped it.
+/// Ninja does not put the path in that message, so the last progress or FAILED
+/// line is the only place that names the object, depfile or PCH it refused. This
+/// is what makes the graphics PCH in issue #128 identifiable from the report.
+fn last_build_target(lines: &[String]) -> Option<String> {
+    lines.iter().rev().find_map(|l| {
+        let t = l.trim();
+        let target = if t.starts_with("FAILED:") {
+            true
+        } else if let Some(rest) = t.strip_prefix('[') {
+            let end = rest.find(']')?;
+            let rest = rest[end + 1..].trim();
+            rest.contains("Building ")
+                || rest.contains("Linking ")
+                || rest.contains("Generating ")
+        } else {
+            false
+        };
+        target.then(|| t.to_string())
+    })
+}
+
 fn reason_from(lines: &[String]) -> String {
     match lines.iter().find(|l| error_line(l)) {
         Some(err) => err.clone(),
@@ -1340,7 +1362,10 @@ pub fn first_error_block(text: &str) -> Option<String> {
     let mut block = vec![head];
     for l in lines.take(6) {
         // Stop at the next progress line: the error's own text never starts with `--`.
-        if l.trim_start().starts_with("--") {
+        // Ninja's final summary is not part of the diagnostic either.
+        if l.trim_start().starts_with("--")
+            || l.trim_start().starts_with("ninja: build stopped")
+        {
             break;
         }
         if !l.trim().is_empty() && block.len() < 7 {
@@ -1371,6 +1396,9 @@ pub fn verify_log_text(text: &str) -> String {
         .filter(|l| !l.trim().is_empty())
         .map(|l| l.to_string())
         .collect();
+    if let Some(target) = last_build_target(&all) {
+        out.push_str(&format!("\nlast target: {target}\n"));
+    }
     if !all.is_empty() {
         out.push_str(&format!("\nlast line: {}\n", all[all.len() - 1].trim()));
     }
@@ -1750,7 +1778,9 @@ fn run_env(
             .and_then(|b| b.clone())
             .unwrap_or_default()
             .into_iter()
-            .filter(|l| !l.trim().is_empty())
+            .filter(|l| {
+                !l.trim().is_empty() && !l.trim_start().starts_with("ninja: build stopped")
+            })
             .collect();
         if said.is_empty() {
             // Nothing at all was printed. A script that security software or a
@@ -1774,14 +1804,18 @@ fn run_env(
         } else if path_too_long(&said) || path_too_long(&block.join(" ")) {
             // Ninja prints this without an `error:` prefix, and its next line is
             // only "build stopped: subcommand failed", so name the refused path
-            // and the remedy instead of showing the summary.
+            // and the remedy instead of showing the summary. The target line
+            // before it says which object CMake was compiling when it happened.
             let detail = if block.is_empty() {
                 said
             } else {
                 block.join(" | ")
             };
+            let at = last_build_target(&lines)
+                .map(|t| format!("\n\nThe failure was while building:\n{t}"))
+                .unwrap_or_default();
             Err(format!(
-                "`{command}` failed ({status}): {detail}\n\nWindows refused a path the build wrote as too long. This \
+                "`{command}` failed ({status}): {detail}{at}\n\nWindows refused a path the build wrote as too long. This \
                  happens when the checkout is deep (for example under a nested OneDrive or Desktop folder) or when the \
                  build folder is deeper still. EmblemWeave normally builds through a short temporary junction; if this \
                  came from a manual build, move the folder closer to the drive root (for example C:\\EmblemWeave), then \
@@ -7566,7 +7600,42 @@ mod tests {
         assert_eq!(said, "path too long");
         assert!(super::path_too_long(&said), "{said}");
         let block = super::first_error_block(&lines.join("\n")).unwrap();
-        assert!(block.contains("path too long"), "{block}");
+        assert_eq!(block, "path too long");
+        assert_eq!(
+            super::last_build_target(&lines).as_deref(),
+            Some("[340/620] Building C object _deps/sdl3-build/CMakeFiles/SDL3-static.dir/src/render/vulkan/SDL_render_vulkan.c.obj")
+        );
+    }
+
+    #[test]
+    fn issue_128s_graphics_pch_failure_names_the_target() {
+        let lines: Vec<String> = [
+            "[15/489] Building CXX object runtime\\CMakeFiles\\nxrt_gfx.dir\\cmake_pch.cxx.obj",
+            "path too long",
+            "ninja: build stopped: subcommand failed.",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(reason_from(&lines), "path too long");
+        assert_eq!(
+            super::last_build_target(&lines).as_deref(),
+            Some(
+                "[15/489] Building CXX object runtime\\CMakeFiles\\nxrt_gfx.dir\\cmake_pch.cxx.obj"
+            )
+        );
+        let block = super::first_error_block(&lines.join("\n"))
+            .expect("the bare path failure is the error");
+        assert_eq!(block, "path too long");
+        let report = super::verify_log_text(&lines.join("\n"));
+        assert!(report.contains("first error:\npath too long"), "{report}");
+        assert!(
+            report.contains(
+                "last target: [15/489] Building CXX object runtime\\CMakeFiles\\nxrt_gfx.dir\\cmake_pch.cxx.obj"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("short temporary junction"), "{report}");
     }
 
     #[test]

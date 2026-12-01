@@ -8650,7 +8650,17 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let exe = write_exe(dir.path(), &image);
         let problem = launch_problem(&exe).expect("a damaged image is refused");
         assert!(
-            problem.contains("cannot start") && problem.contains("Build the game"),
+            problem.contains("cannot start"),
+            "{problem}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            problem.contains("reinstall the release or rebuild it"),
+            "{problem}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            problem.contains("Build the game"),
             "{problem}"
         );
         assert!(

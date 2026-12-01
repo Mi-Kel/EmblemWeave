@@ -1549,11 +1549,10 @@ impl eframe::App for App {
         // A launch that drew nothing says so here, while the window is still
         // on screen and the player can act on it.
         while let Some((said, good)) = crate::engine::take_play_alert() {
-            let first_frame = good && said.contains("first frame");
             self.notify(said, if good { Tone::Ok } else { Tone::Bad });
-            if first_frame {
-                self.config.record_graphics_success();
-            }
+        }
+        if crate::engine::take_first_frame_success() {
+            self.config.record_graphics_success();
         }
         while let Some(notice) = crate::crash_report::take_notice() {
             // The watcher only queued this after the file was written (or after the

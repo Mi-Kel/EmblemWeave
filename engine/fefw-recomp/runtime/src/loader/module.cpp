@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include "elf.h"
+#include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -522,8 +523,18 @@ void LoaderAccess::protect(Module& m) {
 // ---- public API --------------------------------------------------------------------------------------------------------
 
 Module* module_load_memory(const void* data, size_t size, const LoadOptions& opt, std::string* err) {
-    std::lock_guard<std::recursive_mutex> lk(g_lock);
-    return LoaderAccess::create_and_map(static_cast<const uint8_t*>(data), size, opt, err);
+    Module* m = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_lock);
+        m = LoaderAccess::create_and_map(static_cast<const uint8_t*>(data), size, opt, err);
+    }
+    if (m) {
+        char text[160];
+        std::snprintf(text, sizeof text, "mapped %s at 0x%llx (0x%llx bytes)", m->name().c_str(),
+                      static_cast<unsigned long long>(m->base()), static_cast<unsigned long long>(m->size()));
+        diag_note_event("loader", text);
+    }
+    return m;
 }
 
 Module* module_load_file(const char* path, const LoadOptions& opt_in, std::string* err) {

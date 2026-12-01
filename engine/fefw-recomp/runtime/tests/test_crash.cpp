@@ -21,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 NXTEST_GROUP(crash)
 
@@ -131,7 +132,9 @@ static std::string run_guest_fault(int mode) {
 
 NXTEST(write_fault_report_fields) {
     nxrt::diag_clear_recent_files();
+    nxrt::diag_clear_events();
     nxrt::diag_note_file("open", "romfs:/test/a.pak");
+    nxrt::diag_note_event("test", "breadcrumb-alpha");
     const std::string rep = run_guest_fault(0);
     CHECK_MSG(has(rep, "HOST EXCEPTION 0xC0000005"), "access violation header missing");
     CHECK_MSG(has(rep, "writing address 0x0"), "writing address line missing");
@@ -144,6 +147,9 @@ NXTEST(write_fault_report_fields) {
     CHECK_MSG(has(rep, "lr=0x7100000aaa <- 0x7100000111 <- 0x7100000222 <- 0x7100000333"), "guest frame chain wrong");
     CHECK_MSG(has(rep, "(crash_test_fake_guest_fn+0x"), "host frame not symbolised from the map");
     CHECK_MSG(has(rep, "guest call stack (innermost first): f_7100001000"), "guest call stack did not map the fault");
+    CHECK_MSG(has(rep, "runtime session: "), "runtime session missing from the report");
+    CHECK_MSG(has(rep, "recent runtime events (oldest first):"), "runtime event section missing");
+    CHECK_MSG(has(rep, "test] breadcrumb-alpha"), "noted event missing from the report");
     CHECK_MSG(has(rep, "romfs:/test/a.pak"), "noted file missing from the report");
 }
 
@@ -156,8 +162,9 @@ NXTEST(read_fault_says_reading) {
 
 NXTEST(all_sections_present_and_small) {
     const std::string rep = run_guest_fault(0);
-    const char* sections[] = {"HOST EXCEPTION", "last guest function entered", "guest registers", "guest frame chain",
-                              "host call stack", "guest call stack", "threads:", "last files opened"};
+    const char* sections[] = {"HOST EXCEPTION", "runtime session:", "last guest function entered", "guest registers",
+                              "guest frame chain", "host call stack", "guest call stack", "threads:",
+                              "recent runtime events", "last files opened"};
     for (const char* s : sections) CHECK_MSG(has(rep, s), std::string("section missing: ") + s);
     CHECK_MSG(rep.size() < 64 * 1024, "report is 64 KiB or larger");
 }
@@ -235,6 +242,22 @@ NXTEST(recent_files_keep_last_32) {
     CHECK_MSG(!has(rep, "n00.pak"), "oldest file still listed");
     CHECK_MSG(rep.find("n08.pak") < rep.find("n39.pak"), "files not oldest first");
     nxrt::diag_clear_recent_files();
+}
+
+NXTEST(recent_events_keep_last_32) {
+    nxrt::diag_clear_events();
+    char text[48];
+    for (int i = 0; i < 40; ++i) {
+        std::snprintf(text, sizeof text, "event-%02d", i);
+        nxrt::diag_note_event("test", text);
+    }
+    const std::vector<std::string> events = nxrt::diag_recent_events();
+    REQUIRE(events.size() == 32);
+    CHECK_MSG(has(events.front(), "event-08"), "oldest retained event is not event-08");
+    CHECK_MSG(has(events.back(), "event-39"), "newest event is not event-39");
+    CHECK(has(events.front(), "test]"));
+    CHECK(std::string(nxrt::diag_session_id()).size() == 16);
+    nxrt::diag_clear_events();
 }
 
 NXTEST(install_is_idempotent_and_uninstall_restores) {

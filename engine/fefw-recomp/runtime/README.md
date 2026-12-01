@@ -9,7 +9,7 @@ nxrt is the game-independent OS and HLE runtime that the recompiled game runs on
 | `include/nxrt` | 25 public headers: abi, config, diag, dispatch, eh, hipc, hooks, ipc, kernel, log, memguard, memory, module, nxmodule, runtime, svc, symbols, sync, and for the graphics shell frame_limiter, gfx, input, nvn, overlay, platform, scene |
 | `src/core` | Bring-up (runtime.cpp), generated-code ABI glue (abi_glue.cpp), lifted-module registry and import resolution (nxmodule.cpp), site hooks (hooks.cpp), indirect dispatch and HLE thunks (dispatch.cpp), ABI version string (build_info.cpp) |
 | `src/eh` | C++ exceptions: unwinder (unwind.cpp), Itanium typeinfo matching (typeinfo.cpp), `nx_catch_call` (catch_call.cpp), `_Unwind_*` handlers (handlers.cpp) |
-| `src/diag` | Config file and environment lookup (config.cpp), leveled log (log.cpp), crash report (crash.cpp), host stack walk (stackwalk.cpp), linker-map symbols (symbols.cpp), freeze watchdog (watchdog.cpp), memory guard (memguard.cpp), thread registry and recent files (registry.cpp) |
+| `src/diag` | Config file and environment lookup (config.cpp), leveled log with bounded rotation (log.cpp), crash report (crash.cpp), host stack walk (stackwalk.cpp), linker-map symbols (symbols.cpp), freeze watchdog (watchdog.cpp), memory guard (memguard.cpp), diagnostic session and breadcrumb ring (context.cpp), thread registry and recent files (registry.cpp) |
 | `src/ipc` | HIPC wire format (hipc.cpp), service registry, sessions, domains and routing (ipc.cpp), `sm:` service manager (sm.cpp), stub services (stub.cpp) |
 | `src/kernel` | Handle table (handles.cpp), SVC dispatcher (svc.cpp) and its groups: info (svc_info.cpp), IPC (svc_ipc.cpp), memory (svc_memory.cpp), thread and sync (svc_thread.cpp), names (svc_names.inc); kernel sync semantics (kernel_sync.cpp), guest threads (thread.cpp), console core model (sched.cpp), system tick (time.cpp) |
 | `src/loader` | ELF64 AArch64 structures (elf.h), module loader and linker (module.cpp), NSO loader with LZ4 (nso.cpp) |
@@ -41,11 +41,13 @@ Output goes to `build\<config in lower case>`, so Release builds to `build\relea
 
 The ABI header `nxrecomp/ctx.h` comes from the recompiler (S1). CMake looks for it in `..\recomp\include` relative to the checkout (`NXRT_RECOMP_INCLUDE`, see `CMakeLists.txt`). `include/nxrt/abi.h` asserts `NXRECOMP_ABI_VERSION == 3`. A git worktree does not contain `..\recomp`, so it has to be configured once by hand with `-DNXRT_RECOMP_INCLUDE=<path of the recomp checkout>/include`. The CMake cache keeps the value for later `build.ps1` runs.
 
-Test groups: `crash`, `eh`, `eh_abi3`, `eh_typeinfo`, `hipc`, `hooks`, `ipc`, `kernel_sync`, `kernel_threads`, `loader`, `log_config`, `memguard`, `memory`, `nxmodule`, `runtime_e2e`, `smoke`, `svc_info`, `svc_memory`, `svc_names`, `symbols`, `sync`, `watchdog`. Beside them, 25 CTest entries `lift_*` run lifted programs (see Lifted-code tests). CMake reads the `NXTEST_GROUP` line of each test source and creates one CTest entry per group, with a 120 s timeout. To run one group directly, use `build\release\nxrt_tests.exe <group>`. `nxrt_tests.exe --list` prints the groups, `--all` runs everything and `--child <name>` runs a child-process mode (for example `crash_av`, `crash_trap`, `crash_stackoverflow`). The graphics shell has its own 8 groups in `nxrt_gfx_tests` (see docs/S4b.md).
+Test groups: 84 in the current build (`nxrt_tests.exe --list` prints the exact set; it includes `crash`, `diag_memory`, `eh`, `hipc`, `hooks`, `ipc`, `kernel_sync`, `kernel_threads`, `loader`, `log_config`, `memguard`, `memory`, `mod_api`, `runtime_e2e`, `runtime_lifecycle`, `smoke`, `soak`, the `svc_*` service groups and `watchdog`). Beside them, 25 CTest entries `lift_*` run lifted programs (see Lifted-code tests). CMake reads the `NXTEST_GROUP` line of each test source and creates one CTest entry per group, with a 120 s timeout. To run one group directly, use `build\release\nxrt_tests.exe <group>`. `nxrt_tests.exe --list` prints the groups, `--all` runs everything and `--child <name>` runs a child-process mode (for example `crash_av`, `crash_trap`, `crash_stackoverflow`). The graphics shell has its own 8 groups in `nxrt_gfx_tests` (see docs/S4b.md).
 
-Snapshot on 2026-10-21 (clean Release build): CTest reported 46 of 46 entries passed (a busy machine can push the older timing tests `kernel_sync` and `kernel_threads` over their limits; rerun them alone). `build\release\nxrt_tests.exe --all` printed:
+Snapshot on 2026-12-01 (`build_v6_clang`, Release, 84 groups): `nxrt_tests.exe --all` printed:
 
-    SUMMARY --all: 314 passed, 0 failed, 0 skipped (of 314)
+    SUMMARY --all: 1026 passed, 0 failed, 29 skipped (of 1055)
+
+The 29 skipped cases need a facility this machine or build does not provide (for example a specific device, media fixture or child mode). CTest was not rerun for this snapshot; the binary's own `--all` run is the result above. A busy machine can push the older timing groups `kernel_sync` and `kernel_threads` over their limits; rerun those alone.
 
 ### Lifted-code tests
 
@@ -64,7 +66,7 @@ Fixtures: `tests\data\fixture_aarch64.elf` is a synthetic AArch64 PIE built from
 - Kernel (`kernel.h`, `sched.cpp`, `thread.cpp`): handle table, one Win32 thread per guest thread. The console core model maps the three application cores onto host processors and the HOS priorities onto six Windows priority bands. The system tick is 19.2 MHz.
 - Sync (`sync.h`): nn::os-style mutexes, condition variables, events and semaphores are keyed by guest address in a host-side table. The guest layout is never read or written.
 - IPC (`ipc.h`, `hipc.h`): HIPC messages are parsed from the thread's command buffer and routed by session to a service or a domain object. `sm:` is the service manager. The services a game needs to boot and run are implemented in `src/services` (see `docs/S3c.md`); any service or command that is not implemented logs each call and answers with `kStubService` (0x0BCBD5).
-- Diagnostics (`diag.h`, `symbols.h`): a crash handler writes the `HOST EXCEPTION` report. A freeze watchdog dumps host and guest thread state when `diag_frame_tick()` stops advancing. A memory guard compares the private commit with a limit. A ring keeps recent file accesses. Host frames are named from the linker map next to the exe.
+- Diagnostics (`diag.h`, `symbols.h`): a crash handler writes the `HOST EXCEPTION` report; the crash report, freeze watchdog dump, memory-limit report, memory snapshot and fatal-service report carry the process session id and the last 32 runtime breadcrumbs. A freeze watchdog dumps host and guest thread state when `diag_frame_tick()` stops advancing. A memory guard compares the private commit with a limit. A ring keeps recent file accesses. Host frames are named from the linker map next to the exe. Logs are bounded by `[log] max_mb` and keep `[log] backups` numbered files (docs/CONFIG.md).
 
 Address space (`include/nxrt/memory.h`):
 
@@ -177,8 +179,12 @@ External specifications used as references:
 
 ## Status and gaps
 
-- No real service behaviour: services are stubs, by design.
-- Audio is out of scope of this library. Graphics, platform input and the NVN front end are the graphics shell (`nxrt_gfx`, docs/S4b.md): the NVN entry points are logging stubs until `nvn::install_backend()` (include/nxrt/nvn_backend.h) registers the real ones: 524 of 534 are implemented (docs/S4d.md, docs/S4e.md); game input mapping is not part of it.
-- Kernel objects for guest-side servers (CreatePort, ReplyAndReceive) are not implemented and are logged as unknown SVCs.
+- This runtime is the shipping execution path for Fortune's Weave on Windows x64. A real game session remains the acceptance test: the unit, integration and soak suites below do not by themselves prove game compatibility.
+- The service library implements the groups the game uses: account, applet, audio, filesystem and RomFS, HID, fatal/LM, miscellaneous, network, shared fonts, power, settings, time and timezone, VI/NV. A service or command that is not implemented is logged and answers `kStubService` (0x0BCBD5); the command tables are in docs/S3c_commands.md.
+- Audio is implemented in two layers: `src/services/audren` is the audio renderer, and `src/services/audio_out.cpp` with the `audio_*` sinks delivers its output (XAudio2 on Windows, paced and WAV sinks for tests and headless runs). Audio diagnostics include queue depth, underruns and dropped frames.
+- Graphics is the NVN front end plus the NVN-on-Vulkan backend in `src/gfx/nvn` (device, pools, textures, shaders, command buffers, present), with a persistent shader cache and pipeline cache. Without `nvn::install_backend()` the entry points remain logging stubs; Play installs the backend. Game input mapping is separate, in `src/gfx/play` and `src/services/hid.cpp`.
+- Native execution is Windows x64 only. The Linux launcher runs this Windows engine through Proton; there is no native Linux build of this runtime, and results must not be reported as native Linux.
+- Kernel objects for guest-side servers (`CreatePort`, `ReplyAndReceive`) are not implemented and are logged as unknown SVCs.
 - C++ exceptions: `_Unwind_ForcedUnwind` and `_Unwind_Backtrace` are not supported; the `__cxa_exception` layout, the typeinfo vtable symbols and the place of libunwind in the game are assumptions until the dump exists (docs/S3b.md, Gaps).
 - A lifted module's ABI version is passed by the caller because `NxModule` carries none (lifter note in docs/S3b.md).
+- Crash reports are text (exception, registers, host and guest stacks, modules, session and breadcrumbs); the runtime does not write a minidump. A crash that damages the heap can still prevent the report from being written.

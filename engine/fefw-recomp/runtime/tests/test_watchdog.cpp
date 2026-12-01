@@ -173,6 +173,7 @@ NXTEST(fires_once_on_freeze) {
     opt.report_path = rep.c_str();
     opt.on_fire = capture_fire;
     opt.user = &cap;
+    nxrt::diag_note_event("test", "watchdog-breadcrumb");
     nxrt::watchdog_start(opt);
     CHECK(nxrt::watchdog_running());
     CHECK(wait_for([&] { return cap.calls.load() >= 1; }, 6000));
@@ -191,6 +192,9 @@ NXTEST(fires_once_on_freeze) {
     CHECK_MSG(has(text, "worker-b"), "worker-b missing from the dump");
     CHECK_MSG(has(text, "lr=00000000aaaa0001"), "guest lr missing from the dump");
     CHECK_MSG(has(text, "#0"), "no host frame lines in the dump");
+    CHECK_MSG(has(text, "runtime session: "), "runtime session missing from the dump");
+    CHECK_MSG(has(text, "recent runtime events"), "recent-event section missing");
+    CHECK_MSG(has(text, "test] watchdog-breadcrumb"), "breadcrumb missing from the dump");
     CHECK_MSG(has(text, "last files opened"), "recent-files section missing");
     CHECK_MSG(file_exists(rep), "report file not written");
     CHECK_MSG(read_file(rep) == text, "report file differs from the on_fire text");

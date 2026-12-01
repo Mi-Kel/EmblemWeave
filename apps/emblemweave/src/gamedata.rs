@@ -886,6 +886,395 @@ fn exefs_copy_matches(dir: &Path, files: &[(String, u64, [u8; 32])]) -> bool {
     })
 }
 
+// ---- repairing a launcher-made ExeFS copy -------------------------------------
+
+/// The work folders whose `exefs/` the launcher writes itself. A folder the
+/// player extracted is theirs and never matches [`work_copy_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkCopyKind {
+    Nup,
+    Nx,
+    Nsp,
+    Xci,
+}
+
+impl WorkCopyKind {
+    fn from_folder(name: &str) -> Option<Self> {
+        match name {
+            "nup" => Some(WorkCopyKind::Nup),
+            "nx" => Some(WorkCopyKind::Nx),
+            "nsp" => Some(WorkCopyKind::Nsp),
+            "xci" => Some(WorkCopyKind::Xci),
+            _ => None,
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            WorkCopyKind::Nup => ".nup",
+            WorkCopyKind::Nx => ".nx",
+            WorkCopyKind::Nsp => ".nsp",
+            WorkCopyKind::Xci => ".xci",
+        }
+    }
+}
+
+/// A launcher-owned ExeFS copy: `<work>/<kind>/<name>/exefs`. A repair replaces
+/// only `exefs`; `dlc/` and `romfs/` beside it stay as they are.
+#[derive(Debug, Clone)]
+struct WorkCopy {
+    kind: WorkCopyKind,
+    entry: PathBuf,
+    exefs: PathBuf,
+}
+
+impl WorkCopy {
+    fn name(&self) -> String {
+        self.entry
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// Recognise `exefs` as `<work>/<kind>/<name>/exefs`. Both paths are
+/// canonicalised, so a drive-letter or case difference cannot hide a copy the
+/// launcher made; a folder outside `work` never matches, which keeps the
+/// player's own dump out of every repair.
+fn work_copy_in(work: &Path, exefs: &Path) -> Option<WorkCopy> {
+    let work = std::fs::canonicalize(work).ok()?;
+    // The folder can be missing in one narrow case: a repair that was killed
+    // between renaming the old copy aside and moving the new one in. Recognise
+    // the path from its parent then, so the next build finishes the repair
+    // instead of asking for the folder to be deleted by hand.
+    let exefs = std::fs::canonicalize(exefs).ok().or_else(|| {
+        let parent = std::fs::canonicalize(exefs.parent()?).ok()?;
+        Some(parent.join(exefs.file_name()?))
+    })?;
+    let rel = exefs.strip_prefix(&work).ok()?;
+    let parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
+    if parts.len() != 3 || parts[2].to_str()? != "exefs" {
+        return None;
+    }
+    let kind = WorkCopyKind::from_folder(parts[0].to_str()?)?;
+    if parts[1].to_str()?.is_empty() {
+        return None;
+    }
+    Some(WorkCopy {
+        kind,
+        entry: work.join(parts[0]).join(parts[1]),
+        exefs,
+    })
+}
+
+/// One ExeFS file as it is addressed inside its package.
+#[derive(Debug, Clone)]
+enum SourceEntry {
+    Nup(u32),
+    Nx(u32),
+    Extent(ew_format::nsp::Extent),
+}
+
+/// The package a launcher-made copy came from, opened read-only. `.nup` and
+/// `.nx` reads verify the package's own hashes or block checksums; a range read
+/// is the package's plaintext.
+struct Source {
+    path: PathBuf,
+    /// `<title>-v<version>` for a `.nup`/`.nx`, `<title>-<size>` for an
+    /// `.nsp`/`.xci`, matching the work-folder name the launcher gave the copy.
+    identity: String,
+    backing: SourceBacking,
+    entries: Vec<(String, SourceEntry)>,
+}
+
+enum SourceBacking {
+    Nup(ew_format::nup::Nup),
+    Nx(ew_format::nx::Nx),
+    Container(std::fs::File),
+}
+
+impl Source {
+    fn open(kind: WorkCopyKind, path: &Path) -> Result<Source, String> {
+        match kind {
+            WorkCopyKind::Nup => {
+                let nup = ew_format::nup::Nup::open(path)
+                    .map_err(|e| format!("reading {} as a .nup: {e:#}", path.display()))?;
+                let pkg = nup
+                    .program_package()
+                    .ok_or_else(|| format!("{} holds no base game or update", path.display()))?
+                    .clone();
+                let identity = format!("{:016X}-v{}", pkg.title_id, pkg.version);
+                let entries = nup
+                    .walk(pkg.exefs)
+                    .into_iter()
+                    .map(|(name, i)| (name, SourceEntry::Nup(i)))
+                    .collect();
+                Ok(Source {
+                    path: path.to_path_buf(),
+                    identity,
+                    backing: SourceBacking::Nup(nup),
+                    entries,
+                })
+            }
+            WorkCopyKind::Nx => {
+                let nx = ew_format::nx::Nx::open(path)
+                    .map_err(|e| format!("reading {} as an .nx: {e:#}", path.display()))?;
+                let app = known_program_id()
+                    .and_then(|id| nx.application(id))
+                    .or_else(|| (nx.applications().len() == 1).then_some(0))
+                    .ok_or_else(|| format!("{} holds no application for this game", path.display()))?;
+                let snapshot = nx
+                    .current(app)
+                    .ok_or_else(|| format!("{} holds no snapshot for this game", path.display()))?;
+                let identity = format!(
+                    "{:016X}-v{}",
+                    nx.applications()[app].id,
+                    nx.snapshots()[snapshot].version
+                );
+                let entries = nx
+                    .tree(snapshot)
+                    .map_err(|e| format!("reading {}: {e:#}", path.display()))?
+                    .into_iter()
+                    .filter_map(|(rel, id, _size)| {
+                        let name = rel.strip_prefix("exefs/")?;
+                        (!name.is_empty() && !name.contains('/'))
+                            .then(|| (name.to_string(), SourceEntry::Nx(id)))
+                    })
+                    .collect();
+                Ok(Source {
+                    path: path.to_path_buf(),
+                    identity,
+                    backing: SourceBacking::Nx(nx),
+                    entries,
+                })
+            }
+            WorkCopyKind::Nsp | WorkCopyKind::Xci => {
+                let (title_id, extents, size, file) = if kind == WorkCopyKind::Nsp {
+                    let nsp = ew_format::nsp::Nsp::open(path)
+                        .map_err(|e| format!("reading {} as a .nsp: {e:#}", path.display()))?;
+                    let program = nsp
+                        .program()
+                        .map_err(|e| format!("reading {}: {e:#}", path.display()))?;
+                    let mut file = std::fs::File::open(path)
+                        .map_err(|e| format!("opening {}: {e}", path.display()))?;
+                    let extents = program
+                        .exefs(&mut file)
+                        .map_err(|e| format!("reading the ExeFS of {}: {e:#}", path.display()))?;
+                    (program.title_id, extents, nsp.size, file)
+                } else {
+                    let xci = ew_format::xci::Xci::open(path)
+                        .map_err(|e| format!("reading {} as an .xci: {e:#}", path.display()))?;
+                    let program = xci
+                        .program()
+                        .map_err(|e| format!("reading {}: {e:#}", path.display()))?;
+                    let mut file = std::fs::File::open(path)
+                        .map_err(|e| format!("opening {}: {e}", path.display()))?;
+                    let extents = program
+                        .exefs(&mut file)
+                        .map_err(|e| format!("reading the ExeFS of {}: {e:#}", path.display()))?;
+                    (program.title_id, extents, xci.size, file)
+                };
+                let identity = format!("{title_id:016X}-{size}");
+                let entries = extents
+                    .into_iter()
+                    .map(|e| (e.path.clone(), SourceEntry::Extent(e)))
+                    .collect();
+                Ok(Source {
+                    path: path.to_path_buf(),
+                    identity,
+                    backing: SourceBacking::Container(file),
+                    entries,
+                })
+            }
+        }
+    }
+
+    fn read(&self, entry: &SourceEntry) -> Result<Vec<u8>, String> {
+        match (&self.backing, entry) {
+            (SourceBacking::Nup(nup), SourceEntry::Nup(i)) => nup
+                .read(*i)
+                .map_err(|e| format!("reading {}: {e:#}", self.path.display())),
+            (SourceBacking::Nx(nx), SourceEntry::Nx(i)) => nx
+                .read(*i)
+                .map_err(|e| format!("reading {}: {e:#}", self.path.display())),
+            (SourceBacking::Container(file), SourceEntry::Extent(e)) => read_range(file, e),
+            _ => Err("the package's ExeFS entries do not match its kind".to_string()),
+        }
+    }
+
+    /// Whether `dir` holds exactly the bytes this source holds.
+    fn matches(&self, dir: &Path) -> bool {
+        !self.entries.is_empty()
+            && self.entries.iter().all(|(name, entry)| {
+                let Some(path) = safe_relative(dir, name) else {
+                    return false;
+                };
+                let Ok(on_disk) = std::fs::read(path) else {
+                    return false;
+                };
+                self.read(entry).is_ok_and(|want| on_disk == want)
+            })
+    }
+
+    /// Write every module into a staging folder, verify it against the package,
+    /// then put it in place. The old copy is moved aside rather than deleted
+    /// first, and is put back if the swap fails.
+    fn restore(&self, copy: &WorkCopy) -> Result<(), String> {
+        let staging = copy.entry.join("exefs.restore");
+        if let Err(e) = std::fs::remove_dir_all(&staging) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("clearing {}: {e}", staging.display()));
+            }
+        }
+        std::fs::create_dir_all(&staging)
+            .map_err(|e| abandon(&staging, format!("creating {}: {e}", staging.display())))?;
+        for (name, entry) in &self.entries {
+            let Some(path) = safe_relative(&staging, name) else {
+                return Err(abandon(
+                    &staging,
+                    format!("{} names an unsafe ExeFS path {name:?}", self.path.display()),
+                ));
+            };
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| abandon(&staging, format!("creating {}: {e}", parent.display())))?;
+            }
+            let bytes = self.read(entry)?;
+            std::fs::write(&path, bytes)
+                .map_err(|e| abandon(&staging, format!("writing {}: {e}", path.display())))?;
+        }
+        if !self.matches(&staging) {
+            return Err(abandon(
+                &staging,
+                format!(
+                    "the copy written from {} does not match the package",
+                    self.path.display()
+                ),
+            ));
+        }
+        replace_dir(&staging, &copy.exefs)
+    }
+}
+
+/// Read one plaintext range of a package.
+fn read_range(file: &std::fs::File, extent: &ew_format::nsp::Extent) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = file
+        .try_clone()
+        .map_err(|e| format!("reading {}: {e}", extent.path))?;
+    file.seek(SeekFrom::Start(extent.offset))
+        .map_err(|e| format!("reading {}: {e}", extent.path))?;
+    let mut out = vec![0u8; extent.size as usize];
+    file.read_exact(&mut out)
+        .map_err(|e| format!("reading {}: {e}", extent.path))?;
+    Ok(out)
+}
+
+/// Drop a staging folder, keeping the original error.
+fn abandon(staging: &Path, why: String) -> String {
+    let _ = std::fs::remove_dir_all(staging);
+    why
+}
+
+/// Move `live` to `live.replaced`, put `staging` at `live`, then drop the old
+/// copy. The old copy goes back if the second rename fails, so a failed repair
+/// never leaves the work folder without an ExeFS.
+fn replace_dir(staging: &Path, live: &Path) -> Result<(), String> {
+    let old = live.with_file_name("exefs.replaced");
+    if let Err(e) = std::fs::remove_dir_all(&old) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("clearing {}: {e}", old.display()));
+        }
+    }
+    match std::fs::rename(live, &old) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("moving the damaged {} aside: {e}", live.display())),
+    }
+    if let Err(e) = std::fs::rename(staging, live) {
+        let _ = std::fs::rename(&old, live);
+        return Err(format!("putting the restored ExeFS at {}: {e}", live.display()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// The package a work copy came from, if it can still be found: the path the
+/// build was handed first, else the game file chosen on Game Setup.
+fn package_for(kind: WorkCopyKind, hint: Option<&Path>) -> Option<PathBuf> {
+    fn usable(kind: WorkCopyKind, path: &Path) -> bool {
+        path.is_file()
+            && match kind {
+                WorkCopyKind::Nup => ew_format::nup::Nup::is_nup(path),
+                WorkCopyKind::Nx => ew_format::nx::is_nx(path),
+                WorkCopyKind::Nsp => ew_format::nsp::Nsp::is_nsp(path),
+                WorkCopyKind::Xci => ew_format::xci::Xci::is_xci(path),
+            }
+    }
+    hint.filter(|p| usable(kind, p))
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let (config, _) = Config::load();
+            let path = config.paths.game_root.trim();
+            (!path.is_empty())
+                .then(|| PathBuf::from(path))
+                .filter(|p| usable(kind, p))
+        })
+}
+
+/// The repair behind [`restore_work_exefs`], with the copy and the package
+/// passed in so it can be tested without the player's settings folder.
+fn restore_from(copy: &WorkCopy, package: &Path) -> Result<Option<String>, String> {
+    let source = Source::open(copy.kind, package)?;
+    if source.identity != copy.name() {
+        return Err(format!(
+            "{} belongs to {}, but {} is {}. Choose the matching game file on Game Setup and press Detect; nothing was changed.",
+            copy.exefs.display(),
+            copy.name(),
+            package.display(),
+            source.identity
+        ));
+    }
+    if source.matches(&copy.exefs) {
+        return Ok(None);
+    }
+    source.restore(copy)?;
+    Ok(Some(format!(
+        "rebuilt the damaged ExeFS copy at {} from {}; the package was only read",
+        copy.exefs.display(),
+        package.display()
+    )))
+}
+
+/// Refill a damaged launcher-made ExeFS copy from the package it came from.
+///
+/// `Ok(None)` means `exefs` is not a launcher-made copy, or it already matches
+/// its source byte for byte. `Ok(Some(note))` means it was rebuilt. `Err` means
+/// it is launcher-made but cannot be rebuilt (missing or different package).
+/// Only the copy under the launcher's work folder is ever written; the package
+/// and the player's own dump are read, never modified. Builds call this before
+/// preparing the ExeFS and once more if preparation still fails, so a copy an
+/// older release patched is repaired without deleting the work folder by hand.
+pub(crate) fn restore_work_exefs(
+    exefs: &Path,
+    hint: Option<&Path>,
+) -> Result<Option<String>, String> {
+    let Some(work) = Config::work_dir() else {
+        return Ok(None);
+    };
+    let Some(copy) = work_copy_in(&work, exefs) else {
+        return Ok(None);
+    };
+    let package = package_for(copy.kind, hint).ok_or_else(|| {
+        format!(
+            "{} is the launcher's own ExeFS copy, but the {} package it came from was not found. Choose that file on Game Setup and press Detect; the original dump was not modified.",
+            copy.exefs.display(),
+            copy.kind.extension()
+        )
+    })?;
+    restore_from(&copy, &package)
+}
+
 /// Open a `.nup` dump: copy its ExeFS out once (it is small), use its RomFS in
 /// place, and unpack its add-ons. Returns the ExeFS folder.
 fn use_nup(
@@ -2534,6 +2923,203 @@ mod tests {
         assert!(!exefs_copy_matches(&dir, &files));
         std::fs::remove_file(dir.join("main.npdm")).unwrap();
         assert!(!exefs_copy_matches(&dir, &files));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tiny real `.nup` with one base package and an ExeFS holding `main` and
+    /// `main.npdm`. The bytes are not game data; the point is that `Nup::read`
+    /// checks them against their SHA-256 like a real package.
+    fn write_restore_nup(path: &Path, main: &[u8], npdm: &[u8]) {
+        use sha2::{Digest, Sha256};
+        let names = ["root", "exefs", "romfs", "main", "main.npdm"];
+        let mut pool = Vec::new();
+        let mut at = std::collections::BTreeMap::new();
+        for name in names {
+            at.insert(name, pool.len() as u32);
+            pool.extend_from_slice(name.as_bytes());
+            pool.push(0);
+        }
+        let (n_pkg, n_dir, n_file) = (1usize, 3usize, 2usize);
+        let pkg_at = 0x30usize;
+        let dir_at = pkg_at + n_pkg * 0x40;
+        let file_at = dir_at + n_dir * 0x18;
+        let child_at = file_at + n_file * 0x50;
+        let pool_off = child_at + 4 * 4;
+        let toc_size = pool_off + pool.len();
+        let data_off = 0x80 + toc_size;
+        let main_off = data_off;
+        let npdm_off = main_off + main.len();
+        let total = npdm_off + npdm.len();
+
+        let mut toc = vec![0u8; toc_size];
+        toc[0..4].copy_from_slice(b"TOC\x01");
+        toc[4..8].copy_from_slice(&(n_pkg as u32).to_le_bytes());
+        toc[8..16].copy_from_slice(&(n_dir as u64).to_le_bytes());
+        toc[16..24].copy_from_slice(&(n_file as u64).to_le_bytes());
+        toc[24..32].copy_from_slice(&(pool_off as u64).to_le_bytes());
+        toc[32..40].copy_from_slice(&(pool.len() as u64).to_le_bytes());
+
+        toc[pkg_at..pkg_at + 8].copy_from_slice(&0x0400_7EF0_1F8A_E000u64.to_le_bytes());
+        toc[pkg_at + 8..pkg_at + 12].copy_from_slice(&0u32.to_le_bytes()); // root
+        toc[pkg_at + 12..pkg_at + 16].copy_from_slice(&1u32.to_le_bytes()); // exefs
+        toc[pkg_at + 16..pkg_at + 20].copy_from_slice(&2u32.to_le_bytes()); // romfs
+        toc[pkg_at + 20..pkg_at + 24].copy_from_slice(&0u32.to_le_bytes()); // version
+        toc[pkg_at + 24] = 0; // base
+
+        let mut put_dir = |index: usize, name: &str, first: u32, count: u32| {
+            let off = dir_at + index * 0x18;
+            toc[off..off + 4].copy_from_slice(&at[name].to_le_bytes());
+            toc[off + 4..off + 8].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            toc[off + 8..off + 12].copy_from_slice(&first.to_le_bytes());
+            toc[off + 12..off + 16].copy_from_slice(&count.to_le_bytes());
+        };
+        put_dir(0, "root", 0, 2);
+        put_dir(1, "exefs", 2, 2);
+        put_dir(2, "romfs", 0, 0);
+
+        let mut put_file = |index: usize, name: &str, bytes: &[u8], offset: u64| {
+            let e = file_at + index * 0x50;
+            toc[e..e + 4].copy_from_slice(&at[name].to_le_bytes());
+            toc[e + 4..e + 8].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            toc[e + 8..e + 16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            toc[e + 16..e + 24].copy_from_slice(&offset.to_le_bytes());
+            toc[e + 24..e + 32].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            toc[e + 32..e + 64].copy_from_slice(&Sha256::digest(bytes));
+            toc[e + 64] = 0;
+        };
+        put_file(0, "main", main, main_off as u64);
+        put_file(1, "main.npdm", npdm, npdm_off as u64);
+
+        // Dirs 0/1 hold the two directories; dir 1 holds the two files, which
+        // are encoded as `n_dir + file index`.
+        for (i, child) in [1u32, 2, n_dir as u32, n_dir as u32 + 1]
+            .into_iter()
+            .enumerate()
+        {
+            toc[child_at + i * 4..child_at + i * 4 + 4].copy_from_slice(&child.to_le_bytes());
+        }
+        toc[pool_off..].copy_from_slice(&pool);
+
+        let mut head = vec![0u8; 0x80];
+        head[0..4].copy_from_slice(b"NUP\x01");
+        head[4..6].copy_from_slice(&0x80u16.to_le_bytes());
+        head[6..8].copy_from_slice(&1u16.to_le_bytes());
+        head[8..16].copy_from_slice(&0x80u64.to_le_bytes());
+        head[16..24].copy_from_slice(&(toc_size as u64).to_le_bytes());
+        head[24..56].copy_from_slice(&Sha256::digest(&toc));
+        head[56..64].copy_from_slice(&(data_off as u64).to_le_bytes());
+        head[0x40..0x48].copy_from_slice(&(total as u64).to_le_bytes());
+        head[0x48..0x4C].copy_from_slice(&(n_pkg as u32).to_le_bytes());
+
+        let mut out = head;
+        out.extend(toc);
+        out.extend_from_slice(main);
+        out.extend_from_slice(npdm);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_launcher_copy_is_rebuilt_from_its_package_and_the_package_is_not_written() {
+        let dir = std::env::temp_dir().join(format!("ew-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nup = dir.join("game.nup");
+        write_restore_nup(&nup, b"NSO0MAIN", b"npdm");
+        let package_before = std::fs::read(&nup).unwrap();
+
+        let work = dir.join("work");
+        let entry = work.join("nup").join("04007EF01F8AE000-v0");
+        let exefs = entry.join("exefs");
+        std::fs::create_dir_all(&exefs).unwrap();
+        // Same length, different bytes: exactly how an older build's patch of
+        // the compressed staging `main` looked. A length check would accept it.
+        std::fs::write(exefs.join("main"), b"NSO0PATC").unwrap();
+        std::fs::write(exefs.join("main.npdm"), b"npdm").unwrap();
+
+        let copy = work_copy_in(&work, &exefs).expect("a launcher-owned copy is recognised");
+        let note = restore_from(&copy, &nup)
+            .expect("the package can refill the copy")
+            .expect("the copy was damaged, so it was rebuilt");
+        assert!(note.contains("rebuilt"), "{note}");
+        assert_eq!(std::fs::read(exefs.join("main")).unwrap(), b"NSO0MAIN");
+        assert_eq!(std::fs::read(exefs.join("main.npdm")).unwrap(), b"npdm");
+        assert!(!entry.join("exefs.restore").exists());
+        assert!(!entry.join("exefs.replaced").exists());
+        assert_eq!(
+            std::fs::read(&nup).unwrap(),
+            package_before,
+            "the package must only be read"
+        );
+
+        // A second build finds the copy already current and writes nothing.
+        assert!(restore_from(&copy, &nup).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_extracted_dump_outside_the_work_folder_is_never_matched() {
+        let dir = std::env::temp_dir().join(format!("ew-restore-dump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let dump = dir.join("my-dump").join("exefs");
+        std::fs::create_dir_all(&dump).unwrap();
+        std::fs::write(dump.join("main"), b"MY MAIN").unwrap();
+
+        assert!(
+            work_copy_in(&work, &dump).is_none(),
+            "a path outside the launcher's work folder is the player's dump"
+        );
+        assert_eq!(std::fs::read(dump.join("main")).unwrap(), b"MY MAIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_moved_aside_by_an_interrupted_repair_is_still_recognised() {
+        let dir = std::env::temp_dir().join(format!("ew-restore-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let exefs = work
+            .join("nup")
+            .join("04007EF01F8AE000-v0")
+            .join("exefs");
+        std::fs::create_dir_all(&exefs).unwrap();
+        // The crash window: the old copy was moved aside and the process died
+        // before the rebuilt one was put in place.
+        std::fs::rename(&exefs, exefs.with_file_name("exefs.replaced")).unwrap();
+        assert!(
+            work_copy_in(&work, &exefs).is_some(),
+            "the next build must be able to finish the repair"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_for_a_different_package_is_refused_without_writing() {
+        let dir = std::env::temp_dir().join(format!("ew-restore-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nup = dir.join("game.nup");
+        write_restore_nup(&nup, b"NSO0MAIN", b"npdm");
+
+        let work = dir.join("work");
+        // The launcher names a .nup copy by the version it was made from; this
+        // folder names v1 while the selected package is v0.
+        let exefs = work
+            .join("nup")
+            .join("04007EF01F8AE000-v1")
+            .join("exefs");
+        std::fs::create_dir_all(&exefs).unwrap();
+        std::fs::write(exefs.join("main"), b"NSO0PATC").unwrap();
+
+        let copy = work_copy_in(&work, &exefs).expect("a launcher-owned copy is recognised");
+        let why = restore_from(&copy, &nup).unwrap_err();
+        assert!(why.contains("belongs to"), "{why}");
+        assert_eq!(
+            std::fs::read(exefs.join("main")).unwrap(),
+            b"NSO0PATC",
+            "a different package must not overwrite the copy"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

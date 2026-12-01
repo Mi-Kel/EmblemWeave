@@ -275,6 +275,19 @@ impl Slot {
         out
     }
 
+    /// Decode `bytes` and require the checksums and the native decoder to
+    /// accept them. `what` names the copy in the error: the edited slot or the
+    /// kept original.
+    fn checked(path: &Path, bytes: Vec<u8>, what: &str) -> Result<Slot, String> {
+        let slot = Slot::from_bytes(path, bytes)?;
+        let problems = slot.verify();
+        if !problems.is_empty() {
+            return Err(format!("the {what} failed validation: {}", problems.join(", ")));
+        }
+        slot.native_check()?;
+        Ok(slot)
+    }
+
     /// Write the slot back. The first write keeps the untouched original as
     /// `<slot>.orig`; the new file is written beside the slot, checked with the
     /// same decoder and checksums the game uses, and only then swapped in.
@@ -287,12 +300,7 @@ impl Slot {
         // Validate exactly what will land on disk before replacing the slot. A
         // checksum or frame that the game's native decoder rejects must never
         // be written, even if the in-memory payload looked readable.
-        let check = Slot::from_bytes(&self.path, bytes.clone())?;
-        let problems = check.verify();
-        if !problems.is_empty() {
-            return Err(format!("the edited slot failed validation: {}", problems.join(", ")));
-        }
-        check.native_check()?;
+        let check = Self::checked(&self.path, bytes.clone(), "edited slot")?;
         let tmp = with_suffix(&self.path, ".tmp");
         std::fs::write(&tmp, &bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("replacing {}: {e}", self.path.display()))?;
@@ -316,12 +324,7 @@ impl Slot {
             return Err("the original copy is not available for this slot".into());
         }
         let raw = std::fs::read(&orig).map_err(|e| format!("reading {}: {e}", orig.display()))?;
-        let restored = Slot::from_bytes(&self.path, raw)?;
-        let problems = restored.verify();
-        if !problems.is_empty() {
-            return Err(format!("the original copy failed validation: {}", problems.join(", ")));
-        }
-        restored.native_check()?;
+        let restored = Self::checked(&self.path, raw, "original copy")?;
         let before = with_suffix(&self.path, ".pre-restore");
         if self.path.is_file() {
             std::fs::copy(&self.path, &before).map_err(|e| format!("keeping the edited slot: {e}"))?;
@@ -1293,6 +1296,89 @@ mod tests {
         let mut garbage = vec![0u8; 512];
         garbage[0x104..0x108].copy_from_slice(&0u32.to_le_bytes());
         assert!(super::Slot::from_bytes(std::path::Path::new("bad"), garbage).is_err());
+    }
+
+    /// A slot file `save` can read back, with `payload` inside.
+    fn slot_bytes(payload: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0u8; 0x124];
+        raw[..4].copy_from_slice(&super::MAGIC.to_le_bytes());
+        let zstd_at = raw.len();
+        raw.extend(super::raw_zstd_frame(payload));
+        let slot = super::Slot { path: std::path::PathBuf::from("Auto"), raw, zstd_at, payload: payload.to_vec() };
+        slot.to_bytes()
+    }
+
+    fn temp_slot(name: &str, payload: &[u8]) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ew-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Auto");
+        std::fs::write(&file, slot_bytes(payload)).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn save_refuses_bytes_the_slot_cannot_read_and_leaves_the_file_alone() {
+        let (dir, file) = temp_slot("save-refused", &[1, 2, 3, 4]);
+        let before = std::fs::read(&file).unwrap();
+        // No magic at offset 0: what save() builds cannot be read back as a slot.
+        let mut slot = super::Slot { path: file.clone(), raw: vec![0u8; 0x124], zstd_at: 0x124, payload: vec![9; 4] };
+        let err = slot.save().unwrap_err();
+        assert!(err.contains("not a Fortune's Weave save slot"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the slot file must not change");
+        assert!(!super::with_suffix(&file, ".tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn edited_bytes_with_bad_checksums_are_refused() {
+        let path = std::path::Path::new("Auto");
+        let mut header = slot_bytes(&[7, 8, 9]);
+        header[8] ^= 1;
+        let err = super::Slot::checked(path, header, "edited slot").unwrap_err();
+        assert!(err.contains("header checksum mismatch"), "{err}");
+
+        let mut payload = slot_bytes(&[7, 8, 9]);
+        payload[0x10C] ^= 1;
+        let err = super::Slot::checked(path, payload, "edited slot").unwrap_err();
+        assert!(err.contains("payload checksum mismatch"), "{err}");
+    }
+
+    #[test]
+    fn native_check_refuses_a_payload_the_frame_does_not_hold() {
+        let bytes = slot_bytes(&[1, 2, 3, 4]);
+        let mut slot = super::Slot::from_bytes(std::path::Path::new("Auto"), bytes).unwrap();
+        slot.payload[0] ^= 0xFF;
+        let err = slot.native_check().unwrap_err();
+        assert!(err.contains("native zstd decoded"), "{err}");
+    }
+
+    #[test]
+    fn restore_refuses_a_missing_original() {
+        let (dir, file) = temp_slot("restore-missing", &[1, 2, 3, 4]);
+        let before = std::fs::read(&file).unwrap();
+        let mut slot = super::Slot::open(&file).unwrap();
+        let err = slot.restore_original().unwrap_err();
+        assert!(err.contains("not available"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!super::with_suffix(&file, ".pre-restore").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_refuses_a_corrupt_original() {
+        let (dir, file) = temp_slot("restore-corrupt", &[1, 2, 3, 4]);
+        let mut corrupt = slot_bytes(&[1, 2, 3, 4]);
+        corrupt[8] ^= 1;
+        std::fs::write(super::with_suffix(&file, ".orig"), corrupt).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let mut slot = super::Slot::open(&file).unwrap();
+        let err = slot.restore_original().unwrap_err();
+        assert!(err.contains("original copy failed validation"), "{err}");
+        assert!(err.contains("header checksum mismatch"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!super::with_suffix(&file, ".pre-restore").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -80,48 +80,45 @@ void push_event(Status& st, const std::string& text) {
 
 void refresh(State& s) {
     if (!s.count) return;
-    std::vector<double> ft, cpu, gpu, upload, replay, present;
-    ft.reserve(s.count);
-    cpu.reserve(s.count);
-    gpu.reserve(s.count);
-    upload.reserve(s.count);
-    replay.reserve(s.count);
-    present.reserve(s.count);
-    double sum = 0;
-    for (std::size_t i = 0; i < s.count; ++i) {
-        const Point& p = s.ring[(s.head + kWindow - s.count + i) % kWindow];
-        ft.push_back(p.cpu);
-        cpu.push_back(p.cpu);
-        gpu.push_back(p.gpu);
-        upload.push_back(p.upload);
-        replay.push_back(p.replay);
-        present.push_back(p.present);
+    // Fixed windows: this runs on the presenting thread every 30 frames, so it does not allocate a new set of vectors each time. The
+    // means are accumulated in the same pass that copies the frame times; only the frame-time window is sorted, for the percentiles.
+    double ft[kWindow];
+    double sum = 0, cpu_sum = 0, gpu_sum = 0, upload_sum = 0, replay_sum = 0, present_sum = 0;
+    const std::size_t n = s.count;
+    for (std::size_t i = 0; i < n; ++i) {
+        const Point& p = s.ring[(s.head + kWindow - n + i) % kWindow];
+        ft[i] = p.cpu;
         sum += p.cpu;
+        cpu_sum += p.cpu;
+        gpu_sum += p.gpu;
+        upload_sum += p.upload;
+        replay_sum += p.replay;
+        present_sum += p.present;
     }
-    auto mean = [](const std::vector<double>& v) {
-        double t = 0;
-        for (double x : v) t += x;
-        return v.empty() ? 0.0 : t / static_cast<double>(v.size());
-    };
-    std::sort(ft.begin(), ft.end());
+    std::sort(ft, ft + n);
     const auto at = [&](double q) {
-        if (ft.empty()) return 0.0;
-        const std::size_t i = std::min(ft.size() - 1, static_cast<std::size_t>(std::ceil(q * static_cast<double>(ft.size()))) - 1);
+        const std::size_t i = std::min(n - 1, static_cast<std::size_t>(std::ceil(q * static_cast<double>(n))) - 1);
         return ft[i];
     };
-    s.avg = sum / static_cast<double>(s.count);
-    s.cpu_avg = mean(cpu);
-    s.gpu_avg = mean(gpu);
-    s.upload_avg = mean(upload);
-    s.replay_avg = mean(replay);
-    s.present_avg = mean(present);
+    s.avg = sum / static_cast<double>(n);
+    s.cpu_avg = cpu_sum / static_cast<double>(n);
+    s.gpu_avg = gpu_sum / static_cast<double>(n);
+    s.upload_avg = upload_sum / static_cast<double>(n);
+    s.replay_avg = replay_sum / static_cast<double>(n);
+    s.present_avg = present_sum / static_cast<double>(n);
     s.p50 = at(0.50);
     s.p95 = at(0.95);
     s.p99 = at(0.99);
     s.st.p50_ms = s.p50;
     s.st.p95_ms = s.p95;
     s.st.p99_ms = s.p99;
-    s.st.worst_ms = ft.empty() ? 0.0 : ft.back();
+    s.st.worst_ms = ft[n - 1];
+    const std::size_t hn = std::min<std::size_t>(n, kFrameHistory);
+    s.st.frame_history_count = static_cast<int>(hn);
+    for (std::size_t i = 0; i < hn; ++i) {   // oldest first, as presented (the percentile copy above is sorted)
+        const Point& p = s.ring[(s.head + kWindow - hn + i) % kWindow];
+        s.st.frame_history_ms[i] = static_cast<float>(p.cpu);
+    }
     s.st.avg_fps = s.avg > 0 ? 1000.0 / s.avg : 0.0;
     s.st.low1_fps = s.p99 > 0 ? 1000.0 / s.p99 : 0.0;
     s.st.low01_fps = s.st.worst_ms > 0 ? 1000.0 / s.st.worst_ms : 0.0;
@@ -272,6 +269,12 @@ void write_status(State& s) {
       << ",\"p50_ms\":" << s.st.p50_ms << ",\"p95_ms\":" << s.st.p95_ms << ",\"p99_ms\":" << s.st.p99_ms
       << ",\"cpu_ms\":" << s.st.cpu_ms << ",\"gpu_ms\":" << s.st.gpu_ms << ",\"upload_ms\":" << s.st.upload_ms
       << ",\"replay_ms\":" << s.st.replay_ms << ",\"vram_percent\":" << s.st.vram_percent << ",\"shader_backlog\":" << s.st.shader_backlog
+      << ",\"frame_history_ms\":[";
+    for (int i = 0; i < s.st.frame_history_count; ++i) {
+        if (i) f << ',';
+        f << s.st.frame_history_ms[i];
+    }
+    f << "]"
       << ",\"target_fps\":" << s.st.target_fps << ",\"mip_bias\":" << s.bias << ",\"adjustments\":" << s.st.adjustments
       << ",\"spikes\":" << s.st.spikes << ",\"action\":\"" << s.st.action << "\",\"profile_reason\":\"" << s.st.profile_reason
       << "\"}\n";

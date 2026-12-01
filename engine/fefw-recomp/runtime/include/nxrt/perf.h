@@ -29,6 +29,9 @@ const char* scene_name(Scene s);
 Mode mode_from_word(const char* word);
 Scene scene_from_word(const char* word);
 
+// Recent presented frame times kept for the launcher's graph (oldest first).
+constexpr int kFrameHistory = 120;
+
 struct Sample {
     double cpu_ms = 0.0;             // wall time between presented frames
     double gpu_ms = 0.0;             // present pass GPU time
@@ -54,6 +57,8 @@ struct Status {
     double avg_fps = 0.0, low1_fps = 0.0, low01_fps = 0.0;
     double p50_ms = 0.0, p95_ms = 0.0, p99_ms = 0.0, worst_ms = 0.0;
     double cpu_ms = 0.0, gpu_ms = 0.0, upload_ms = 0.0, replay_ms = 0.0;
+    float frame_history_ms[kFrameHistory] = {};   // the last kFrameHistory presented frames, oldest first
+    int frame_history_count = 0;
     int vram_percent = -1;
     int shader_backlog = 0;
     int target_fps = 60;

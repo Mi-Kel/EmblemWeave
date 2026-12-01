@@ -1195,7 +1195,57 @@ void detail_group(UiHost& host, Menu& m) {
     end_rows();
 }
 
+const IniKey kPaletteIni{"menu", "palette", "xion", Norm::Text, false, "menu palette"};
+const IniKey kHueIni{"menu", "hue", "-1", Norm::Number, false, "menu accent hue"};
+constexpr const char* kPaletteNames[] = {"XiØN", "Arcade", "FE", "Ember", "Verdant", "Frost"};
+constexpr const char* kPaletteVals[] = {"xion", "arcade", "fe", "ember", "verdant", "frost"};
+
+// The F1 menu's own colours. This is an overlay preference, not a game setting:
+// it never reaches the renderer, the save file or gameplay. The six schemes are
+// the launcher's, and the hue slider changes only the accent family so neutral
+// surfaces and body text keep their contrast.
+void appearance_group(Menu& m) {
+    section("F1 menu appearance");
+    if (begin_rows("appearance")) {
+        row(m, "Base theme", When::Live, "The launcher's six colour schemes, applied to this menu and the other EmblemWeave overlays. It changes no game rendering and is saved in fefw.ini.");
+        int idx = static_cast<int>(ui_theme::palette());
+        if (combo(m, "##palette", &idx, kPaletteNames, static_cast<int>(std::size(kPaletteNames)))) {
+            const auto selected = static_cast<ui_theme::Palette>(idx);
+            ui_theme::apply_palette(selected, ui_theme::hue());
+            ini_put(m, kPaletteIni, kPaletteVals[idx]);
+        }
+
+        bool custom = ui_theme::hue() >= 0;
+        row(m, "Custom accent hue", When::Live, "Replaces only the scheme's accent, hover, highlight and pressed colours with a palette generated from one hue. Backgrounds and text stay neutral and readable.");
+        if (check(m, "##hue_on", &custom)) {
+            const int hue = custom ? (ui_theme::hue() >= 0 ? ui_theme::hue() : 210) : -1;
+            ui_theme::apply_palette(ui_theme::palette(), hue);
+            ini_put(m, kHueIni, std::to_string(hue));
+        }
+
+        if (ui_theme::hue() >= 0) {
+            row(m, "Hue", When::Live, "0 is red, 60 yellow, 120 green, 180 cyan, 240 blue and 300 magenta. The preview is live; the value is saved when the slider is released or stepped.");
+            bool moved = false;
+            double hue = ui_theme::hue();
+            if (slider(m, "##hue", &hue, 0.0, 359.0, 1.0, "%.0f°", &moved)) {
+                ui_theme::apply_palette(ui_theme::palette(), static_cast<int>(hue));
+                ini_put(m, kHueIni, std::to_string(static_cast<int>(hue)));
+            } else if (moved) {
+                ui_theme::apply_palette(ui_theme::palette(), static_cast<int>(hue));
+            }
+        }
+
+        row(m, "Reset accent", When::Live, "Return to the selected base theme's own accent. The base theme and any other launcher setting are left alone.");
+        if (button(m, "Use the base theme's colours")) {
+            ui_theme::apply_palette(ui_theme::palette(), -1);
+            ini_put(m, kHueIni, "-1");
+        }
+        end_rows();
+    }
+}
+
 void graphics_page(UiHost& host, Menu& m) {
+    appearance_group(m);
     preset_group(m);
     resolution_group(m);
     detail_group(host, m);

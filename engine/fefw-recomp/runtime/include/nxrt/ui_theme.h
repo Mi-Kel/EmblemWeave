@@ -9,10 +9,31 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include <imgui.h>
 
 namespace nxrt::ui_theme {
+
+// The launcher's base schemes (apps/emblemweave/src/theme.rs), in the same
+// order as its picker. `Custom` is not a scheme: it is a base scheme plus the
+// accent hue override below, so neutral surfaces and readable text stay put.
+enum class Palette { Xion, Arcade, Fe, Ember, Verdant, Frost };
+
+Palette palette();
+int hue();   // -1: the base scheme's own accent
+bool valid_hue(int value);
+const char* palette_name(Palette value);
+Palette palette_from_name(const std::string& name);
+
+// Apply a scheme, optionally replacing only its accent family with colours
+// generated from `hue` (0..359; -1 keeps the scheme's accent). The neutral
+// surfaces, ink, body and muted text are always the scheme's own.
+void apply_palette(Palette value, int hue);
+
+// Read [menu] palette and [menu] hue from fefw.ini and apply them. Called once
+// when the overlay starts; the menu calls the setters directly after that.
+void load_from_config();
 
 inline ImVec4 rgb(std::uint32_t hex, float alpha = 1.0f) {
     return ImVec4(static_cast<float>((hex >> 16) & 0xFF) / 255.0f, static_cast<float>((hex >> 8) & 0xFF) / 255.0f,
@@ -21,31 +42,33 @@ inline ImVec4 rgb(std::uint32_t hex, float alpha = 1.0f) {
 inline ImVec4 white(float alpha) { return ImVec4(1.0f, 1.0f, 1.0f, alpha); }
 inline ImVec4 with_alpha(ImVec4 c, float alpha) { c.w = alpha; return c; }
 
-// Brand palette, from the XiØN site and the launcher's Scheme::Xion.
-inline const ImVec4 bg = rgb(0x050607);
-inline const ImVec4 bg_deep = rgb(0x07080A);
-inline const ImVec4 panel = rgb(0x0A0B0D);
-inline const ImVec4 surface = rgb(0x0C0E11);
-inline const ImVec4 surface_hi = rgb(0x101318);
-inline const ImVec4 field = rgb(0x171B22);
-inline const ImVec4 field_hover = rgb(0x202631);
-inline const ImVec4 field_active = rgb(0x293446);
-inline const ImVec4 line = white(0.07f);
-inline const ImVec4 line_strong = white(0.14f);
-inline const ImVec4 ink = rgb(0xECEDEF);
-inline const ImVec4 body = rgb(0xBDC3CC);
-inline const ImVec4 muted = rgb(0x8B9099);
-inline const ImVec4 muted_dim = rgb(0x767D87);
-inline const ImVec4 accent = rgb(0x3F80FF);
-inline const ImVec4 accent_hover = rgb(0x4D8AFF);
-inline const ImVec4 accent_hi = rgb(0x79A8FF);
-inline const ImVec4 accent_deep = rgb(0x1A3D82);
-inline const ImVec4 accent_soft = rgb(0x3F80FF, 0.12f);
-inline const ImVec4 ok = rgb(0x4FC98C);
-inline const ImVec4 warn = rgb(0xE6B04F);
-inline const ImVec4 bad = rgb(0xE55F6A);
-inline const ImVec4 glass = rgb(0x050607, 0.94f);
-inline const ImVec4 shadow = rgb(0x000000, 0.45f);
+// Brand palette, from the XiØN site and the launcher's Scheme::Xion. These
+// are mutable because the F1 menu can switch schemes at runtime; callers keep
+// their existing `const ImVec4&` aliases and see the new values.
+inline ImVec4 bg = rgb(0x050607);
+inline ImVec4 bg_deep = rgb(0x07080A);
+inline ImVec4 panel = rgb(0x0A0B0D);
+inline ImVec4 surface = rgb(0x0C0E11);
+inline ImVec4 surface_hi = rgb(0x101318);
+inline ImVec4 field = rgb(0x171B22);
+inline ImVec4 field_hover = rgb(0x202631);
+inline ImVec4 field_active = rgb(0x293446);
+inline ImVec4 line = white(0.07f);
+inline ImVec4 line_strong = white(0.14f);
+inline ImVec4 ink = rgb(0xECEDEF);
+inline ImVec4 body = rgb(0xBDC3CC);
+inline ImVec4 muted = rgb(0x8B9099);
+inline ImVec4 muted_dim = rgb(0x767D87);
+inline ImVec4 accent = rgb(0x3F80FF);
+inline ImVec4 accent_hover = rgb(0x4D8AFF);
+inline ImVec4 accent_hi = rgb(0x79A8FF);
+inline ImVec4 accent_deep = rgb(0x1A3D82);
+inline ImVec4 accent_soft = rgb(0x3F80FF, 0.12f);
+inline ImVec4 ok = rgb(0x4FC98C);
+inline ImVec4 warn = rgb(0xE6B04F);
+inline ImVec4 bad = rgb(0xE55F6A);
+inline ImVec4 glass = rgb(0x050607, 0.94f);
+inline ImVec4 shadow = rgb(0x000000, 0.45f);
 
 // Geometry. The F1 menu adds its own larger radii on top, but every overlay
 // starts from the same restrained surface language.

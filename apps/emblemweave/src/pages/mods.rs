@@ -747,16 +747,19 @@ fn settings_button(ui: &mut egui::Ui, p: &theme::Palette, m: &Mod, files: &[Stri
             // `settings_of` puts a new default right under its file.
             let new_default = f.strip_suffix(".new").is_some_and(|base| files.iter().any(|x| x == base));
             let (label, tip) = if new_default {
-                (format!("{f} (new default)"), "The new version's default, put beside your file by an update: opens it in the app Windows uses for it")
+                (
+                    format!("{f} (new default)"),
+                    crate::i18n::tr("The new version's default, put beside your file by an update: opens it in the app Windows uses for it"),
+                )
             } else {
-                (f.clone(), "Opens it in the app Windows uses for it")
+                (f.clone(), crate::i18n::tr("Opens it in the app Windows uses for it"))
             };
             if ui.button(RichText::new(label).font(theme::mono(12.0))).on_hover_text(tip).clicked() {
                 let _ = explorer(&mod_file(m, f)).spawn();
             }
         }
         ui.separator();
-        if ui.button("Open mod folder").clicked() {
+        if ui.button(crate::i18n::tr("Open mod folder")).clicked() {
             let _ = explorer(&m.path).spawn();
         }
     });

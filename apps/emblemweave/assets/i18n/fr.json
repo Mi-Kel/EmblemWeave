@@ -1371,7 +1371,7 @@
   "{} bytes, matches the header": "{} octets, correspond à l'en-tête",
   "{} bytes, no header to compare": "{} octets, aucun en-tête à comparer",
   "{} commit free": "{} commit gratuitement",
-  "{} coordinated schemes. Each preview uses its own palette and logo colourway; the choice is saved.": "Des plans coordonnés. Chaque prévisualisation utilise sa propre palette et son logo colorway ; le choix est sauvegardé.",
+  "{} coordinated schemes. Each preview uses its own palette and logo colourway; the choice is saved.": "{} plans coordonnés. Chaque aperçu utilise sa propre palette et sa propre déclinaison de couleurs du logo ; le choix est enregistré.",
   "{} days ago": "Il y a quelques jours",
   "{} entries": "{} entrées",
   "{} entries, {} instructions": "{} entrées, {} instructions",

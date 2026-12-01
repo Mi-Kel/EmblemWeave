@@ -77,7 +77,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     });
                     ui.add_space(theme::SPACE_S);
                     ui.label(
-                        RichText::new("Statically recompiled from your own copy of the game into native code. No emulator.")
+                        crate::i18n::text("Statically recompiled from your own copy of the game into native code. No emulator.")
                             .size(14.0)
                             .color(p.body),
                     );
@@ -88,11 +88,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         if widgets::primary_button(ui, &p, "▶  Play", ready && !building)
                             .on_disabled_hover_text(if host_builds {
-                                "Build the game first: it is compiled from your dump once, on this PC."
+                                crate::i18n::tr("Build the game first: it is compiled from your dump once, on this PC.")
                             } else if engine_built {
-                                "Install Proton, umu-run or Wine to play."
+                                crate::i18n::tr("Install Proton, umu-run or Wine to play.")
                             } else {
-                                "Point the launcher at a built Windows engine first."
+                                crate::i18n::tr("Point the launcher at a built Windows engine first.")
                             })
                             .clicked()
                         {
@@ -102,13 +102,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             let label = if engine_built { "Rebuild" } else { "Build the game" };
                             let can_build = app.game.files_readable() && !building;
                             if widgets::button(ui, &p, label, can_build)
-                                .on_hover_text("Compiles the game from your dump and translates its shaders. The first build takes a while; later ones only redo what changed.")
+                                .on_hover_text(crate::i18n::tr("Compiles the game from your dump and translates its shaders. The first build takes a while; later ones only redo what changed."))
                                 .clicked()
                             {
                                 app.start(JobKind::Engine);
                             }
                         } else if widgets::button(ui, &p, if engine_built { "Engine folder" } else { "Set up the engine" }, !building)
-                            .on_hover_text("Choose the engine folder built on a Windows PC; this Linux launcher runs it through Proton.")
+                            .on_hover_text(crate::i18n::tr("Choose the engine folder built on a Windows PC; this Linux launcher runs it through Proton."))
                             .clicked()
                         {
                             app.open(Page::Setup);
@@ -185,7 +185,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 };
                                 ui.label(RichText::new(text).size(12.5).color(p.body));
                                 if widgets::button(ui, &p, "Compare changes", true)
-                                    .on_hover_text("See what the releases since this build changed, and what a rebuild would compile in")
+                                    .on_hover_text(crate::i18n::tr("See what the releases since this build changed, and what a rebuild would compile in"))
                                     .clicked()
                                 {
                                     app.overview_popup = Some(Popup::BuildChanges);
@@ -433,22 +433,30 @@ fn quick_actions(app: &mut App, ui: &mut egui::Ui, p: &crate::theme::Palette) {
     let profiles = &quick.profiles;
     let mut load: Option<crate::saves::Profile> = None;
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Save").color(p.muted));
+        ui.label(crate::i18n::text("Save").color(p.muted));
         egui::ComboBox::from_id_salt("quick-profile")
-            .selected_text(if profiles.is_empty() { "current save" } else { "load a profile…" })
+            .selected_text(if profiles.is_empty() {
+                crate::i18n::tr("current save")
+            } else {
+                crate::i18n::tr("load a profile…")
+            })
             .width(150.0)
             .show_ui(ui, |ui| {
                 if profiles.is_empty() {
-                    ui.label("No profiles yet: keep one on the Saves page.");
+                    ui.label(crate::i18n::text("No profiles yet: keep one on the Saves page."));
                 }
                 for pr in profiles {
-                    if ui.add_enabled(!quick.running, egui::Button::new(&pr.name)).on_disabled_hover_text("Close the game first").clicked() {
+                    if ui
+                        .add_enabled(!quick.running, egui::Button::new(&pr.name))
+                        .on_disabled_hover_text(crate::i18n::tr("Close the game first"))
+                        .clicked()
+                    {
                         load = Some(pr.clone());
                     }
                 }
             });
         if widgets::button(ui, p, "Saves", true)
-            .on_hover_text("Open the Saves page: profiles, the slots in this save and the editor")
+            .on_hover_text(crate::i18n::tr("Open the Saves page: profiles, the slots in this save and the editor"))
             .clicked()
         {
             app.open(crate::pages::Page::Saves);
@@ -482,13 +490,13 @@ fn quick_actions(app: &mut App, ui: &mut egui::Ui, p: &crate::theme::Palette) {
     {
         ui.add_space(theme::SPACE_S);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Steam").color(p.muted));
+            ui.label(crate::i18n::text("Steam").color(p.muted));
             let can_add = crate::engine::game_folder().is_some_and(|d| d.join("fefw.exe").is_file());
             if widgets::button(ui, p, "Add to Steam", can_add)
-                .on_hover_text(
+                .on_hover_text(crate::i18n::tr(
                     "Adds fefw.exe as a non-Steam game to every signed-in Steam account. Steam runs it with Proton, so it also appears in Game Mode. Steam is restarted while the shortcut file is written.",
-                )
-                .on_disabled_hover_text("A built fefw.exe is needed first.")
+                ))
+                .on_disabled_hover_text(crate::i18n::tr("A built fefw.exe is needed first."))
                 .clicked()
             {
                 let Some(exe) = crate::engine::root().map(|r| crate::engine::game_exe(&r)) else {

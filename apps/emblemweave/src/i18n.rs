@@ -136,12 +136,58 @@ fn source(language: Language) -> &'static str {
     }
 }
 
+/// Rust source strings broken across lines use a trailing backslash: the
+/// compiler joins the lines and drops the indentation. Catalogs generated from
+/// the source text can retain that artifact, and then their keys never match the
+/// runtime string. Normalize both sides once, when a catalog is loaded.
+fn normalize_continuations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek() {
+                Some('\n') => {
+                    chars.next();
+                    while matches!(chars.peek(), Some(' ') | Some('\t')) {
+                        chars.next();
+                    }
+                    continue;
+                }
+                Some('\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                        while matches!(chars.peek(), Some(' ') | Some('\t')) {
+                            chars.next();
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn catalogs() -> &'static Vec<HashMap<String, String>> {
     CATALOGS.get_or_init(|| {
         Language::ALL
             .iter()
             .skip(1)
-            .map(|language| serde_json::from_str(source(*language)).unwrap_or_default())
+            .map(|language| {
+                let raw: HashMap<String, String> =
+                    serde_json::from_str(source(*language)).unwrap_or_default();
+                raw.into_iter()
+                    .map(|(key, value)| {
+                        (
+                            normalize_continuations(&key),
+                            normalize_continuations(&value),
+                        )
+                    })
+                    .collect()
+            })
             .collect()
     })
 }
@@ -268,6 +314,13 @@ mod tests {
         assert_eq!(tr("BUILD"), "Compilation");
         assert_eq!(tr("SETTINGS"), "Paramètres");
         set_language(Language::English);
+    }
+
+    #[test]
+    fn line_continuations_are_normalized_before_lookup() {
+        assert_eq!(normalize_continuations("one \\\n   two"), "one two");
+        assert_eq!(normalize_continuations("one \\\r\n\t two"), "one two");
+        assert_eq!(normalize_continuations("a\\nb"), "a\\nb");
     }
 
     #[test]

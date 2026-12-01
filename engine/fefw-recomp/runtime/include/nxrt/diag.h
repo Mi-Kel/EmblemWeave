@@ -93,6 +93,13 @@ std::string crash_build_report(void* exception_pointers /* EXCEPTION_POINTERS* *
 // The file the crash report goes to: the path given to crash_install, else "<exe name>_crash.txt" next to the exe ("" = no file). The memory guard
 // writes its report there too.
 std::string crash_report_path();
+// Optional Windows minidump: `[diag] minidump = on` (NXRT_DIAG_MINIDUMP) makes crash_install derive <report>.dmp from the
+// text report path, validate its folder at installation, and write MiniDumpNormal + thread-info after the text report and before
+// termination. It is best-effort: a failed or timed-out write never changes the text report or the exit code. Empty when disabled.
+std::string crash_minidump_path();
+// Stable lower-case name for a Windows/runtime exception code (access_violation, stack_overflow, guest_trap, ...); "unknown"
+// otherwise. Printed as `name=<identifier>` in the report's `structured error: error=windows_exception:0x... name=...` line.
+const char* crash_error_name(uint32_t code);
 // A known problem found before the crash (an incomplete game dump, #64): the report starts with "LIKELY CAUSE: <text>", which the
 // launcher shows instead of the bare exit code. "" clears it.
 void crash_set_hint(const char* text);

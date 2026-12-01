@@ -49,6 +49,13 @@ void logf(LogLevel l, const char* tag, const char* fmt, ...)
     __attribute__((format(printf, 3, 4)))
 #endif
     ;
+// Like logf, with a stable machine-readable field appended to the same line: ` error=<domain>:0x<8 hex>`.
+// The normal line prefix and any ordinary logf line are unchanged; the field is only added by this entry point.
+void log_errorf(LogLevel l, const char* tag, const char* domain, uint32_t code, const char* fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 5, 6)))
+#endif
+    ;
 
 #define NXLOG_E(tag, ...) ::nxrt::logf(::nxrt::LogLevel::Error, tag, __VA_ARGS__)
 #define NXLOG_W(tag, ...) ::nxrt::logf(::nxrt::LogLevel::Warn, tag, __VA_ARGS__)

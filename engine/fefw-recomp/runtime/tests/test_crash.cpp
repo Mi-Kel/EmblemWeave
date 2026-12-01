@@ -148,6 +148,8 @@ NXTEST(write_fault_report_fields) {
     CHECK_MSG(has(rep, "(crash_test_fake_guest_fn+0x"), "host frame not symbolised from the map");
     CHECK_MSG(has(rep, "guest call stack (innermost first): f_7100001000"), "guest call stack did not map the fault");
     CHECK_MSG(has(rep, "runtime session: "), "runtime session missing from the report");
+    CHECK_MSG(has(rep, "structured error: error=windows_exception:0xC0000005 name=access_violation"),
+              "stable structured error line missing");
     CHECK_MSG(has(rep, "recent runtime events (oldest first):"), "runtime event section missing");
     CHECK_MSG(has(rep, "test] breadcrumb-alpha"), "noted event missing from the report");
     CHECK_MSG(has(rep, "romfs:/test/a.pak"), "noted file missing from the report");
@@ -178,6 +180,7 @@ NXTEST(guest_trap_names_the_code) {
     raise_guarded(0xE0000001u);
     nxrt::diag_unregister_thread();
     CHECK_MSG(has(g_report, "HOST EXCEPTION 0xE0000001 (GUEST TRAP)"), "guest trap header missing");
+    CHECK_MSG(has(g_report, "error=windows_exception:0xE0000001 name=guest_trap"), "trap structured error missing");
     CHECK_MSG(!has(g_report, "reading address"), "a trap is not an access violation");
 }
 
@@ -318,18 +321,21 @@ std::string read_file(const std::string& path) {
 }
 
 // Starts this exe as `--child <mode> <report>` with NXRT_LOG pointing at `log`, waits up to 30 s.
-bool run_child(const char* mode, const std::string& report, const std::string& log, DWORD& exit_code) {
+// `minidump` sets the same config-backed environment key a player would use.
+bool run_child(const char* mode, const std::string& report, const std::string& log, DWORD& exit_code, bool minidump = false) {
     char exe[MAX_PATH * 4] = {};
     GetModuleFileNameA(nullptr, exe, sizeof exe);
     std::string cmd = std::string("\"") + exe + "\" --child " + mode + " \"" + report + "\"";
     std::vector<char> cmdline(cmd.begin(), cmd.end());
     cmdline.push_back('\0');
     SetEnvironmentVariableA("NXRT_LOG", log.c_str());
+    SetEnvironmentVariableA("NXRT_DIAG_MINIDUMP", minidump ? "1" : nullptr);
     STARTUPINFOA si{};
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessA(exe, cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
     SetEnvironmentVariableA("NXRT_LOG", nullptr);
+    SetEnvironmentVariableA("NXRT_DIAG_MINIDUMP", nullptr);
     if (!ok) return false;
     bool finished = WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0;
     if (!finished) TerminateProcess(pi.hProcess, 1);
@@ -339,9 +345,16 @@ bool run_child(const char* mode, const std::string& report, const std::string& l
     return finished;
 }
 
+std::string dump_path(const std::string& report) { return report + ".dmp"; }
+
 void remove_temp(const std::string& path) {
     DeleteFileA(path.c_str());
     DeleteFileA((path + ".prev").c_str());
+    DeleteFileA(dump_path(path).c_str());
+}
+
+bool valid_minidump(const std::string& text) {
+    return text.size() > 32 && text.compare(0, 4, "MDMP") == 0;
 }
 
 void check_report_sections(const std::string& text) {
@@ -443,8 +456,89 @@ NXTEST(child_access_violation_terminates_with_report) {
     CHECK_MSG(has(text, "writing address 0x0"), "writing address line missing");
     CHECK_MSG(has(text, "last guest function entered: f_7100001000"), "guest function not resolved");
     CHECK_MSG(has(text, "romfs:/test/a.pak"), "noted file missing");
+    CHECK_MSG(has(text, "error=windows_exception:0xC0000005 name=access_violation"), "structured error missing");
     remove_temp(report);
     remove_temp(log);
+}
+
+NXTEST(child_access_violation_writes_minidump) {
+    const std::string report = temp_file("nxr");
+    const std::string log = temp_file("nxl");
+    DWORD code = 0;
+    CHECK_MSG(run_child("crash_av", report, log, code, true), "child did not finish within 30 s");
+    CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+    CHECK_MSG(has(read_file(report), "HOST EXCEPTION 0xC0000005"), "text report missing beside minidump");
+    CHECK_MSG(valid_minidump(read_file(dump_path(report))), "minidump missing MDMP header");
+    remove_temp(report);
+    remove_temp(log);
+}
+
+NXTEST(child_guest_trap_writes_minidump) {
+    const std::string report = temp_file("nxr");
+    const std::string log = temp_file("nxl");
+    DWORD code = 0;
+    CHECK_MSG(run_child("crash_trap", report, log, code, true), "child did not finish within 30 s");
+    CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+    CHECK_MSG(has(read_file(report), "HOST EXCEPTION 0xE0000001"), "text report missing beside minidump");
+    CHECK_MSG(valid_minidump(read_file(dump_path(report))), "minidump missing MDMP header");
+    remove_temp(report);
+    remove_temp(log);
+}
+
+NXTEST(child_stack_overflow_writes_minidump) {
+    const std::string report = temp_file("nxr");
+    const std::string log = temp_file("nxl");
+    DWORD code = 0;
+    CHECK_MSG(run_child("crash_stackoverflow", report, log, code, true), "child did not finish within 30 s");
+    CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+    CHECK_MSG(has(read_file(report), "EXCEPTION 0xC00000FD"), "text report missing beside minidump");
+    CHECK_MSG(valid_minidump(read_file(dump_path(report))), "minidump missing MDMP header");
+    remove_temp(report);
+    remove_temp(log);
+}
+
+NXTEST(child_text_report_survives_minidump_failure) {
+    const std::string report = temp_file("nxr");
+    const std::string log = temp_file("nxl");
+    const std::string dmp = dump_path(report);
+    // Hold the dump path open without sharing: MiniDumpWriteDump cannot replace it, but the text report must still be written
+    // and the process must still exit with the normal crash code.
+    HANDLE lock = CreateFileA(dmp.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(lock != INVALID_HANDLE_VALUE);
+    DWORD code = 0;
+    CHECK_MSG(run_child("crash_av", report, log, code, true), "child did not finish within 30 s");
+    CloseHandle(lock);
+    CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+    CHECK_MSG(has(read_file(report), "HOST EXCEPTION 0xC0000005"), "text report lost when the minidump failed");
+    CHECK_MSG(has(read_file(log), "minidump could not be written"), "minidump failure was not logged");
+    remove_temp(report);
+    remove_temp(log);
+}
+
+NXTEST(minidump_path_is_validated_at_install) {
+    const std::string report = temp_file("nxr");
+    _putenv_s("NXRT_DIAG_MINIDUMP", "");
+    nxrt::CrashOptions o;
+    o.report_path = report.c_str();
+    o.terminate = false;
+    nxrt::crash_install(o);
+    CHECK_MSG(nxrt::crash_minidump_path().empty(), "minidump must default to off");
+    nxrt::crash_uninstall();
+    _putenv_s("NXRT_DIAG_MINIDUMP", "1");
+    nxrt::crash_install(o);
+    const std::string derived = nxrt::crash_minidump_path();
+    nxrt::crash_uninstall();
+    _putenv_s("NXRT_DIAG_MINIDUMP", "");
+    CHECK_MSG(derived == dump_path(report), derived);
+    remove_temp(report);
+}
+
+NXTEST(error_name_catalog_is_stable) {
+    CHECK(std::strcmp(nxrt::crash_error_name(0xC0000005u), "access_violation") == 0);
+    CHECK(std::strcmp(nxrt::crash_error_name(0xC00000FDu), "stack_overflow") == 0);
+    CHECK(std::strcmp(nxrt::crash_error_name(0xE0000001u), "guest_trap") == 0);
+    CHECK(std::strcmp(nxrt::crash_error_name(0xC0000374u), "heap_corruption") == 0);
+    CHECK(std::strcmp(nxrt::crash_error_name(0x12345678u), "unknown") == 0);
 }
 
 NXTEST(child_guest_trap_terminates_and_logs) {

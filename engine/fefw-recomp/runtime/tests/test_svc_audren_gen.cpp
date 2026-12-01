@@ -15,12 +15,14 @@
 // Node ids: final mix 1, sub mix 2, voice 3, sink 4. Constants::InvalidNodeId is the id of the clear and the sink commands.
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "../src/services/audren/Server/CommandGenerator.h"
 #include "../src/services/audren/Server/CommandProcessingTimeEstimatorVersion5.h"
+#include "../src/services/audren/Server/MemoryPool/PoolMapper.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(svc_audren_gen)
@@ -71,6 +73,7 @@ struct Rig {
 
     EffectContext effectContext;
     SinkContext sinkContext;
+    std::vector<MemoryPoolInfo> sinkPools{MemoryPoolInfo::Create(MemoryPoolInfo::LocationType::Cpu)};  // outlives an AddressInfo
     SplitterContext splitterContext;
 
     std::unique_ptr<FakePerformanceManager> performance;
@@ -199,6 +202,38 @@ void SetDeviceSink(Rig& rig) {
     sink->Parameter.input_count = 2;
     sink->Parameter.input[0] = 0;
     sink->Parameter.input[1] = 1;
+    rig.sinkContext.GetSinkSlot(0) = std::move(sink);
+}
+
+// A circular buffer sink in the state StateUpdater leaves before command generation: attached to a mapped memory pool, with a write
+// position. A sink that never ran Update has no AddressInfo, and GenerateCircularBuffer would carry its zero address into the command.
+void SetCircularBufferSink(Rig& rig) {
+    PoolMapper mapper(0, Span<MemoryPoolInfo>(rig.sinkPools), false);
+    MemoryPoolInParameter in{};
+    in.cpu_address = 0x1000;
+    in.size = 0x4000;
+    in.state = MemoryPoolUserState::RequestAttach;
+    MemoryPoolOutStatus out{};
+    CHECK(mapper.Update(rig.sinkPools[0], in, out) == PoolMapper::UpdateResult::Success);
+
+    CircularBufferParameter parameter{};
+    parameter.buffer_address = 0x2000;   // inside [0x1000, 0x5000)
+    parameter.buffer_size = 0x800;
+    parameter.input_count = 2;
+    parameter.sample_count = 240;
+
+    SinkInParameter sink_in{};
+    sink_in.type = SinkType::CircularBuffer;
+    sink_in.is_used = true;
+    sink_in.node_id = kSinkNode;
+    std::memcpy(sink_in.specific_data, &parameter, sizeof parameter);
+
+    auto sink = std::make_unique<CircularBufferSink>();
+    BehaviourParameter::ErrorInfo err{};
+    SinkOutStatus status{};
+    sink->Update(err, sink_in, status, mapper);
+    CHECK(err.error_code == ResultCode::Success);
+    sink->CurrentWriteOffset = 0x40;
     rig.sinkContext.GetSinkSlot(0) = std::move(sink);
 }
 
@@ -402,13 +437,7 @@ NXTEST(circular_buffer_sink) {
     Rig rig(BehaviourInfo::Revision7, 2, 1, 1, 0);
     SetFinalMix(rig, 2);
     SetVoice(rig, 48000, 1.0f, Constants::FinalMixId);
-
-    auto sink = std::make_unique<CircularBufferSink>();
-    sink->Type = SinkType::CircularBuffer;
-    sink->IsUsed = true;
-    sink->NodeId = kSinkNode;
-    sink->CurrentWriteOffset = 0x40;
-    rig.sinkContext.GetSinkSlot(0) = std::move(sink);
+    SetCircularBufferSink(rig);
 
     rig.GenerateAll();
 
@@ -424,6 +453,7 @@ NXTEST(circular_buffer_sink) {
         CHECK(circular != nullptr);
         if (circular) {
             CHECK_EQ(circular->NodeId, Constants::InvalidNodeId);
+            CHECK_EQ(circular->CircularBuffer, 0x2000u);
             CHECK_EQ(circular->CurrentOffset, 0x40u);
         }
     }

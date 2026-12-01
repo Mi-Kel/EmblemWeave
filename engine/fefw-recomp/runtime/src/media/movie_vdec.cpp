@@ -602,8 +602,8 @@ Av1 open_av1(Decoder& d, const std::vector<uint8_t>& config) {
 void worker_main(Decoder* d) {
     decoder_thread_begin("movie-vdec");
     Av1 av1;
-    uint64_t gen = d->generation;
     std::unique_lock<std::mutex> lk(d->mu);
+    uint64_t gen = d->generation;
     for (;;) {
         const auto can_work = [&] { return d->stop || (!d->queue.empty() && d->decoded.size() < g_ahead); };
         while (!can_work()) {
@@ -616,10 +616,13 @@ void worker_main(Decoder* d) {
         }
         if (d->stop) break;
         if (gen != d->generation) {
+            gen = d->generation;
+            lk.unlock();
             if (av1.dav1d) dav1d_close(&av1.dav1d);
             if (av1.ff) ffmpeg::close(av1.ff);
             av1 = {};
-            gen = d->generation;
+            lk.lock();
+            continue;
         }
         Packet k = std::move(d->queue.front());
         d->queue.pop_front();

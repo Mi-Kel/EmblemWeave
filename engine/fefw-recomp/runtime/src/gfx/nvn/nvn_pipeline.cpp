@@ -966,8 +966,10 @@ const ProgLayout* alpha_layout_cached(const ProgLayout& base) {
     Slot& s = cache[(reinterpret_cast<uintptr_t>(&base) >> 4) & 63];
     if (s.base == &base) return s.alpha;
     const ProgLayout* a = alpha_layout(base);
-    s.base = &base;
-    s.alpha = a;
+    if (a != &base) {
+        s.base = &base;
+        s.alpha = a;
+    }
     return a;
 }
 

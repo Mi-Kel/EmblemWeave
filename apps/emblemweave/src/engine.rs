@@ -1400,6 +1400,17 @@ fn last_build_target(lines: &[String]) -> Option<String> {
     })
 }
 
+/// The target that was running when the first error appeared. Ninja may print
+/// in-flight jobs after a failure, so the last target in the whole log can name
+/// a job that succeeded; the line before the error is the one that failed.
+fn failing_build_target(lines: &[String]) -> Option<String> {
+    let end = lines
+        .iter()
+        .position(|l| error_line(l))
+        .unwrap_or(lines.len());
+    last_build_target(&lines[..end])
+}
+
 fn reason_from(lines: &[String]) -> String {
     match lines.iter().find(|l| error_line(l)) {
         Some(err) => err.clone(),
@@ -1458,7 +1469,7 @@ pub fn verify_log_text(text: &str) -> String {
         .filter(|l| !l.trim().is_empty())
         .map(|l| l.to_string())
         .collect();
-    if let Some(target) = last_build_target(&all) {
+    if let Some(target) = failing_build_target(&all) {
         out.push_str(&format!("\nlast target: {target}\n"));
     }
     if !all.is_empty() {
@@ -1896,7 +1907,7 @@ fn run_env(
         // The Ninja line that names the object, depfile or PCH being built. It is
         // the only place a bare `path too long` says what path it refused, and it
         // tells automatic recovery whether the precompiled header was involved.
-        let at = last_build_target(&lines)
+        let at = failing_build_target(&lines)
             .map(|t| format!("\n\nThe failure was while building:\n{t}"))
             .unwrap_or_default();
         if said.is_empty() {
@@ -2289,7 +2300,8 @@ fn config_dirs(builds: &Path) -> Vec<PathBuf> {
 }
 
 /// Remove only CMake's generated configuration for one build folder. Fetched
-/// `_deps` sources and compiled objects stay, so a reconfigure is cheap.
+/// `_deps` sources stay, so the next configure does not download them again;
+/// objects go with CMakeFiles, which is what makes a source-path change safe.
 fn clear_config_files(config: &Path) {
     for name in [
         "CMakeCache.txt",
@@ -7814,6 +7826,28 @@ mod tests {
             "{report}"
         );
         assert!(report.contains("short temporary junction"), "{report}");
+    }
+
+    #[test]
+    fn the_failing_target_is_the_one_before_the_error() {
+        let lines: Vec<String> = [
+            "[1/3] Building CXX object runtime/CMakeFiles/runtime.dir/main.cpp.obj",
+            "main.cpp(4): error: expected ';'",
+            "[2/3] Building CXX object runtime/CMakeFiles/runtime.dir/other.cpp.obj",
+            "[3/3] Linking CXX executable fefw.exe",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            super::failing_build_target(&lines).as_deref(),
+            Some("[1/3] Building CXX object runtime/CMakeFiles/runtime.dir/main.cpp.obj")
+        );
+        // The last line is a job that finished after the failure, not the one to blame.
+        assert_eq!(
+            super::last_build_target(&lines).as_deref(),
+            Some("[3/3] Linking CXX executable fefw.exe")
+        );
     }
 
     #[test]

@@ -82,6 +82,11 @@ void remove_log_files(const std::string& p) {
     std::remove(prev.c_str());
 }
 
+void remove_log_chain(const std::string& p, int backups) {
+    remove_log_files(p);
+    for (int i = 1; i <= backups; ++i) std::remove((p + "." + std::to_string(i)).c_str());
+}
+
 std::string read_file(const std::string& p) {
     std::string out;
     std::FILE* f = std::fopen(p.c_str(), "rb");
@@ -284,6 +289,64 @@ NXTEST(log_prev_rotation_on_second_init) {
     remove_log_files(p);
     CHECK(!file_exists(p));
     CHECK(!file_exists(prev));
+}
+
+NXTEST(log_size_rotation_is_bounded_and_numbered) {
+    std::string p = temp_path("size_rotate");
+    REQUIRE(!p.empty());
+    remove_log_chain(p, 2);
+    clear_env();
+    config_clear();
+    LogOptions o;
+    o.path = p.c_str();
+    o.level = LogLevel::Info;
+    o.to_stderr = false;
+    o.keep_previous = false;
+    o.max_mb = 1;
+    o.backups = 2;
+    log_init(o);
+
+    // Each line is just under the logger's 2000-byte message cap, so 1500 lines rotate the 1 MiB file twice. The first
+    // marker must have moved through .1 into .2, and no .3 may exist.
+    const std::string fill(1800, 'x');
+    for (int i = 0; i < 1500; ++i) logf(LogLevel::Info, "rot", "%04d %s", i, fill.c_str());
+    log_shutdown();
+
+    constexpr size_t kOneMiB = 1u << 20;
+    CHECK(file_exists(p));
+    CHECK(file_exists(p + ".1"));
+    CHECK(file_exists(p + ".2"));
+    CHECK(!file_exists(p + ".3"));
+    CHECK(read_file(p).size() <= kOneMiB + 2200);
+    CHECK(read_file(p + ".1").size() <= kOneMiB + 2200);
+    CHECK(read_file(p + ".2").size() <= kOneMiB + 2200);
+    CHECK(contains(read_file(p + ".2"), "rot: 0000"));
+    CHECK(!contains(read_file(p), "rot: 0000"));
+    remove_log_chain(p, 2);
+}
+
+NXTEST(log_size_rotation_with_zero_backups_discards_old_data) {
+    std::string p = temp_path("size_no_backup");
+    REQUIRE(!p.empty());
+    remove_log_chain(p, 1);
+    clear_env();
+    config_clear();
+    LogOptions o;
+    o.path = p.c_str();
+    o.level = LogLevel::Info;
+    o.to_stderr = false;
+    o.keep_previous = false;
+    o.max_mb = 1;
+    o.backups = 0;
+    log_init(o);
+    const std::string fill(1800, 'y');
+    for (int i = 0; i < 700; ++i) logf(LogLevel::Info, "rot", "%04d %s", i, fill.c_str());
+    log_shutdown();
+
+    CHECK(file_exists(p));
+    CHECK(!file_exists(p + ".1"));
+    CHECK(read_file(p).size() <= (1u << 20) + 2200);
+    remove_log_chain(p, 1);
 }
 
 NXTEST(log_env_level_overrides_options) {

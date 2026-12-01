@@ -126,7 +126,9 @@ struct State {
     std::atomic<bool> cloth_match{false};       // [fefw] cloth_gravity = match (default: accel)
     std::atomic<bool> cloth_logged{false};
     float tick_acc = 0.0f;                      // main thread (frame_step)
-    std::atomic<uint64_t> applied[kGroups] = {};
+    // Separate cache line from the read-mostly per-frame fields above so worker-thread counter flushes
+    // do not invalidate on/skip/s on every other core.
+    alignas(64) std::atomic<uint64_t> applied[kGroups] = {};
     std::atomic<uint64_t> quake_held{0};
     std::atomic<void (*)(::Ctx*)> quake_rest{nullptr};   // f_11eb084, looked up at the first quake (the modules register after play mode starts)
     std::atomic<int> quake_state{0};            // 0 not looked up, 1 found, -1 missing
@@ -149,7 +151,36 @@ inline float count_scale(Group g) {
     return s.s_count.load(std::memory_order_relaxed);
 }
 inline bool full(float s) { return s >= 0.999f; }
-inline void count(Group g) { st().applied[g].fetch_add(1, std::memory_order_relaxed); }
+// The cloth blend hook writes the k it computes into the caller's live stack slot at sp + 0x50. Guest stacks are ordinary host memory but lie
+// outside the heap page table, so mem::is_mapped() has to query the OS for them. That is far too expensive for a hook called tens of
+// thousands of times a second, but the answer cannot change while a thread is running on its stack: validate each stack page once per thread,
+// then only compare the page. A slot that crosses a page boundary is still checked as the whole 4-byte range.
+inline bool stack_slot_writable(uint64_t sp) {
+    if (sp < 0x10000 || sp > UINT64_MAX - 0x50) return false;
+    const uint64_t slot = sp + 0x50;
+    const uint64_t page = slot & ~static_cast<uint64_t>(mem::kPage - 1);
+    if ((slot & (mem::kPage - 1)) > mem::kPage - 4) return mem::is_mapped(slot, 4);   // crosses into the next page: do not cache the page alone
+    thread_local uint64_t checked_page = 0;
+    thread_local bool checked_ok = false;
+    if (page != checked_page) {
+        checked_page = page;
+        checked_ok = mem::is_mapped(slot, 4);
+    }
+    return checked_ok;
+}
+inline void count(Group g) {
+    // Cloth and physics hooks fire hundreds of thousands of times per second across worker threads;
+    // batch them per thread so they do not contend on a single shared atomic cache line.
+    if (g == kCloth || g == kPhysics) {
+        thread_local uint32_t pending[kGroups] = {};
+        if (++pending[g] >= 64) {
+            st().applied[g].fetch_add(pending[g], std::memory_order_relaxed);
+            pending[g] = 0;
+        }
+        return;
+    }
+    st().applied[g].fetch_add(1, std::memory_order_relaxed);
+}
 
 inline float bits_f(uint32_t b) {
     float f;
@@ -229,7 +260,11 @@ void hook_cloth_blend(::Ctx* c, uint64_t, void*) {
     if (full(s) || !(q >= 0.0f && q <= 1.0f)) return;
     const float qs = pow_cached(q, s), k = 1.0f - qs;
     c->v[1].f[0] = qs;
-    if (mem::is_mapped(c->x[31] + 0x50, 4)) std::memcpy(reinterpret_cast<void*>(c->x[31] + 0x50), &k, 4);
+    // sp + 0x50 is this function's own live stack slot (written before 0xa68738 and reloaded right after).
+    // Do not call mem::is_mapped() here on every call: guest stacks lie outside the heap page table, so it
+    // acquires the global g_heap_mu mutex and runs a VirtualQuery() syscall. stack_slot_writable() caches
+    // that answer per stack page per thread.
+    if (stack_slot_writable(c->x[31])) std::memcpy(reinterpret_cast<void*>(c->x[31] + 0x50), &k, 4);
     count(kCloth);
 }
 // the velocity kept per step: s2 = 1 - damping -> ^s

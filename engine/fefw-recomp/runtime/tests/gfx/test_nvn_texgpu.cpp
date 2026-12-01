@@ -31,6 +31,7 @@
 #include "nxrt/gfx_tuning.h"
 #include "tegra_tiling.h"
 #include "test_framework.h"
+#include "astc_test_util.h"
 NXTEST_GROUP(gfx_nvn_texgpu)
 
 namespace nxrt::nvn::be::gpu {
@@ -113,6 +114,41 @@ void fill_random(std::vector<uint8_t>& v, uint32_t seed) {
 
 // Writes the linear image into the tiled storage (what the game does with its memory).
 void tile_into_storage(Tex& x) { tegra::tile(x.L.desc, x.L.layout, x.lin.data(), x.mem.data()); }
+
+// A rewrite of the storage must settle on the format the new content asks for, with a finished background job behind it.
+void check_rewrite_settles(Device& dev, Tex& x, VkFormat expected) {
+    (void)dev;
+    namespace tp = nxrt::nvn::be::texprep;
+    tp::wait_idle_for_test();
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    gpu::run_frame_sync([&](Frame& f) {
+        gpu::tex_ensure_current(x.t.get(), f);
+        format = gpu::tex_vk_format(x.t.get());
+    });
+    CHECK_EQ(format, expected);
+    tp::wait_idle_for_test();
+}
+
+// A valid constant-colour void-extent block for every block of every level. The four 16-bit colour words are seeded, so two calls
+// with different seeds give different content; `opaque` forces the alpha word to 1.0 for tests that need an alpha-free image.
+void fill_astc_void_extent(Tex& x, uint32_t seed, bool opaque) {
+    std::mt19937 rng(seed);
+    for (const tegra::LevelLayout& lv : x.L.layout.levels) {
+        for (uint32_t y = 0; y < lv.blocks_y; ++y) {
+            for (uint32_t bx = 0; bx < lv.blocks_x; ++bx) {
+                uint8_t* blk = x.lin.data() + lv.linear_offset + y * lv.linear_row_stride + bx * 16;
+                blk[0] = 0xFC;
+                blk[1] = 0xFD;
+                std::memset(blk + 2, 0xFF, 6);
+                uint16_t c[4];
+                for (uint16_t& v : c) v = static_cast<uint16_t>(rng());
+                if (opaque) c[3] = 0xFFFF;
+                std::memcpy(blk + 8, c, 8);
+            }
+        }
+    }
+    tile_into_storage(x);
+}
 
 // Copies every level and layer of the image into a host buffer (tight rows: the same layout as the linear image). The image is moved
 // to TRANSFER_SRC and back to the layout it had.
@@ -253,6 +289,7 @@ NXTEST(upload_readback_formats) {
 
 // ---- 3: ASTC 5x4 becomes BC7 when the GPU has no ASTC -----------------------------------------------------------------------
 NXTEST(astc_becomes_bc7) {
+    if (!astctest::transcoder_or_skip()) return;
     Rig r;
     if (!bring_up(r)) {
         CHECK(false);
@@ -1169,6 +1206,7 @@ void cache_entry_case(const char* what, VkFormat entry) {
 }  // namespace
 
 NXTEST(astc_with_rgba8_and_bc5_cache_entries) {
+    if (!astctest::transcoder_or_skip()) return;
     cache_entry_case("RGBA8 cache entry: the image is R8G8B8A8_UNORM and reads back as the entry", VK_FORMAT_R8G8B8A8_UNORM);
     cache_entry_case("BC5 cache entry: the image is BC5_UNORM and the upload completes", VK_FORMAT_BC5_UNORM_BLOCK);
 }
@@ -1317,6 +1355,7 @@ NXTEST(texprep_background_upload) {
 // block row from their distinct rows); the image must hold exactly the whole stand-in. Its job's result then replaces it; an upload asked for while
 // the job is not done keeps the stand-in (standin_keep) instead of preparing the texture on the render thread.
 NXTEST(compact_standin_upload_and_replacement) {
+    if (!astctest::transcoder_or_skip()) return;
     // the CPU texture path ([gfx] astc_gpu = off): with the GPU ASTC transcode (upstream 0.2.0, on by default on a discrete GPU) the
     // render thread transcodes on the GPU instead of uploading a stand-in, and its BC7 differs from bc7e's (test_nvn_astc_gpu covers it)
     config_set("gfx", "astc_gpu", "off");
@@ -1392,6 +1431,7 @@ NXTEST(compact_standin_upload_and_replacement) {
 // The image must keep the final blocks: final_uploaded clears the stand-in marker, and the next ensure used to read that as "no stand-in yet" and
 // put a quick stand-in back over the final image.
 NXTEST(a_redundant_dirty_keeps_the_uploaded_result) {
+    if (!astctest::transcoder_or_skip()) return;
     config_set("gfx", "astc_gpu", "off");
     struct Restore { ~Restore() { config_set("gfx", "astc_gpu", "auto"); } } restore;
     Rig r;

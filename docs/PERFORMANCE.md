@@ -17,6 +17,37 @@ instruction-cache footprint for the same code. It is a small win, measured rathe
 The build also removes the `RCX*.tmp` scratch files lld leaves behind when a link is interrupted. One build folder had
 eight of them, 1.2 GB in total, none of them ever read again.
 
+## This pass: submission allocations and a game-sourced frame-time graph
+
+Two render-thread allocations were removed from the present path. `Renderer::end_frame` and
+`nvn::gpu::flush_batch` each built a `std::vector<VkCommandBufferSubmitInfo>` for every `vkQueueSubmit2`, including
+the normal single-frame case. Both now fill a 64-entry stack array and allocate only when a submission really has more
+than 64 command buffers. The array is 2 KiB of stack in a function that already waits on the queue; it replaces a heap
+allocation and a free per submit. This is a structural CPU-overhead reduction, not a frame-rate claim.
+
+The adaptive controller's 30-frame refresh in `gfx/perf.cpp` used to allocate six vectors and walk them again for each
+mean. It now uses one fixed 300-entry window, accumulates every mean in the same pass that copies the frame times, and
+sorts only the frame-time window for the percentiles. The same refresh keeps the newest 120 times in presentation order.
+`perf_status.json` publishes them as `frame_history_ms`; the launcher reads the field with a serde default so an older
+runtime snapshot still loads, and the Performance page draws the runtime's samples instead of estimating a graph from
+aggregates. The samples are wall time between presented frames; menu frames are excluded by the controller.
+
+| Change | Before | After | How it was measured |
+| --- | ---: | ---: | --- |
+| `nxrt_gfx_demo`, headless, 3840x2160, immediate, 120k frames | 15,614 fps median (11,337–16,623 over six runs) | 15,906 fps median (13,756–16,493 over six runs) | six alternating baseline/after runs on the same RX 7900 XT; the 1.9% median difference is inside the ±20% run-to-run spread, so no FPS improvement is claimed |
+| Submit-info allocation per `vkQueueSubmit2` | one `std::vector` allocation and free | none for submissions of 64 or fewer command buffers | code-level; the demo has too few submissions to isolate the allocator |
+| Controller refresh allocations | six vectors every 30 frames | none | `gfx_perf`; the controller tests cover the percentiles, lows, classification and history order |
+
+`gfx_perf` (6/6), `gfx_fps_stats` (8/8), `gfx_pacing` (5/5), `gfx_present` (5/5), `gfx_present_policy` (9/9) and
+`gfx_renderer_profiling` (4/4) pass. The full `nxrt_gfx_tests --all` run is 636 passed and 20 failed; the same 20
+fail on the unmodified baseline in this environment (missing Vulkan validation layer, shader corpus and test INI), so
+they are not regressions from this pass. `cargo test -p emblemweave` is 664 passed and 2 failed for the same reason as
+before: both failures need the external `Trinity/shared` checkout.
+
+No gameplay FPS number is claimed. The shipping replay path needs a game dump and its shader cache, neither of which is
+present here; the demo is one draw per frame and cannot show a replay-submission win. The next useful measurement is the
+`gfx_nvn_scene_stress` benchmark on a machine with `work/shader_cache`.
+
 ## This pass: the launcher's caption and the frame counters
 
 | Change | Before | After | How it was measured |

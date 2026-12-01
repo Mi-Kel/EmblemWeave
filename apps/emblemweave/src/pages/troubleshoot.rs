@@ -25,6 +25,7 @@ pub struct Ui {
     pub scratch_scan: Option<std::sync::mpsc::Receiver<Result<Vec<crate::engine::ExternalBuild>, String>>>,
 }
 
+#[cfg(windows)]
 fn start_scratch_scan(app: &mut App) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -34,6 +35,7 @@ fn start_scratch_scan(app: &mut App) {
     app.trouble_ui.scratch_scan = Some(rx);
 }
 
+#[cfg(windows)]
 fn poll_scratch_scan(app: &mut App, ctx: &egui::Context) {
     let Some(rx) = app.trouble_ui.scratch_scan.take() else {
         return;
@@ -53,6 +55,7 @@ fn poll_scratch_scan(app: &mut App, ctx: &egui::Context) {
 /// List and remove the per-checkout external fallback builds. Nothing is
 /// deleted here: the button opens the same confirmation used by the other
 /// destructive actions, and the engine re-checks the folder before removing it.
+#[cfg(windows)]
 fn scratch_folders(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
     let base = crate::engine::external_build_base();
     let current = crate::engine::root().map(|r| std::fs::canonicalize(&r).unwrap_or(r));
@@ -198,10 +201,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         "The usual causes, the checks this launcher already runs, and one report to attach when none of it matches.",
     );
 
-    if app.trouble_ui.scratch.is_none() && app.trouble_ui.scratch_scan.is_none() {
-        start_scratch_scan(app);
+    #[cfg(windows)]
+    {
+        if app.trouble_ui.scratch.is_none() && app.trouble_ui.scratch_scan.is_none() {
+            start_scratch_scan(app);
+        }
+        poll_scratch_scan(app, ui.ctx());
     }
-    poll_scratch_scan(app, ui.ctx());
 
     let (data_tone, data_text) = data_status(app);
     let (tools_tone, tools_text) = tool_status();
@@ -351,6 +357,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     });
 
+    #[cfg(windows)]
     scratch_folders(app, ui, &p);
 
     widgets::section(ui, &p, "The graphics device was lost at startup (#72)", |ui| {

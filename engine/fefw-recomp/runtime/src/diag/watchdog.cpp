@@ -320,6 +320,14 @@ std::string dump_text(ThreadDumpTiming* timing = nullptr) {
         out += f;
         out += '\n';
     }
+    out += "recent runtime events (oldest first):\n";
+    const std::vector<std::string> events = diag_recent_events();
+    if (events.empty()) out += "  (none)\n";
+    for (const std::string& e : events) {
+        out += "  ";
+        out += e;
+        out += '\n';
+    }
     return out;
 }
 
@@ -363,6 +371,9 @@ std::string extra_reports() {
 // Header line, then the thread dump. Goes to the log and the report file; returns the full text for on_fire.
 std::string emit_dump(const std::string& report_path, const std::string& header) {
     std::string text = header;
+    text += '\n';
+    text += "runtime session: ";
+    text += diag_session_id();
     text += '\n';
     text += memory_text();
     text += dump_text();
@@ -458,6 +469,7 @@ void run_loop(Control* c) {
         const bool own = GetFileAttributesA(own_request.c_str()) != INVALID_FILE_ATTRIBUTES;
         if (own || GetFileAttributesA(c->request_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
             DeleteFileA(own ? own_request.c_str() : c->request_path.c_str());
+            diag_note_event("watchdog", "thread dump requested");
             std::string header;
             appendf(header, "THREAD DUMP REQUESTED (frame count %llu)", static_cast<unsigned long long>(frames));
             emit_dump(c->report_path, header);
@@ -472,6 +484,7 @@ void run_loop(Control* c) {
         const double idle_s = std::chrono::duration<double>(now - last_change).count();
         if (!fired && idle_s >= c->threshold_s) {
             fired = true;
+            diag_note_event("watchdog", "freeze detected: no frame tick");
             std::string header;
             appendf(header, "FREEZE: no frame tick for %.1f s (frame count %llu)", idle_s,
                     static_cast<unsigned long long>(frames));

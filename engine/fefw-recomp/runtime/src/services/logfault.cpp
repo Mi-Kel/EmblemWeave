@@ -309,6 +309,9 @@ std::string build_report(uint64_t code, uint32_t policy, uint64_t pid, const uin
     std::string out;
     char b[256];
     out += "nxrt fatal report\n";
+    out += "  runtime session: ";
+    out += diag_session_id();
+    out += "\n";
     out += "  ResultCode: " + format_result(code) + "\n";
     std::snprintf(b, sizeof b, "  FatalPolicy: %s (%u)\n", policy_name(policy), policy);
     out += b;
@@ -368,6 +371,7 @@ void write_file(const std::string& path, const std::string& text) {
 
 // The whole flow of a fatal throw: report (log, file), fatal event, terminate unless [fatal] terminate is false.
 uint32_t throw_fatal(uint64_t code, uint32_t policy, uint64_t pid, const uint8_t* ctx) {
+    diag_note_event("fatal", "guest requested a fatal report");
     const std::string report = build_report(code, policy, pid, ctx);
     size_t s = 0;
     while (s < report.size()) {

@@ -47,7 +47,9 @@ bool init(const InitOptions& opt) {
     LogOptions lo;
     lo.path = opt.log_path;
     log_init(lo);
-    NXLOG_I("runtime", "nxrt starting (ABI %s)", abi_source());
+    diag_session_begin();
+    NXLOG_I("runtime", "nxrt starting (ABI %s, session %s)", abi_source(), diag_session_id());
+    diag_note_event("runtime", "initialisation started");
     if (opt.load_symbols) {
         size_t n = symbols_load_map();
         NXLOG_I("runtime", "host symbols: %zu from the linker map%s%s", n, n ? " " : " (no map next to the exe or in its PDB's folder: host frames show module+offset only)", n ? symbols_map_path().c_str() : "");
@@ -56,6 +58,7 @@ bool init(const InitOptions& opt) {
     bool ok = true;
     if (opt.memory_init && !mem::init()) {
         NXLOG_E("runtime", "address-space layout could not be reserved");
+        diag_note_event("memory", "fixed address-space layout could not be reserved");
         ok = false;
     }
     svc_init();
@@ -82,6 +85,7 @@ bool init(const InitOptions& opt) {
     ft::start_from_config();    // frame trace ([prof] trace); a no-op when unset
     tt::init();                 // test tooling (deterministic mode, scripted runs, traces); a no-op unless a [test] key asks for it
     timestep::init();           // real-time frame step for the game ([time] section; the hooks do nothing until the lifted game calls them)
+    diag_note_event("runtime", ok ? "initialisation complete" : "initialisation failed after workers started");
     g_up = ok;
     return ok;
 }
@@ -116,6 +120,7 @@ std::string summary() {
 void shutdown() {
     std::lock_guard<std::mutex> lk(g_lock);
     if (!g_init_started) return;
+    diag_note_event("runtime", "shutdown started");
     if (g_up) NXLOG_I("runtime", "end-of-run summary:\n%s", summary().c_str());
     timestep::shutdown();
     tt::shutdown();
@@ -135,6 +140,7 @@ void shutdown() {
         g_services_registered = false;
     }
     audio::stop_periodic_stats();
+    diag_note_event("runtime", "shutdown complete");
     log_flush();
     g_up = false;
     g_init_started = false;

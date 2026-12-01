@@ -82,11 +82,15 @@ void raise_peak(uint64_t f) {
 void write_limit_report(uint64_t footprint, uint64_t limit) {
     const CommitQuery q = query_commit();
     const uint64_t priv = q.bytes;
+    diag_note_event("memory", "host memory limit exceeded");
     char b[512];
     std::string text;
     std::snprintf(b, sizeof b, "MEMORY LIMIT EXCEEDED (reason: memory limit)\n  footprint %.2f GB is over the %.1f GB limit ([memory] limit_gb)\n",
                   static_cast<double>(footprint) / kBytesPerGb, static_cast<double>(limit) / kBytesPerGb);
     text += b;
+    text += "  runtime session: ";
+    text += diag_session_id();
+    text += "\n";
     if (q.ok && q.fallback) {
         std::snprintf(b, sizeof b,
                       "  commit %.2f GB (PagefileUsage fallback: PrivateUsage is unavailable, so the video-memory discount is not applied), "
@@ -105,6 +109,14 @@ void write_limit_report(uint64_t footprint, uint64_t limit) {
     }
     std::snprintf(b, sizeof b, "  presented frames: %llu\n", static_cast<unsigned long long>(diag_frame_count()));
     text += b;
+    text += "recent runtime events (oldest first):\n";
+    const auto events = diag_recent_events();
+    if (events.empty()) text += "  (none)\n";
+    for (const auto& e : events) {
+        text += "  ";
+        text += e;
+        text += '\n';
+    }
     text += frame_times_summary(30.0);
 
     const std::string path = crash_report_path();

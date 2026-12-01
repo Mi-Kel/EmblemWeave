@@ -12,6 +12,20 @@
 
 namespace nxrt {
 
+// ---- runtime session and recent diagnostic events -------------------------------------------------------------------
+// A short, random per-process identifier printed with crash/freeze reports and the start-of-run log line. It contains no
+// personal information; it exists so a report, its log and a user's description can be tied to the same run.
+const char* diag_session_id();
+// Starts a runtime session: keeps the process's id, resets the breadcrumb ring and its time origin. Called by runtime::init;
+// safe to call again (the id does not change within a process).
+void diag_session_begin();
+// Records one important lifecycle event (loader, hooks, mods, graphics device loss, a watchdog firing, ...). The ring keeps the
+// newest 32 entries and truncates long text; it is meant for state changes, not per-frame logging. Safe from any thread.
+void diag_note_event(const char* subsystem, const char* text);
+// The breadcrumb ring, oldest first, formatted for a report: "[  12.345 tid=1234 mods] ...".
+std::vector<std::string> diag_recent_events();
+void diag_clear_events();   // tests
+
 // ---- thread registry ------------------------------------------------------------------------------------------------
 // Every host thread that runs guest code (and the main thread) registers itself so that the crash handler can print its
 // Ctx and the watchdog can dump its stack. The registry is independent of the kernel's thread objects.
@@ -72,6 +86,7 @@ void crash_uninstall();
 //   host call stack (innermost first): module+0xOFFSET (symbol+0x..)   up to 32 frames, via RtlVirtualUnwind
 //   guest call stack (innermost first): f_<hex> ...        (lifted functions found on the host stack)
 //   threads: one line per registered thread (name, guest tid, lr)
+//   recent runtime events (oldest first): ...           (diag_note_event ring, including module and mod activity)
 //   last files opened (oldest first): ...
 //   last zstd error: ...                             (fefw_hle.cpp's last native zstd failure: newest recent-file entry, error, sizes)
 std::string crash_build_report(void* exception_pointers /* EXCEPTION_POINTERS* */);

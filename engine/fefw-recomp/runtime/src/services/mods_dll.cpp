@@ -21,6 +21,7 @@
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
 #include "nxrt/hooks.h"
@@ -441,6 +442,7 @@ void start_all() {
         if (rc != 0) {
             withdraw(m);
             NXLOG_W(kTag, "%s: declined to start (nxmod_init returned %d); its hooks are removed", m->name.c_str(), rc);
+            diag_note_event("mods", (m->name + ": declined at nxmod_init").c_str());
             continue;   // the DLL stays loaded: it may still own memory the runtime saw
         }
         {
@@ -449,6 +451,7 @@ void start_all() {
                 if (p.owner == m) p.live = true;
         }
         NXLOG_I(kTag, "%s: code mod started (%zu hooks)", m->name.c_str(), m->hooks.size());
+        diag_note_event("mods", (m->name + ": started").c_str());
     }
 }
 
@@ -480,11 +483,13 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
     HMODULE dll = LoadLibraryExW((ec ? file : full).wstring().c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!dll) {
         NXLOG_E(kTag, "%s: cannot be loaded (Windows error %lu)", name.c_str(), static_cast<unsigned long>(GetLastError()));
+        diag_note_event("mods", (name + ": load failed").c_str());
         return;
     }
     const auto init = reinterpret_cast<NxModInitFn>(GetProcAddress(dll, "nxmod_init"));
     if (!init) {
         NXLOG_W(kTag, "%s: no nxmod_init export, not a code mod: unloaded", name.c_str());
+        diag_note_event("mods", (name + ": no nxmod_init export").c_str());
         FreeLibrary(dll);
         return;
     }
@@ -499,6 +504,7 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
         st().mods.push_back(m);
     }
     NXLOG_I(kTag, "%s: loaded, starts at the first frame", name.c_str());
+    diag_note_event("mods", (name + ": loaded").c_str());
     // nxmod_early (optional): before the game's file system is set up, so the mod can register file edits
     if (const auto early = reinterpret_cast<NxModEarlyFn>(GetProcAddress(dll, "nxmod_early"))) {
         st().in_init = m;
@@ -510,6 +516,7 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
             m->declined = true;
             withdraw(m);
             NXLOG_W(kTag, "%s: declined at load (nxmod_early returned %d): not started", name.c_str(), rc);
+            diag_note_event("mods", (name + ": declined at nxmod_early").c_str());
         }
     }
 }

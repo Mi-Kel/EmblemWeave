@@ -185,6 +185,7 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
                 static_cast<unsigned long>(tid));
     }
     appendf(out, "  in %s\n", symbols_describe(rip).c_str());
+    appendf(out, "  runtime session: %s\n", diag_session_id());
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
         const ULONG_PTR kind = rec->ExceptionInformation[0];
         const char* what = kind == 0 ? "reading" : kind == 1 ? "writing" : kind == 8 ? "executing" : "accessing";
@@ -267,6 +268,12 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
         appendf(out, "  %s tid=%lu guest_tid=%llu lr=%s\n", t.name.empty() ? "(unnamed)" : t.name.c_str(),
                 static_cast<unsigned long>(t.host_tid), static_cast<unsigned long long>(t.guest_tid), lrbuf);
     }
+
+    // Recent lifecycle events: the last subsystem that changed state, mods that loaded or declined, watchdog activity.
+    out += "recent runtime events (oldest first):\n";
+    const std::vector<std::string> events = diag_recent_events();
+    if (events.empty()) out += "  (none)\n";
+    for (const auto& e : events) appendf(out, "  %s\n", e.c_str());
 
     // Recent files, oldest first.
     const std::vector<std::string> files = diag_recent_files();
@@ -519,6 +526,7 @@ LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
 
 void crash_install(const CrashOptions& opt) {
     std::lock_guard<std::mutex> lk(g_install_mu);
+    (void)diag_session_id();   // generate the id now: the handler must not have to allocate it while the heap may be damaged
     g_path_given = opt.report_path != nullptr;
     g_path = opt.report_path ? opt.report_path : "";
     g_terminate = opt.terminate;

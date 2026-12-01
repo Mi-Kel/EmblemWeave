@@ -177,6 +177,10 @@ External specifications used as references:
 - Atmosphere libvapours `svc_results.hpp`: numeric result values, cited in `include/nxrt/kernel.h`. Values only.
 - libnx `sf/hipc.h` and `sf/cmif.h`: layouts. The packing functions in `tests/tools/gen_hipc_vectors.py` are re-implemented from these headers, as that script's header states, so this is not "no code copied". libnx is ISC licensed; its notice is in THIRD_PARTY_NOTICES.md.
 
+## Crash diagnostics
+
+A crash writes a text report (`<exe>_crash.txt` by default) with a stable `structured error: error=windows_exception:0x... name=...` line; the names are listed in `include/nxrt/diag.h`. Set `[diag] minidump = true` (`NXRT_DIAG_MINIDUMP=1`) to also write a Windows minidump beside it (`<report>.dmp`). The dump is best-effort and time-bounded: the text report is always written first, and a minidump failure only adds a warning to the log.
+
 ## Status and gaps
 
 - This runtime is the shipping execution path for Fortune's Weave on Windows x64. A real game session remains the acceptance test: the unit, integration and soak suites below do not by themselves prove game compatibility.

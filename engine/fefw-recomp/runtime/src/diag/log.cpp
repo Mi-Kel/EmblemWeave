@@ -325,4 +325,40 @@ void logf(LogLevel l, const char* tag, const char* fmt, ...) {
     va_end(ap);
 }
 
+void log_errorf(LogLevel l, const char* tag, const char* domain, uint32_t code, const char* fmt, ...) {
+    char body[kFormatBuffer];
+    body[0] = '\0';
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(body, sizeof body, fmt, ap);
+        va_end(ap);
+    }
+
+    std::string safe_domain;
+    for (const char* p = domain ? domain : "unknown"; *p && safe_domain.size() < 24; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+            safe_domain.push_back(static_cast<char>(c));
+        } else if (c >= 'A' && c <= 'Z') {
+            safe_domain.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            safe_domain.push_back('_');
+        }
+    }
+    if (safe_domain.empty()) safe_domain = "unknown";
+
+    char code_text[16];
+    std::snprintf(code_text, sizeof code_text, "0x%08X", code);
+    const std::string field = " error=" + safe_domain + ":" + code_text;
+    std::string message = body;
+    // Keep the structured field even when the message itself has to be cut.
+    if (message.size() + field.size() > kMaxMessage) {
+        const size_t room = field.size() < kMaxMessage ? kMaxMessage - field.size() : 0;
+        message.resize(std::min(message.size(), room));
+    }
+    message += field;
+    logf(l, tag, "%s", message.c_str());
+}
+
 }  // namespace nxrt

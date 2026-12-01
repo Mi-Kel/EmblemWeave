@@ -150,6 +150,34 @@ NXTEST(log_line_format_via_sink) {
     log_set_thread_name("");
 }
 
+NXTEST(log_error_field_is_stable_and_append_only) {
+    Capture cap;
+    SinkGuard sg(&cap);
+    quiet_init(LogLevel::Info);
+    log_errorf(LogLevel::Error, "fs", "FS", 0x123u, "open failed for %s", "romfs:/x");
+    REQUIRE(cap.lines.size() == 1);
+    const std::string& line = cap.lines[0];
+    CHECK(contains(line, " fs: open failed for romfs:/x error=fs:0x00000123"));
+    CHECK(line.rfind("[ ", 0) == 0);   // the existing prefix is untouched
+    CHECK(line.find("error=") == line.rfind("error="));
+
+    logf(LogLevel::Error, "fs", "ordinary line");
+    REQUIRE(cap.lines.size() == 2);
+    CHECK(contains(cap.lines[1], " fs: ordinary line"));
+    CHECK(!contains(cap.lines[1], "error="));
+}
+
+NXTEST(log_error_field_survives_length_limit) {
+    Capture cap;
+    SinkGuard sg(&cap);
+    quiet_init(LogLevel::Info);
+    const std::string big(2500, 'x');
+    log_errorf(LogLevel::Error, "big", "nvn", 0xC0000005u, "%s", big.c_str());
+    REQUIRE(cap.lines.size() == 1);
+    CHECK(contains(cap.lines[0], "error=nvn:0xC0000005"));
+    CHECK(cap.lines[0].size() < 2300);
+}
+
 NXTEST(log_unnamed_thread_shows_dash) {
     Capture cap;
     SinkGuard sg(&cap);

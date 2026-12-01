@@ -1143,7 +1143,15 @@ mod phase_d_tests {
         assert!(free > 0, "a real filesystem reports some free space");
         assert!(total >= free, "total cannot be smaller than available");
         assert_ne!(free, u64::MAX, "the old Unix stub is gone");
-        assert_eq!(get_free_space(dir.path()).unwrap(), free);
+        // Two statvfs calls, not one: another process can write to the filesystem between them (CI runs
+        // share a disk), so compare within a tolerance instead of for exact equality.
+        let again = get_free_space(dir.path()).unwrap();
+        assert_ne!(again, u64::MAX, "the wrapper must not fall back to the old stub");
+        let tolerance = (free / 100).max(16 * 1024 * 1024);
+        assert!(
+            again.abs_diff(free) <= tolerance,
+            "free space {again} and {free} differ by more than 1%"
+        );
     }
 
     #[cfg(unix)]

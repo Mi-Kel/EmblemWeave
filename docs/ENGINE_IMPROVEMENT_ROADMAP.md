@@ -79,7 +79,7 @@ Maturity labels used here:
 | Shader/pipeline caches | `src/gfx/nvn/nvn_shaders.cpp`, `nvn_pipeline.cpp`, `nvn_gpl.cpp` | Implemented | Cache/prewarm/GPL tests; `[nvn]` cache keys documented | Cache growth and invalidation need routine bounds/measurement |
 | Mods / Trinity / hooks | `src/services/mods_dll.cpp`, `mod_interfaces.cpp`, `src/core/hooks.cpp` | Implemented | `mod_api`; interface registry; hook tests | Hook chains have no owner/conflict metadata; removal is by id |
 | Overlay / in-game UI | `src/gfx/overlay.cpp`, `src/gfx/play` | Implemented | Graphics/play tests | Must not become a second source of truth for settings |
-| Diagnostics | `src/diag` | Implemented | `crash`, `diag_memory`, `watchdog`, `log_config`, `soak` | Text reports only; no minidump; no generic structured error-code field |
+| Diagnostics | `src/diag` | Implemented | `crash`, `diag_memory`, `watchdog`, `log_config`, `soak` | Text reports with an optional minidump and stable exception names; service result-code adoption and real-game validation remain |
 | Build and tests | `runtime/CMakeLists.txt`, `runtime/tests`, `runtime/scripts` | Implemented | 84 test groups; CTest; lift tests where toolchain exists | Local build-directory/cache fragility; no real-game test in CI |
 
 Existing infrastructure that must be reused, not duplicated:
@@ -230,6 +230,15 @@ without a debugger; report generation still succeeds for the existing crash mode
 
 **Risk:** minidump writing allocates and may deadlock in a damaged process. Keep it optional, time-bounded and
 outside the gameplay path; never make the text report depend on it.
+
+**Status (2026-12-01):** implemented in `eede03f9`. `[diag] minidump` (default off) derives `<report>.dmp` at
+install, writes it after the text report on a helper thread with a 5 s bound, and only logs a warning on failure.
+Reports carry `structured error: error=windows_exception:0x... name=...`, with the stable names in
+`crash_error_name`; `log_errorf` appends ` error=<domain>:0x<code>` without changing existing log lines. Tests
+cover `crash_av`, `crash_trap`, `crash_stackoverflow`, a locked dump path whose text report still succeeds, the
+install-time path check, and the unchanged logger format (crash 24/24, log_config 27/27, full suite 1034 passed /
+29 skipped). Still open: service call sites adopting `log_errorf`, real-game validation, and a privacy review of
+opt-in dump contents.
 
 ### P0-2: Reproducible build and test entry point
 

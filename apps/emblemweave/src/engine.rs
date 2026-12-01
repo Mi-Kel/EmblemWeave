@@ -2403,6 +2403,90 @@ fn fefw_build_args(
     args
 }
 
+/// One attempt at the fefw stage, with the short-root choice and the build
+/// runner separated so the external fallback can be tested without a real
+/// junction or PowerShell. The production caller passes `short_root_for` and
+/// `run_env`; the test passes a refused junction and a fake on-disk build.
+fn fefw_stage_attempt(
+    root: &Path,
+    builds: &Path,
+    build_view: &Path,
+    short_root: &mut Option<ShortRoot>,
+    active_builds: &mut PathBuf,
+    options: &BuildOptions,
+    mut resolve_short_root: impl FnMut(&Path) -> Result<(ShortRoot, Option<String>), String>,
+    run_build: impl FnOnce(&Path, Option<&Path>, &BuildOptions) -> Result<(), String>,
+    mut log: impl FnMut(&str),
+) -> Result<(), String> {
+    if options.short_path && short_root.is_none() {
+        match resolve_short_root(root)? {
+            (ShortRoot::Junction(view), _) => {
+                // The source spelling changes, so the normal release cache has
+                // to start over; its files are the same ones the junction names.
+                clear_config_files(&builds.join("release"));
+                *short_root = Some(ShortRoot::Junction(view));
+            }
+            (ShortRoot::External(dir), why) => {
+                if let Some(why) = why {
+                    log(&format!("the short junction could not be made: {why}"));
+                }
+                log(&format!(
+                    "building fefw.exe in the short external folder {}; the normal release folder and its PCH cache are left untouched",
+                    dir.display()
+                ));
+                // Only this fallback's generated configuration is cleared.
+                for config in config_dirs(&dir) {
+                    clear_config_files(&config);
+                }
+                *active_builds = dir.clone();
+                *short_root = Some(ShortRoot::External(dir));
+            }
+        }
+    }
+    let (fefw_root, external_dir): (&Path, Option<PathBuf>) =
+        match (&*short_root, options.short_path) {
+            (Some(ShortRoot::Junction(view)), true) => (view.path.as_path(), None),
+            (Some(ShortRoot::External(dir)), true) => {
+                let config = if options.pch { "release" } else { PCH_FALLBACK_CONFIG };
+                (build_view, Some(dir.join(config)))
+            }
+            _ => (build_view, None),
+        };
+    run_build(fefw_root, external_dir.as_deref(), options)?;
+    let copy_from = if let Some(dir) = &external_dir {
+        Some(dir.join("fefw.exe"))
+    } else if !options.pch {
+        Some(
+            fefw_root
+                .join("game-build")
+                .join("fefw")
+                .join("build")
+                .join(PCH_FALLBACK_CONFIG)
+                .join("fefw.exe"),
+        )
+    } else {
+        None
+    };
+    if let Some(from) = copy_from {
+        // The fallback's executable is copied beside the normal one: Play,
+        // verify_game_exe and the icon step all read the normal path.
+        let to = builds.join("release").join("fefw.exe");
+        copy_built_exe(&from, &to)?;
+        if external_dir.is_some() {
+            log(&format!(
+                "the short external build succeeded; fefw.exe is in the normal build folder ({})",
+                to.display()
+            ));
+        } else {
+            log(&format!(
+                "the build without precompiled headers succeeded; fefw.exe is in the normal build folder ({})",
+                to.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Filesystem work that has to happen before a retry, never during a build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuildRepair {
@@ -4312,85 +4396,32 @@ pub fn build(
     let mut short_root: Option<ShortRoot> = None;
     let mut active_builds = builds.clone();
     let fefw = |options: &BuildOptions, active_builds: &mut PathBuf| -> Result<(), String> {
-        if options.short_path && short_root.is_none() {
-            match short_root_for(&root)? {
-                (ShortRoot::Junction(view), _) => {
-                    // The source spelling changes, so the normal release cache has
-                    // to start over; its files are the same ones the junction names.
-                    clear_config_files(&builds.join("release"));
-                    short_root = Some(ShortRoot::Junction(view));
+        fefw_stage_attempt(
+            &root,
+            &builds,
+            build_view.path.as_path(),
+            &mut short_root,
+            active_builds,
+            options,
+            short_root_for,
+            |fefw_root, external_dir, options| {
+                // The launcher already ran vcvars64 through toolchain::init and
+                // passes its INCLUDE, LIB and PATH to this step. NX_ENV_READY stops
+                // build_fefw.ps1's env.cmd from running vcvars64 again: on a long
+                // inherited environment that second run crosses cmd.exe's
+                // 8191-character line limit. NX_JOBS is explicit so a recovery
+                // retry really changes the number of workers.
+                let jobs = options.jobs.to_string();
+                let mut envs: Vec<(&str, &str)> = vec![("NX_ENV_READY", "1"), ("NX_JOBS", &jobs)];
+                if let Some(vc) = &vc_env {
+                    envs.push(("NX_VCVARS", vc));
                 }
-                (ShortRoot::External(dir), why) => {
-                    if let Some(why) = why {
-                        ctx.log(format!("the short junction could not be made: {why}"));
-                    }
-                    ctx.log(format!(
-                        "building fefw.exe in the short external folder {}; the normal release folder and its PCH cache are left untouched",
-                        dir.display()
-                    ));
-                    // Only this fallback's generated configuration is cleared.
-                    for config in config_dirs(&dir) {
-                        clear_config_files(&config);
-                    }
-                    *active_builds = dir.clone();
-                    short_root = Some(ShortRoot::External(dir));
-                }
-            }
-        }
-        let (fefw_root, external_dir): (&Path, Option<PathBuf>) =
-            match (&short_root, options.short_path) {
-                (Some(ShortRoot::Junction(view)), true) => (view.path.as_path(), None),
-                (Some(ShortRoot::External(dir)), true) => {
-                    let config = if options.pch { "release" } else { PCH_FALLBACK_CONFIG };
-                    (build_view.path.as_path(), Some(dir.join(config)))
-                }
-                _ => (build_view.path.as_path(), None),
-            };
-        // The launcher already ran vcvars64 through toolchain::init and passes its
-        // INCLUDE, LIB and PATH to this step. NX_ENV_READY stops build_fefw.ps1's
-        // env.cmd from running vcvars64 again: on a long inherited environment that
-        // second run crosses cmd.exe's 8191-character line limit. NX_JOBS is
-        // explicit so a recovery retry really changes the number of workers.
-        let jobs = options.jobs.to_string();
-        let mut envs: Vec<(&str, &str)> = vec![("NX_ENV_READY", "1"), ("NX_JOBS", &jobs)];
-        if let Some(vc) = &vc_env {
-            envs.push(("NX_VCVARS", vc));
-        }
-        let args = fefw_build_args(options, fefw_root, external_dir.as_deref());
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_env(ctx, fefw_root, shell(), &refs, &envs)?;
-        let copy_from = if let Some(dir) = &external_dir {
-            Some(dir.join("fefw.exe"))
-        } else if !options.pch {
-            Some(
-                fefw_root
-                    .join("game-build")
-                    .join("fefw")
-                    .join("build")
-                    .join(PCH_FALLBACK_CONFIG)
-                    .join("fefw.exe"),
-            )
-        } else {
-            None
-        };
-        if let Some(from) = copy_from {
-            // The fallback's executable is copied beside the normal one: Play,
-            // verify_game_exe and the icon step all read the normal path.
-            let to = builds.join("release").join("fefw.exe");
-            copy_built_exe(&from, &to)?;
-            if external_dir.is_some() {
-                ctx.log(format!(
-                    "the short external build succeeded; fefw.exe is in the normal build folder ({})",
-                    to.display()
-                ));
-            } else {
-                ctx.log(format!(
-                    "the build without precompiled headers succeeded; fefw.exe is in the normal build folder ({})",
-                    to.display()
-                ));
-            }
-        }
-        Ok(())
+                let args = fefw_build_args(options, fefw_root, external_dir);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_env(ctx, fefw_root, shell(), &refs, &envs)
+            },
+            |m| ctx.log(m),
+        )
     };
     for dir in std::fs::read_dir(&builds).into_iter().flatten().flatten() {
         if let Some(why) =
@@ -9661,6 +9692,79 @@ exit /b 0
             .position(|a| a == "-CMakeArgs")
             .expect("the external PCH fallback turns PCH off explicitly");
         assert_eq!(args[cmake + 1], "-DNXRT_PCH=OFF");
+    }
+
+    #[test]
+    fn a_refused_junction_builds_fefw_externally_and_copies_only_the_exe() {
+        use super::{fefw_stage_attempt, BuildOptions, ShortRoot};
+
+        let root = std::env::temp_dir().join(format!("ew-ext-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let builds = root.join("game-build").join("fefw").join("build");
+        let normal = builds.join("release");
+        let external = root.join("external");
+        let external_release = external.join("release");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::write(normal.join("fefw.exe"), b"old normal exe").unwrap();
+        std::fs::write(normal.join("CMakeCache.txt"), b"normal cache").unwrap();
+        std::fs::write(normal.join("cmake_pch.cxx.obj"), b"normal pch").unwrap();
+
+        let mut short_root: Option<ShortRoot> = None;
+        let mut active = builds.clone();
+        let mut options = BuildOptions::new(8);
+        options.short_path = true;
+        let mut built_in: Option<PathBuf> = None;
+        let mut messages = Vec::new();
+        let result = fefw_stage_attempt(
+            &root,
+            &builds,
+            &root,
+            &mut short_root,
+            &mut active,
+            &options,
+            |_| {
+                Ok((
+                    ShortRoot::External(external.clone()),
+                    Some("forced junction refusal".into()),
+                ))
+            },
+            |fefw_root, external_dir, options| {
+                assert_eq!(fefw_root, root.as_path(), "the source is still the checkout");
+                let dir = external_dir.expect("the external build folder is chosen");
+                assert_eq!(dir, external_release.as_path());
+                assert!(options.pch, "the normal PCH build was requested");
+                built_in = Some(dir.to_path_buf());
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(dir.join("fefw.exe"), b"external exe").unwrap();
+                std::fs::write(dir.join("object.obj"), b"external object").unwrap();
+                std::fs::write(dir.join("CMakeCache.txt"), b"external cache").unwrap();
+                std::fs::write(dir.join("cmake_pch.cxx.obj"), b"external pch").unwrap();
+                Ok(())
+            },
+            |line| messages.push(line.to_string()),
+        );
+
+        assert!(result.is_ok(), "the external stage succeeds: {result:?}");
+        assert_eq!(built_in.as_deref(), Some(external_release.as_path()));
+        assert_eq!(active, external);
+        assert!(matches!(&short_root, Some(ShortRoot::External(path)) if path == &external));
+        assert!(messages.iter().any(|m| m.contains("short junction could not be made: forced junction refusal")));
+        assert!(messages.iter().any(|m| m.contains("short external build succeeded")));
+
+        assert_eq!(std::fs::read(normal.join("fefw.exe")).unwrap(), b"external exe");
+        assert_eq!(std::fs::read(normal.join("CMakeCache.txt")).unwrap(), b"normal cache");
+        assert_eq!(std::fs::read(normal.join("cmake_pch.cxx.obj")).unwrap(), b"normal pch");
+        assert!(!normal.join("object.obj").exists(), "only the executable is copied back");
+        let mut names: Vec<String> = std::fs::read_dir(&normal)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["CMakeCache.txt", "cmake_pch.cxx.obj", "fefw.exe"]);
+        assert!(external_release.join("object.obj").exists(), "the external build is left in place");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

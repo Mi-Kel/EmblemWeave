@@ -139,8 +139,13 @@ pub fn cached() -> Option<&'static [Device]> {
     Some(unsafe { std::mem::transmute::<&[Device], &'static [Device]>(cache.devices.as_ref().unwrap().as_slice()) })
 }
 
-/// The detailed list for the Lab, scanned on a background thread. `None` means
-/// the scan has not completed yet. First call does synchronous scan, then background rescans.
+/// The detailed list for the Lab, or `None` while the first scan is still
+/// running. The first call starts the scan on a worker thread and returns
+/// immediately; it never loads the Vulkan loader or an ICD on the calling
+/// thread. On the UI thread that load has crashed AMD's OpenGL driver at the
+/// next `wglMakeCurrent` on a hybrid laptop when NVIDIA's ICD was present.
+/// Later calls return the cached result; a refresh runs on a worker after
+/// `GPU_SCAN_TTL`.
 pub fn cached_profiles() -> Option<&'static [Profile]> {
     let mut cache = GPU_PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     // Check TTL and trigger background rescan BEFORE borrowing profiles
@@ -153,13 +158,10 @@ pub fn cached_profiles() -> Option<&'static [Profile]> {
     if let Some(profiles) = cache.profiles.as_ref() {
         return Some(unsafe { std::mem::transmute::<&[Profile], &'static [Profile]>(profiles.as_slice()) });
     }
-    // First call: do synchronous scan
-    let profiles = profiles();
-    cache.profiles = Some(profiles);
-    cache.last_scan = Some(Instant::now());
-    // SAFETY: We're returning a reference to a static cache that lives for the
-    // program duration. The cache is only ever appended to, never replaced.
-    Some(unsafe { std::mem::transmute::<&[Profile], &'static [Profile]>(cache.profiles.as_ref().unwrap().as_slice()) })
+    if !cache.scan_started {
+        start_background_profile_scan(&mut cache);
+    }
+    None
 }
 
 fn start_background_scan(cache: &mut GpuCache) {

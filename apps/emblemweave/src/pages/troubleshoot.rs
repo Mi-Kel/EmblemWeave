@@ -242,6 +242,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     });
 
     widgets::section(ui, &p, "Graphics diagnostics", |ui| {
+        let profiles = crate::gpu::cached_profiles();
+        if profiles.is_none() {
+            // The scan is on a worker; repaint until it lands so the buttons do
+            // not stay disabled until the next unrelated interaction.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
         ui.label(
             egui::RichText::new(
                 "Copy or save this before opening an issue. It includes the detected Vulkan adapters and driver versions, system memory, the complete launcher graphics configuration, the Safe Graphics recovery snapshot, ReShade state and the shader/pipeline cache files. It is generated locally and is never uploaded automatically. The Windows profile path is replaced with %USERPROFILE%.",
@@ -249,19 +255,43 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .size(12.5)
             .color(p.body),
         );
+        match profiles {
+            None => {
+                ui.label(
+                    egui::RichText::new("Reading the Vulkan GPU profile in the background. Copy and Save become available when the scan finishes.")
+                        .size(11.5)
+                        .color(p.muted),
+                );
+            }
+            Some([]) => {
+                ui.label(
+                    egui::RichText::new("No Vulkan 1.3 adapter is available. Diagnostics will report the GPU as unknown rather than guess.")
+                        .size(11.5)
+                        .color(p.warn),
+                );
+            }
+            Some(ready) => {
+                ui.label(
+                    egui::RichText::new(format!("GPU profile ready: {} Vulkan adapter(s) detected.", ready.len()))
+                        .size(11.5)
+                        .color(p.ok),
+                );
+            }
+        }
         ui.add_space(theme::SPACE_S);
+        let ready = profiles.is_some();
         ui.horizontal_wrapped(|ui| {
-            if widgets::button(ui, &p, "Copy graphics diagnostics", true).clicked() {
-                let text = crate::crash_report::graphics_diagnostics(&app.config);
+            if widgets::button(ui, &p, "Copy graphics diagnostics", ready).clicked() {
+                let text = crate::crash_report::graphics_diagnostics(&app.config, profiles.unwrap_or_default());
                 ui.ctx().copy_text(text);
                 app.notify("Graphics diagnostics copied to the clipboard", Tone::Ok);
             }
-            if widgets::button(ui, &p, "Save graphics diagnostics", true).clicked() {
+            if widgets::button(ui, &p, "Save graphics diagnostics", ready).clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name("emblemweave-graphics-diagnostics.txt")
                     .save_file()
                 {
-                    match std::fs::write(&path, crate::crash_report::graphics_diagnostics(&app.config)) {
+                    match std::fs::write(&path, crate::crash_report::graphics_diagnostics(&app.config, profiles.unwrap_or_default())) {
                         Ok(()) => app.notify(format!("Graphics diagnostics written to {}", path.display()), Tone::Ok),
                         Err(e) => app.notify(format!("Could not write the diagnostics: {e}"), Tone::Bad),
                     }

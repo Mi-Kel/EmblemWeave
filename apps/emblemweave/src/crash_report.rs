@@ -14,6 +14,7 @@
 //! The report is never uploaded and is never deleted automatically.
 
 use crate::config::Config;
+use crate::gpu::Profile;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1021,7 +1022,7 @@ pub fn latest() -> Option<PathBuf> {
 /// A self-contained graphics snapshot for the Troubleshooter clipboard. It is
 /// deliberately local: nothing here is uploaded until the player chooses to
 /// paste it into an issue. `redact` removes the Windows profile path.
-pub fn graphics_diagnostics(config: &Config) -> String {
+pub fn graphics_diagnostics(config: &Config, profiles: &[Profile]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "EmblemWeave {} graphics diagnostics\n",
@@ -1038,41 +1039,40 @@ pub fn graphics_diagnostics(config: &Config) -> String {
     ));
 
     out.push_str("\n[Vulkan devices]\n");
-    match crate::gpu::cached_profiles() {
-        Some(profiles) if !profiles.is_empty() => {
-            for (i, profile) in profiles.iter().enumerate() {
+    if profiles.is_empty() {
+        out.push_str("(no Vulkan device was identified; this is reported as unknown, not guessed)\n");
+    } else {
+        for (i, profile) in profiles.iter().enumerate() {
+            out.push_str(&format!(
+                "{}: {} · vendor {} (0x{:04x}) · device 0x{:04x} · {} · {} · API {} · driver {}\n",
+                i,
+                profile.device.name,
+                if profile.vendor.is_empty() { "unknown" } else { profile.vendor.as_str() },
+                profile.vendor_id,
+                profile.device_id,
+                profile.device.kind,
+                if profile.device.vram_mb == 0 {
+                    "video memory unknown".into()
+                } else {
+                    format!("{} reported video memory", crate::memory::gb(profile.device.vram_mb))
+                },
+                profile.api_version,
+                profile.driver
+            ));
+            for heap in &profile.heaps {
                 out.push_str(&format!(
-                    "{}: {} · vendor {} (0x{:04x}) · device 0x{:04x} · {} · {} · API {} · driver {}\n",
-                    i,
-                    profile.device.name,
-                    if profile.vendor.is_empty() { "unknown" } else { profile.vendor.as_str() },
-                    profile.vendor_id,
-                    profile.device_id,
-                    profile.device.kind,
-                    if profile.device.vram_mb == 0 {
-                        "video memory unknown".into()
-                    } else {
-                        format!("{} reported video memory", crate::memory::gb(profile.device.vram_mb))
-                    },
-                    profile.api_version,
-                    profile.driver
+                    "    heap: {} · {}{}{}\n",
+                    crate::memory::gb(heap.size_mb),
+                    if heap.device_local { "device-local" } else { "host-visible" },
+                    heap.budget_mb
+                        .map(|b| format!(" · budget {}", crate::memory::gb(b)))
+                        .unwrap_or_default(),
+                    heap.usage_mb
+                        .map(|u| format!(" · used {}", crate::memory::gb(u)))
+                        .unwrap_or_default()
                 ));
-                for heap in &profile.heaps {
-                    out.push_str(&format!(
-                        "    heap: {} · {}{}{}\n",
-                        crate::memory::gb(heap.size_mb),
-                        if heap.device_local { "device-local" } else { "host-visible" },
-                        heap.budget_mb
-                            .map(|b| format!(" · budget {}", crate::memory::gb(b)))
-                            .unwrap_or_default(),
-                        heap.usage_mb
-                            .map(|u| format!(" · used {}", crate::memory::gb(u)))
-                            .unwrap_or_default()
-                    ));
-                }
             }
         }
-        _ => out.push_str("(no Vulkan device was identified; this is reported as unknown, not guessed)\n"),
     }
 
     let memory = crate::memory::snapshot();
@@ -1988,6 +1988,40 @@ mod tests {
     }
 
     #[test]
+    fn graphics_diagnostics_keeps_the_cached_gpu_profile() {
+        let config = Config::default();
+        let profiles = vec![crate::gpu::Profile {
+            device: crate::gpu::Device {
+                name: "Test Adapter".into(),
+                kind: "Discrete",
+                vram_mb: 8192,
+                av1_decode: true,
+            },
+            vendor: "Test Vendor".into(),
+            vendor_id: 0x1234,
+            device_id: 0x5678,
+            api_version: "Vulkan 1.3.0".into(),
+            driver: "1.2.3".into(),
+            extensions: vec!["VK_EXT_memory_budget".into()],
+            heaps: vec![crate::gpu::Heap {
+                size_mb: 8192,
+                device_local: true,
+                budget_mb: Some(8000),
+                usage_mb: Some(1024),
+            }],
+        }];
+
+        let text = graphics_diagnostics(&config, &profiles);
+        assert!(text.contains("0: Test Adapter"), "{text}");
+        assert!(text.contains("vendor Test Vendor (0x1234) · device 0x5678"), "{text}");
+        assert!(text.contains("API Vulkan 1.3.0 · driver 1.2.3"), "{text}");
+        assert!(text.contains("heap:"), "{text}");
+        assert!(text.contains("budget "), "{text}");
+        assert!(text.contains("used "), "{text}");
+        assert!(!text.contains("no Vulkan device was identified"), "{text}");
+    }
+
+    #[test]
     fn graphics_diagnostics_contains_full_configuration_and_recovery_state() {
         let mut config = Config::default();
         config.graphics.render_scale = 0.75;
@@ -1997,8 +2031,9 @@ mod tests {
         failed.render_scale = 1.5;
         config.safe_mode_previous = Some(failed);
 
-        let text = graphics_diagnostics(&config);
+        let text = graphics_diagnostics(&config, &[]);
         assert!(text.contains("[Vulkan devices]"), "{text}");
+        assert!(text.contains("no Vulkan device was identified"), "{text}");
         assert!(text.contains("picture: render scale 0.75×"), "{text}");
         assert!(text.contains("consecutive graphics launch failures: 3"), "{text}");
         assert!(text.contains("[Recovery snapshot before Safe Graphics]"), "{text}");

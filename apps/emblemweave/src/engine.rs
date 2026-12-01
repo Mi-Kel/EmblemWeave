@@ -1778,9 +1778,9 @@ fn junction_view(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The short folder the fefw build uses when a junction cannot be made. It is a separate, per-checkout tree: sources
-/// and the normal `game-build\\fefw\\build` folder are only read from, never written. The marker keeps an unrelated
-/// folder with the same hash from being reused.
+/// The short folder a build stage uses when a junction cannot be made. It is a separate, per-checkout tree: sources
+/// and the normal build folders are only read from, never written. The marker keeps an unrelated folder with the same
+/// hash from being reused.
 fn external_build_root(root: &Path) -> Option<PathBuf> {
     let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let hash = path_hash(&real);
@@ -1826,7 +1826,7 @@ fn external_build_root(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// A short location for the fefw stage: a junction when Windows allows one, otherwise an external build folder.
+/// A short location for a build stage: a junction when Windows allows one, otherwise an external build folder.
 enum ShortRoot {
     Junction(BuildDir),
     External(PathBuf),
@@ -2190,6 +2190,14 @@ const PCH_FALLBACK_CONFIG: &str = "release-nopch";
 /// to record itself; a normal sequence stops after at most nine attempts.
 const MAX_BUILD_ATTEMPTS: usize = 10;
 
+/// Which stage is being built. The recompile stage has no PCH or `_deps`, so
+/// those repairs are only offered for the fefw stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildStage {
+    Recompile,
+    Fefw,
+}
+
 /// The parts of a build invocation that automatic recovery may change. `jobs`,
 /// `pch` and `short_path` persist across retries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2197,6 +2205,7 @@ struct BuildOptions {
     jobs: usize,
     pch: bool,
     short_path: bool,
+    stage: BuildStage,
 }
 
 impl BuildOptions {
@@ -2205,6 +2214,14 @@ impl BuildOptions {
             jobs: jobs.max(1),
             pch: true,
             short_path: false,
+            stage: BuildStage::Fefw,
+        }
+    }
+
+    fn for_recompile(jobs: usize) -> Self {
+        Self {
+            stage: BuildStage::Recompile,
+            ..Self::new(jobs)
         }
     }
 }
@@ -2269,6 +2286,15 @@ enum BuildRepair {
     DisablePch,
     /// Only the job count changes; no files are touched first.
     FewerJobs,
+}
+
+/// How one build stage stores its CMake configuration. The fefw stage has one
+/// folder per configuration below `builds`; the recompile stage is one build
+/// folder itself (`work/build/fefw`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildLayout {
+    Configurations,
+    SingleBuild,
 }
 
 /// One retry chosen from a failure.
@@ -2338,7 +2364,11 @@ fn next_build_step(
             note: "the build path was too long; moving the fefw build to a short location".into(),
         });
     }
-    if pch_failure(failure) && current.pch && !history.pch_off {
+    if current.stage == BuildStage::Fefw
+        && pch_failure(failure)
+        && current.pch
+        && !history.pch_off
+    {
         let mut options = current.clone();
         options.pch = false;
         return Some(BuildStep {
@@ -2368,7 +2398,7 @@ fn next_build_step(
             });
         }
     }
-    if stale_build_cache(failure) && !history.clean_config {
+    if (stale_build_cache(failure) || needs_cache_reset(failure)) && !history.clean_config {
         return Some(BuildStep {
             options: current.clone(),
             repair: BuildRepair::CleanConfig,
@@ -2377,7 +2407,7 @@ fn next_build_step(
                     .into(),
         });
     }
-    if half_written_deps(failure) && !history.refetch_deps {
+    if current.stage == BuildStage::Fefw && half_written_deps(failure) && !history.refetch_deps {
         return Some(BuildStep {
             options: current.clone(),
             repair: BuildRepair::RefetchDeps,
@@ -2423,32 +2453,46 @@ fn clear_config_files(config: &Path) {
     let _ = std::fs::remove_dir_all(config.join("CMakeFiles"));
 }
 
-fn apply_repair(builds: &Path, repair: BuildRepair, log: &mut impl FnMut(&str)) {
+fn repair_dirs(target: &Path, layout: BuildLayout) -> Vec<PathBuf> {
+    match layout {
+        BuildLayout::Configurations => config_dirs(target),
+        BuildLayout::SingleBuild => vec![target.to_path_buf()],
+    }
+}
+
+fn apply_repair(
+    target: &Path,
+    layout: BuildLayout,
+    repair: BuildRepair,
+    log: &mut impl FnMut(&str),
+) {
     match repair {
         BuildRepair::None | BuildRepair::FewerJobs | BuildRepair::ShortPath => {}
         BuildRepair::RefetchDeps => {
             log("clearing the fetched graphics dependencies so they are unpacked again");
-            for config in config_dirs(builds) {
+            for config in repair_dirs(target, layout) {
                 let _ = std::fs::remove_dir_all(config.join("_deps"));
             }
         }
         BuildRepair::CleanConfig => {
             log("clearing the build folder's CMake cache and generated Ninja files");
-            for config in config_dirs(builds) {
+            for config in repair_dirs(target, layout) {
                 clear_config_files(&config);
             }
         }
         BuildRepair::ResetConfig => {
             log("deleting the build folder's generated configuration so CMake starts from nothing");
-            for config in config_dirs(builds) {
+            for config in repair_dirs(target, layout) {
                 let _ = std::fs::remove_dir_all(&config);
             }
         }
         BuildRepair::DisablePch => {
-            let dir = builds.join(PCH_FALLBACK_CONFIG);
-            if dir.exists() {
-                log("clearing the previous build without precompiled headers");
-                let _ = std::fs::remove_dir_all(&dir);
+            if layout == BuildLayout::Configurations {
+                let dir = target.join(PCH_FALLBACK_CONFIG);
+                if dir.exists() {
+                    log("clearing the previous build without precompiled headers");
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
             }
         }
     }
@@ -2468,6 +2512,28 @@ fn copy_built_exe(from: &Path, to: &Path) -> Result<(), String> {
             to.display()
         )
     })
+}
+
+const RECOMPILE_MODULES: [&str; 6] = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "rtld"];
+
+/// Copy the six lifted libraries from an external recompile build folder back
+/// to `work/build/fefw`, which the fefw stage reads. The normal build folder's
+/// cache and objects are not touched; only the `.lib` files are replaced.
+fn copy_recompile_libs(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("creating {}: {e}", to.display()))?;
+    for module in RECOMPILE_MODULES {
+        let name = format!("fefw_{module}.lib");
+        let src = from.join(&name);
+        let dst = to.join(&name);
+        std::fs::copy(&src, &dst).map(|_| ()).map_err(|e| {
+            format!(
+                "the short external recompile wrote {}, but copying it to {} failed: {e}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// The failure the user sees after automatic recovery has given up. The first
@@ -2502,12 +2568,13 @@ fn recovery_failure_text(
     out
 }
 
-/// Run the fefw build, changing one thing at a time when the failure names a
+/// Run a build stage, changing one thing at a time when the failure names a
 /// cause the launcher can repair. Every repair happens at most once (the job
 /// count once more, to reach a single worker), so a failure the log does not
 /// explain is reported immediately instead of being retried for ever.
 fn build_with_repairs(
     active_builds: &mut PathBuf,
+    layout: BuildLayout,
     jobs: usize,
     short_view_in_use: bool,
     mut build: impl FnMut(&BuildOptions, &mut PathBuf) -> Result<(), String>,
@@ -2535,7 +2602,7 @@ fn build_with_repairs(
             ));
         }
         if repair != BuildRepair::None {
-            apply_repair(active_builds.as_path(), repair, &mut log);
+            apply_repair(active_builds.as_path(), layout, repair, &mut log);
             repair = BuildRepair::None;
         }
         match build(&options, active_builds) {
@@ -3877,7 +3944,6 @@ pub fn build(
     // Use the adaptive concurrency from ToolchainManager
     let concurrency = toolchain_mgr.calculate_jobs(None);
     let jobs = concurrency.calculated_jobs;
-    let jobs_text = jobs.to_string();
     ctx.log(format!("build jobs: {jobs}"));
     // The engine's scripts look for `vcvars64.bat` through vswhere, and their
     // `%ProgramFiles(x86)%` path breaks inside cmd's `for /f` parentheses, so
@@ -3905,14 +3971,9 @@ pub fn build(
         variant.label()
     ));
     event_emitter.stage_progress("recompile", 0.1, "preparing build environment").ok();
-    let mut envs: Vec<(&str, &str)> = vec![("NX_JOBS", &jobs_text), ("FEFW_CPU_VARIANT", variant.key())];
-    if let Some(vc) = &vc_env {
-        envs.push(("NX_VCVARS", vc));
-    }
     // The scripts must not run vcvars64 again: run_env passes the environment toolchain::init already ran it for
     // (INCLUDE, LIB and PATH), and a second run costs about 2 s per nx_env.cmd call, expands a long PATH past cmd's
     // 8191-character line limit, and could pick a different toolset than the one validated before the build.
-    envs.push(("NX_ENV_READY", "1"));
     // Hook sites code mods bring (sites.rs): main is lifted with main.sites plus theirs. The list is only rewritten when it
     // changes, and with no such mods it is main.sites itself, so ninja lifts main again only when the sites really change.
     let (site_list, mod_sites) = crate::sites::prepare(&root, &mods_dir)?;
@@ -3939,21 +4000,86 @@ pub fn build(
             build_view.path.display()
         ));
     }
-    // CMake copies this path into the generated lift command; it gets the same spelling as the build folder, so the
-    // generated `WORKING_DIRECTORY`/output paths and this argument agree and neither is cut.
-    let site_path = site_list
-        .strip_prefix(&root)
-        .map(|rel| build_view.path.join(rel))
-        .unwrap_or(site_list);
-    let site_list = site_path.display().to_string();
-    envs.push(("FEFW_SITES", &site_list));
+    // CMake copies this path into the generated lift command; each attempt
+    // derives it from the same short spelling as its build folder, so the
+    // generated `WORKING_DIRECTORY`/output paths and this argument agree.
+    let mut short_root: Option<ShortRoot> = None;
+    let mut active_builds = game_build.clone();
+    let recompile = |options: &BuildOptions, active_builds: &mut PathBuf| -> Result<(), String> {
+        if options.short_path && short_root.is_none() {
+            match short_root_for(&root)? {
+                (ShortRoot::Junction(view), _) => {
+                    // The source spelling changes, so CMake's configuration in
+                    // the normal build folder has to start over.
+                    clear_config_files(&game_build);
+                    short_root = Some(ShortRoot::Junction(view));
+                }
+                (ShortRoot::External(dir), why) => {
+                    if let Some(why) = why {
+                        ctx.log(format!("the short junction could not be made: {why}"));
+                    }
+                    let build = dir.join("recompile");
+                    ctx.log(format!(
+                        "recompiling in the short external folder {}; the normal work/build/fefw folder and its cache are left untouched",
+                        build.display()
+                    ));
+                    clear_config_files(&build);
+                    *active_builds = build.clone();
+                    short_root = Some(ShortRoot::External(build));
+                }
+            }
+        }
+        let (source_root, external_build): (&Path, Option<&Path>) =
+            match (&short_root, options.short_path) {
+                (Some(ShortRoot::Junction(view)), true) => (view.path.as_path(), None),
+                (Some(ShortRoot::External(build)), true) => {
+                    (build_view.path.as_path(), Some(build.as_path()))
+                }
+                _ => (build_view.path.as_path(), None),
+            };
+        let jobs_text = options.jobs.to_string();
+        let site_path = site_list
+            .strip_prefix(&root)
+            .map(|rel| source_root.join(rel))
+            .unwrap_or_else(|_| site_list.clone());
+        let site_text = site_path.display().to_string();
+        let build_text = external_build.map(|p| p.display().to_string());
+        let mut envs: Vec<(&str, &str)> = vec![
+            ("NX_JOBS", jobs_text.as_str()),
+            ("FEFW_CPU_VARIANT", variant.key()),
+            ("NX_ENV_READY", "1"),
+            ("FEFW_SITES", site_text.as_str()),
+        ];
+        if let Some(vc) = &vc_env {
+            envs.push(("NX_VCVARS", vc));
+        }
+        if let Some(build) = &build_text {
+            envs.push(("NX_BUILD", build.as_str()));
+        }
+        run_env(
+            ctx,
+            source_root,
+            "cmd",
+            &["/C", "recomp\\scripts\\build_game.cmd", "fefw"],
+            &envs,
+        )?;
+        if let Some(from) = external_build {
+            copy_recompile_libs(from, &game_build)?;
+            ctx.log(format!(
+                "the short external recompile succeeded; the six libraries are in {}",
+                game_build.display()
+            ));
+        }
+        Ok(())
+    };
     event_emitter.stage_progress("recompile", 0.3, "starting build_game.cmd").ok();
-    let built = run_env(
-        ctx,
-        &build_view.path,
-        "cmd",
-        &["/C", "recomp\\scripts\\build_game.cmd", "fefw"],
-        &envs,
+    let built = build_with_repairs(
+        &mut active_builds,
+        BuildLayout::SingleBuild,
+        jobs,
+        build_view.link.is_some(),
+        recompile,
+        |m| ctx.log(m),
     );
     if let Err(e) = built {
         // The same old-toolset case, when it slips past the version check: the C++ library of an older Visual Studio has no
@@ -3964,30 +4090,8 @@ pub fn build(
                 "the C++ standard library the build is using has no `<bit>` header. That means the Visual Studio C++ tools in use are older than 2022, or the C++ workload's libraries are missing from the install.\n\nInstall the current tools with:\n{VS_INSTALL}\n\nthen press Build the game again."
             ));
         }
-        // A cache left by an older CMake or compiler cannot be reused, and CMake
-        // answers with "Build files cannot be regenerated correctly" instead of
-        // saying that. Clear it and configure once more before giving up, so an
-        // earlier failed attempt does not condemn every one after it.
-        let build = root.join("work").join("build").join("fefw");
-        let stale = needs_cache_reset(&e) || driver_flags_rejected(&e);
-        if !stale {
-            event_emitter.stage_failed("recompile", &e).ok();
-            return Err(e);
-        }
-        ctx.log(
-            "the build folder holds a cache CMake cannot reuse; clearing it and configuring again",
-        );
-        event_emitter.warning(Some("recompile"), "clearing stale build cache").ok();
-        let _ = std::fs::remove_dir_all(build.join("CMakeFiles"));
-        let _ = std::fs::remove_file(build.join("CMakeCache.txt"));
-        event_emitter.stage_progress("recompile", 0.5, "retrying build after cache clear").ok();
-        run_env(
-            ctx,
-            &build_view.path,
-            "cmd",
-            &["/C", "recomp\\scripts\\build_game.cmd", "fefw"],
-            &envs,
-        )?;
+        event_emitter.stage_failed("recompile", &e).ok();
+        return Err(e);
     }
     // A step that reports success without writing its libraries leaves the
     // next one failing over a missing `fefw_main.lib`, which says nothing
@@ -4166,6 +4270,7 @@ pub fn build(
     event_emitter.stage_progress("fefw_exe", 0.2, "checking build cache").ok();
     build_with_repairs(
         &mut active_builds,
+        BuildLayout::Configurations,
         jobs,
         build_view.link.is_some(),
         fefw,
@@ -8698,6 +8803,7 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut said: Vec<String> = Vec::new();
         let out = super::build_with_repairs(
             &mut dir.clone(),
+            super::BuildLayout::Configurations,
             8,
             false,
             |_, _| {
@@ -8734,6 +8840,7 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut calls = 0;
         let out = super::build_with_repairs(
             &mut dir.clone(),
+            super::BuildLayout::Configurations,
             8,
             false,
             |_, _| {
@@ -8765,6 +8872,7 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut calls = 0;
         let out = super::build_with_repairs(
             &mut dir.clone(),
+            super::BuildLayout::Configurations,
             8,
             false,
             |_, _| {
@@ -8851,6 +8959,107 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
     }
 
     #[test]
+    fn a_recompile_failure_recovers_path_and_workers_but_not_pch_or_deps() {
+        use super::{next_build_step, BuildOptions, BuildRepair, BuildStage, RecoveryHistory};
+
+        let options = BuildOptions::for_recompile(16);
+        assert_eq!(options.stage, BuildStage::Recompile);
+        let history = RecoveryHistory::default();
+
+        let path = next_build_step(
+            &options,
+            "path too long\nninja: build stopped: subcommand failed.",
+            &history,
+        )
+        .expect("a recompile path failure moves to a short location");
+        assert!(path.options.short_path);
+        assert_eq!(path.repair, BuildRepair::ShortPath);
+
+        assert!(
+            next_build_step(
+                &options,
+                "fatal error: precompiled header file is from a different version",
+                &history,
+            )
+            .is_none(),
+            "the recompile stage has no PCH to turn off"
+        );
+        assert!(
+            next_build_step(&options, "CMake Error at _deps/imgui-src/CMakeLists.txt:3", &history)
+                .is_none(),
+            "the recompile stage has no _deps to refetch"
+        );
+        let oom = next_build_step(&options, "fatal error C1060: compiler is out of heap space", &history)
+            .expect("an out-of-memory recompile is retried with fewer workers");
+        assert_eq!(oom.options.jobs, 8);
+        assert_eq!(oom.repair, BuildRepair::FewerJobs);
+        let stale = next_build_step(
+            &options,
+            "CMakeCache.txt is different than the one used previously",
+            &history,
+        )
+        .expect("a stale recompile cache is cleared");
+        assert_eq!(stale.repair, BuildRepair::CleanConfig);
+    }
+
+    #[test]
+    fn a_single_build_folder_is_cleared_at_its_own_level() {
+        let dir = std::env::temp_dir().join(format!("ew-single-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("CMakeFiles")).unwrap();
+        std::fs::write(dir.join("CMakeCache.txt"), b"cache").unwrap();
+        std::fs::write(dir.join("CMakeFiles").join("object.obj"), b"object").unwrap();
+        std::fs::write(dir.join("fefw_main.lib"), b"library").unwrap();
+
+        let mut active = dir.clone();
+        let mut calls = 0;
+        let out = super::build_with_repairs(
+            &mut active,
+            super::BuildLayout::SingleBuild,
+            8,
+            false,
+            |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    Err("CMakeCache.txt is different than the one used previously".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        );
+        assert!(out.is_ok(), "the retry succeeds: {out:?}");
+        assert_eq!(calls, 2);
+        assert!(!dir.join("CMakeCache.txt").exists());
+        assert!(!dir.join("CMakeFiles").exists());
+        // Only the generated configuration goes; the build folder and the
+        // library it already produced stay until the retry replaces them.
+        assert!(dir.join("fefw_main.lib").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_external_recompile_copies_its_six_libraries() {
+        let root = std::env::temp_dir().join(format!("ew-recompile-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("external").join("recompile");
+        let to = root.join("normal").join("fefw");
+        std::fs::create_dir_all(&from).unwrap();
+        for module in super::RECOMPILE_MODULES {
+            std::fs::write(from.join(format!("fefw_{module}.lib")), module.as_bytes()).unwrap();
+        }
+
+        super::copy_recompile_libs(&from, &to).expect("the six libraries are copied back");
+        for module in super::RECOMPILE_MODULES {
+            assert_eq!(
+                std::fs::read(to.join(format!("fefw_{module}.lib"))).unwrap(),
+                module.as_bytes()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_plain_compiler_error_or_an_empty_log_is_not_retried() {
         use super::{next_build_step, BuildOptions, RecoveryHistory};
 
@@ -8880,6 +9089,7 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut notes: Vec<String> = Vec::new();
         let out = super::build_with_repairs(
             &mut dir.clone(),
+            super::BuildLayout::Configurations,
             8,
             false,
             |options, _| {
@@ -8913,6 +9123,7 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut jobs = Vec::new();
         let out = super::build_with_repairs(
             &mut dir.clone(),
+            super::BuildLayout::Configurations,
             16,
             false,
             |options, _| {
@@ -8937,6 +9148,7 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut calls = 0;
         let out = super::build_with_repairs(
             &mut dir.clone(),
+            super::BuildLayout::Configurations,
             8,
             true,
             |_, _| {
@@ -9090,6 +9302,7 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut calls = 0;
         let out = super::build_with_repairs(
             &mut active,
+            super::BuildLayout::Configurations,
             8,
             false,
             |options, chosen| {
@@ -9171,6 +9384,7 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut calls = 0;
         let said = super::build_with_repairs(
             &mut dir.clone(),
+            super::BuildLayout::Configurations,
             4,
             false,
             |_, _| {

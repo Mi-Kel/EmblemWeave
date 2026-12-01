@@ -112,6 +112,22 @@ def _segments(data, source):
                 f'for a {size}-byte segment'
             )
         out.append((foff, moff, size, fsize, compressed))
+
+    # A stray patch can leave two valid-looking segment ranges on top of one
+    # another. Decompressing each one would succeed, then the rebuilt NSO would
+    # carry the same bytes twice. Refuse the layout before any decoder runs.
+    extents = sorted(
+        (foff, foff + fsize, i)
+        for i, (foff, _moff, _size, fsize, _compressed) in enumerate(out)
+        if fsize
+    )
+    for (start, end, i), (next_start, _next_end, j) in zip(extents, extents[1:]):
+        if next_start < end:
+            raise NsoError(
+                f'{source}: segment {j} ({SEGMENT_NAMES[j]}) starts at file offset '
+                f'0x{next_start:X}, inside segment {i} ({SEGMENT_NAMES[i]}, '
+                f'0x{start:X}-0x{end:X}); the ExeFS copy has overlapping segments'
+            )
     return flags, out
 
 

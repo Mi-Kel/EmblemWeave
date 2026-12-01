@@ -88,6 +88,53 @@ class NsoValidationTests(unittest.TestCase):
             struct.unpack_from('<I', out, nso.SEG_FILE_SIZE[0])[0], 11
         )
 
+    def test_two_real_zbic_segments_decompress_and_rebuild(self):
+        try:
+            import zbic
+        except ImportError:
+            self.skipTest('zbic is not installed; the release job installs it')
+        text = (b'function text segment: ' * 97) + b'end'
+        rodata = bytes(range(256)) * 11
+        payloads = [zbic.compress(text), zbic.compress(rodata), b'']
+        original = nso_image(
+            [(payloads[0], len(text)), (payloads[1], len(rodata)), (b'', 0)],
+            flags=0x83,
+        )
+        out, flags = nso.unpack(original, 'real-zbic/main')
+        self.assertEqual(flags, 0x83)
+        self.assertEqual(out[nso.HEADER_SIZE:nso.HEADER_SIZE + len(text)], text)
+        start = nso.HEADER_SIZE + len(text)
+        self.assertEqual(out[start:start + len(rodata)], rodata)
+        self.assertEqual(len(out), nso.HEADER_SIZE + len(text) + len(rodata))
+        self.assertEqual(struct.unpack_from('<I', out, 0x0C)[0] & nso.COMPRESSION_MASK, 0)
+
+    def test_a_truncated_real_zbic_segment_names_the_file_and_segment(self):
+        try:
+            import zbic
+        except ImportError:
+            self.skipTest('zbic is not installed; the release job installs it')
+        text = b'a real ZBIC stream, cut short\n' * 64
+        payload = zbic.compress(text)
+        original = nso_image([(payload[:-9], len(text)), (b'', 0), (b'', 0)], flags=0x81)
+        with self.assertRaises(nso.NsoError) as caught:
+            nso.unpack(original, 'damaged-zbic/main')
+        message = str(caught.exception)
+        self.assertIn('damaged-zbic/main', message)
+        self.assertIn('segment 0 (text)', message)
+        self.assertIn('ZBIC', message)
+
+    def test_overlapping_file_segments_are_refused_before_decompression(self):
+        original = nso_image([(b'abcdef', 6), (b'ghij', 4), (b'', 0)])
+        patched = bytearray(original)
+        second = nso.HEADER_SIZE + 3
+        struct.pack_into('<I', patched, nso.SEG_HDR[1], second)
+        with self.assertRaises(nso.NsoError) as caught:
+            nso.unpack(bytes(patched), 'overlap/main')
+        message = str(caught.exception)
+        self.assertIn('overlap/main', message)
+        self.assertIn('overlapping segments', message)
+        self.assertIn('segment 1 (rodata)', message)
+
     def test_an_uncompressed_flag_with_a_different_stored_size_is_refused(self):
         # The flags say uncompressed, but the segment stores 4 bytes for a
         # 3-byte memory size. A header that overstates the plain data must not

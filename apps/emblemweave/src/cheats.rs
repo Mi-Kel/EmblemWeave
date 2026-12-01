@@ -23,6 +23,10 @@ pub const ALIAS_BASE: u64 = 0x60_0000_0000;
 /// The game's memory, scanned for patterns: alias views, the main module,
 /// the heap; stacks start at 0x7C_0000_0000.
 pub const GUEST_RANGE: (u64, u64) = (0x60_0000_0000, 0x7C_0000_0000);
+/// Where the engine keeps live game objects, including unit records. Find
+/// Units checks this first: a successful scan never has to read the alias
+/// views, the main module or the rest of the guest address space.
+pub const HEAP_RANGE: (u64, u64) = (HEAP_BASE, 0x7C_0000_0000);
 
 /// The engine's process name.
 pub const GAME_EXE: &str = "fefw.exe";
@@ -468,9 +472,10 @@ pub mod unit {
     pub const LEN: usize = 0x30;
     /// The level the game stops raising at.
     pub const MAX_LEVEL: u8 = 40;
-    /// The value the community tables use for a maxed stat (the game shows
-    /// 200 without complaint), not the 99 of the older tables' small numbers.
-    pub const MAX_STAT: u8 = 200;
+    /// The highest stat value the game's own stat rules use. This was 200 in
+    /// an earlier build; 99 is the supported cap and the value the quick
+    /// cheat writes.
+    pub const MAX_STAT: u8 = 99;
 }
 
 /// Whether `b` (at least `unit::LEN` bytes) looks like a unit record.
@@ -494,7 +499,15 @@ pub fn looks_like_unit(b: &[u8]) -> bool {
     let hp = u16::from_le_bytes([b[unit::HP as usize], b[unit::HP as usize + 1]]);
     let level = b[unit::LEVEL as usize];
     let exp = u32::from_le_bytes(b[0x2C..0x30].try_into().unwrap());
-    max_hp > 0 && hp <= u16::from(max_hp) && (1..=60).contains(&level) && exp < 10_000_000
+    // A real record's experience is the running total `(level-1)*100 + exp`;
+    // allowing a small slack keeps a record that is mid-update, while the
+    // upper bound rejects the many random byte runs that satisfy the looser
+    // growth/HP shape.
+    let max_exp = u32::from(level.max(1)) * 100 + 99;
+    max_hp > 0
+        && hp <= u16::from(max_hp)
+        && (1..=unit::MAX_LEVEL).contains(&level)
+        && (exp == 0 || exp <= max_exp)
 }
 
 /// Every unit record in the game's memory, lowest address first.
@@ -505,20 +518,22 @@ pub struct ScanUnitsConfig {
     /// Maximum time to spend scanning (seconds).
     pub timeout_secs: f64,
     /// Maximum committed memory to scan in fallback mode (bytes).
-    /// Default: 2 GB (prevents scanning excessive memory on systems with large heaps).
+    /// Default: 768 MiB (bounds the work on systems with large heaps).
     pub max_fallback_bytes: u64,
-    /// Thread priority hint: "low", "normal", "high".
+    /// Thread priority hint: "low", "idle" or "normal".
     pub thread_priority: &'static str,
-    /// Maximum number of threads to use (0 = auto).
+    /// Maximum number of scan threads. 0 selects the default (one): a single
+    /// idle-priority reader leaves the game's own reads and audio thread room
+    /// to run, which matters more here than parallel throughput.
     pub max_threads: usize,
 }
 
 impl Default for ScanUnitsConfig {
     fn default() -> Self {
         Self {
-            timeout_secs: 30.0,
-            max_fallback_bytes: 2 * 1024 * 1024 * 1024,
-            thread_priority: "low",
+            timeout_secs: 20.0,
+            max_fallback_bytes: 768 * 1024 * 1024,
+            thread_priority: "idle",
             max_threads: 0,
         }
     }
@@ -561,6 +576,13 @@ pub struct ScanProgress {
     pub timed_out: bool,
     /// Whether the game process disappeared while the scan was reading it.
     pub device_lost: bool,
+    /// Memory regions returned by the target, and bytes queued for reading.
+    pub regions_examined: usize,
+    pub bytes_examined: u64,
+    /// Byte runs with the unit growth signature that failed the full record
+    /// checks, and the number of worker threads actually used.
+    pub candidates_rejected: usize,
+    pub workers: usize,
 }
 
 /// Scan for unit records in the game's memory.
@@ -579,8 +601,23 @@ pub fn scan_units(
     let start = std::time::Instant::now();
     let deadline = start + std::time::Duration::from_secs_f64(config.timeout_secs);
 
-    // First pass: guest range only.
-    let (mut units, mut prog) = scan_units_in(mem, GUEST_RANGE, &config, cancel, &deadline, &start, progress);
+    // First pass: the heap, where live unit records are allocated. Most scans
+    // finish here without reading the alias views or main module at all.
+    let (mut units, mut prog) = scan_units_in(mem, HEAP_RANGE, &config, cancel, &deadline, &start, progress);
+    // Second pass: the rest of the guest range, but never the heap twice.
+    if units.is_empty() && !prog.cancelled && !prog.timed_out && !prog.device_lost {
+        let (more, next) = scan_units_in(
+            mem,
+            (GUEST_RANGE.0, HEAP_BASE),
+            &config,
+            cancel,
+            &deadline,
+            &start,
+            progress,
+        );
+        units.extend(more);
+        prog = next;
+    }
     if units.is_empty() && !prog.cancelled && !prog.timed_out && !prog.device_lost {
         // Fallback: scan committed RW regions, but limit total bytes. The same cancel, deadline and device checks
         // apply; a process that disappeared in the first pass is not read again.
@@ -662,12 +699,17 @@ fn scan_units_in(
     start: &std::time::Instant,
     progress: Option<&std::sync::Mutex<ScanProgress>>,
 ) -> (Vec<u64>, ScanProgress) {
-    const PIECE: u64 = 64 << 20; // 64 MiB pieces
+    // 4 MiB pieces: each ReadProcessMemory call lasts milliseconds even when
+    // the game is busy, so cancellation is observed promptly and the game's
+    // own reads are not queued behind a 64 MiB copy.
+    const PIECE: u64 = 4 << 20;
 
     // Collect all pieces from committed RW regions.
     let mut pieces = Vec::new();
     let mut total_bytes = 0u64;
-    for (s, e) in mem.regions(range.0, range.1) {
+    let regions = mem.regions(range.0, range.1);
+    let regions_examined = regions.len();
+    for (s, e) in regions {
         if total_bytes >= config.max_fallback_bytes {
             break;
         }
@@ -692,15 +734,17 @@ fn scan_units_in(
     let found = std::sync::Mutex::new(Vec::new());
     let completed = std::sync::atomic::AtomicUsize::new(0);
     let lost = std::sync::atomic::AtomicBool::new(false);
+    let candidates_rejected = std::sync::atomic::AtomicUsize::new(0);
 
     let max_threads = if config.max_threads == 0 {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+        1
     } else {
-        config.max_threads.min(8)
+        config.max_threads.min(2)
     };
     let threads = max_threads.max(1).min(pieces.len().max(1));
 
     publish_progress(progress, total_pieces, 0, 0, start, deadline, cancel, false);
+    publish_diagnostics(progress, regions_examined, total_bytes, 0, threads);
 
     // Spawn worker threads with lower priority. The scope joins every one before this function returns, including
     // after cancellation, so no worker can outlive the call or write into state the caller has dropped. A read that is
@@ -813,25 +857,38 @@ fn scan_units_in(
                         let mut local = Vec::new();
                         let mut o = 0usize;
                         while o + unit::LEN <= buf.len() {
-                            if buf[o + 5] == 0 && buf[o + 6] == 0 && buf[o + 7] == 0 && looks_like_unit(&buf[o..o + unit::LEN]) {
-                                local.push(a + o as u64);
+                            if buf[o + 5] == 0 && buf[o + 6] == 0 && buf[o + 7] == 0 {
+                                let growth = buf[o..o + 5]
+                                    .iter()
+                                    .all(|&g| g != 0 && g <= 100 && g % 5 == 0);
+                                if looks_like_unit(&buf[o..o + unit::LEN]) {
+                                    local.push(a + o as u64);
+                                } else if growth {
+                                    candidates_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                             o += 4;
                         }
 
-                        if !local.is_empty() {
+                        let found_any = !local.is_empty();
+                        if found_any {
                             found.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
                         }
-                        publish_progress(
-                            progress,
-                            total_pieces,
-                            completed.load(std::sync::atomic::Ordering::Relaxed),
-                            found.lock().unwrap_or_else(|e| e.into_inner()).len(),
-                            start,
-                            deadline,
-                            cancel,
-                            false,
-                        );
+                        // Publishing is deliberately coarse: every eighth
+                        // piece, plus a piece that found something. This keeps
+                        // progress lightweight during a long scan.
+                        if completed.load(std::sync::atomic::Ordering::Relaxed) % 8 == 0 || found_any {
+                            publish_progress(
+                                progress,
+                                total_pieces,
+                                completed.load(std::sync::atomic::Ordering::Relaxed),
+                                found.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                                start,
+                                deadline,
+                                cancel,
+                                false,
+                            );
+                        }
                     }
                 });
         }
@@ -854,6 +911,10 @@ fn scan_units_in(
         // happened to expire first.
         timed_out: !cancelled && std::time::Instant::now() >= *deadline,
         device_lost,
+        regions_examined,
+        bytes_examined: total_bytes,
+        candidates_rejected: candidates_rejected.load(std::sync::atomic::Ordering::Relaxed),
+        workers: threads,
     };
     publish_progress(
         progress,
@@ -865,7 +926,29 @@ fn scan_units_in(
         cancel,
         device_lost,
     );
+    publish_diagnostics(
+        progress,
+        regions_examined,
+        total_bytes,
+        prog.candidates_rejected,
+        threads,
+    );
     (v, prog)
+}
+
+fn publish_diagnostics(
+    progress: Option<&std::sync::Mutex<ScanProgress>>,
+    regions: usize,
+    bytes: u64,
+    rejected: usize,
+    workers: usize,
+) {
+    let Some(p) = progress else { return };
+    let mut pg = p.lock().unwrap_or_else(|e| e.into_inner());
+    pg.regions_examined = regions;
+    pg.bytes_examined = bytes;
+    pg.candidates_rejected = rejected;
+    pg.workers = workers;
 }
 
 /// Where one convoy row's quantity, tag and item id sit in the live process.
@@ -1580,8 +1663,62 @@ fn apply_unit(mem: &dyn Memory, a: u64, c: UnitCheats, level_due: bool, rejected
         let mut b = [0u8; 1];
         if !mem.read(a + unit::LEVEL, &mut b) {
             *rejected += 1;
-        } else if b[0] < unit::MAX_LEVEL && !mem.write(a + unit::LEVEL, &[b[0] + 1]) {
-            *rejected += 1;
+        } else if b[0] < unit::MAX_LEVEL {
+            let next = b[0] + 1;
+            if !mem.write(a + unit::LEVEL, &[next])
+                || !mem.write(a + unit::EXP, &(u32::from(next - 1) * 100).to_le_bytes())
+            {
+                *rejected += 1;
+            }
+        }
+    }
+}
+
+/// A one-shot edit requested from either cheat interface. Every action
+/// re-reads the target first, so a stale address is refused rather than
+/// overwritten. Stat gains are intentionally not synthesized: the game's
+/// level-up routine is the authority for those, and an invented growth roll
+/// would be worse than leaving the existing values in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitAction {
+    RestoreHp,
+    SetLevel(u8),
+    ResetLevelAndExp,
+}
+
+pub fn apply_unit_action(mem: &dyn Memory, a: u64, action: UnitAction) -> Result<String, String> {
+    let mut b = [0u8; unit::LEN];
+    if !mem.read(a, &mut b) || !looks_like_unit(&b) {
+        return Err("that unit record is no longer valid; find units again".into());
+    }
+    match action {
+        UnitAction::RestoreHp => {
+            let max_hp = b[unit::MAX_HP as usize];
+            if max_hp == 0 {
+                return Err("the unit's maximum HP is not readable".into());
+            }
+            if !mem.write(a + unit::HP, &u16::from(max_hp).to_le_bytes()) {
+                return Err("the game refused the HP write".into());
+            }
+            Ok(format!("Restored the unit to {max_hp} HP"))
+        }
+        UnitAction::SetLevel(level) => {
+            if !(1..=unit::MAX_LEVEL).contains(&level) {
+                return Err(format!("level must be between 1 and {}", unit::MAX_LEVEL));
+            }
+            let total = u32::from(level.saturating_sub(1)) * 100;
+            if !mem.write(a + unit::LEVEL, &[level])
+                || !mem.write(a + unit::EXP, &total.to_le_bytes())
+            {
+                return Err("the game refused the level write".into());
+            }
+            Ok(format!("Set the unit to level {level} with 0 EXP"))
+        }
+        UnitAction::ResetLevelAndExp => {
+            if !mem.write(a + unit::LEVEL, &[1]) || !mem.write(a + unit::EXP, &0u32.to_le_bytes()) {
+                return Err("the game refused the reset write".into());
+            }
+            Ok("Reset level and EXP to level 1; stat gains were left untouched".into())
         }
     }
 }
@@ -1892,7 +2029,9 @@ pub fn start() -> Handle {
                     vm = VmState::default();
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(16));
+                // Infinite HP sees damage at 8 ms intervals; everything else
+                // stays at the normal 16 ms cadence.
+                std::thread::sleep(std::time::Duration::from_millis(if units.iter().any(|(_, c)| c.infinite_hp) { 8 } else { 16 }));
             }
         })
         .expect("starting the cheat thread");
@@ -2066,6 +2205,10 @@ mod tests {
             cancelled: false,
             timed_out: false,
             device_lost: false,
+            regions_examined: 0,
+            bytes_examined: 0,
+            candidates_rejected: 0,
+            workers: 0,
         }
     }
 
@@ -2159,9 +2302,9 @@ unregistersymbol(diet)
     fn cai_record() -> Vec<u8> {
         let mut r = vec![0u8; unit::LEN];
         r[..5].copy_from_slice(&[35, 20, 5, 5, 20]);
-        r[unit::MAX_HP as usize] = 200;
+        r[unit::MAX_HP as usize] = 99;
         for off in unit::STAT_OFFSETS {
-            r[off as usize] = 200;
+            r[off as usize] = 99;
         }
         r[unit::HP as usize..unit::HP as usize + 2].copy_from_slice(&99u16.to_le_bytes());
         r[unit::LEVEL as usize] = 17;
@@ -2193,15 +2336,73 @@ unregistersymbol(diet)
         let mut rejected = 0;
         let c = UnitCheats { infinite_hp: true, quick_level: true, max_stats: true };
         apply_unit(&m, at, c, true, &mut rejected);
-        assert_eq!(rd(&m, at + unit::MAX_HP, 1), 200);
-        assert_eq!(rd(&m, at + unit::HP, 2), 200);
+        assert_eq!(rd(&m, at + unit::MAX_HP, 1), 99);
+        assert_eq!(rd(&m, at + unit::HP, 2), 99);
         assert_eq!(rd(&m, at + unit::LEVEL, 1), 18);
+        assert_eq!(rd(&m, at + unit::EXP, 4), 1700, "a level-up keeps the running EXP total valid");
         assert_eq!(rejected, 0, "the fake accepts every write");
 
         // Maxed out, the level stops at the cap rather than running away.
         m.write(at + unit::LEVEL, &[unit::MAX_LEVEL]);
         apply_unit(&m, at, c, true, &mut rejected);
         assert_eq!(rd(&m, at + unit::LEVEL, 1), u64::from(unit::MAX_LEVEL));
+    }
+
+    #[test]
+    fn candidate_validation_rejects_out_of_range_levels_and_exp() {
+        let mut r = cai_record();
+        assert!(looks_like_unit(&r));
+        r[unit::LEVEL as usize] = unit::MAX_LEVEL + 1;
+        assert!(!looks_like_unit(&r), "levels above 40 are not a unit record");
+        let mut r = cai_record();
+        r[unit::LEVEL as usize] = 10;
+        r[unit::EXP as usize..unit::EXP as usize + 4]
+            .copy_from_slice(&10_000u32.to_le_bytes());
+        assert!(!looks_like_unit(&r), "an impossible running EXP total is rejected");
+        let mut r = cai_record();
+        let too_much_hp = u16::from(r[unit::MAX_HP as usize]) + 1;
+        r[unit::HP as usize..unit::HP as usize + 2].copy_from_slice(&too_much_hp.to_le_bytes());
+        assert!(!looks_like_unit(&r), "current HP above max HP is rejected");
+    }
+
+    #[test]
+    fn unit_actions_validate_the_record_and_write_level_and_hp() {
+        let m = fake();
+        let at = HEAP_BASE + 0xA00;
+        let mut rec = cai_record();
+        rec[unit::HP as usize..unit::HP as usize + 2].copy_from_slice(&0u16.to_le_bytes());
+        m.write(at, &rec);
+        assert_eq!(apply_unit_action(&m, at, UnitAction::RestoreHp), Ok("Restored the unit to 99 HP".into()));
+        assert_eq!(rd(&m, at + unit::HP, 2), 99);
+        assert_eq!(apply_unit_action(&m, at, UnitAction::SetLevel(10)), Ok("Set the unit to level 10 with 0 EXP".into()));
+        assert_eq!(rd(&m, at + unit::LEVEL, 1), 10);
+        assert_eq!(rd(&m, at + unit::EXP, 4), 900);
+        assert_eq!(apply_unit_action(&m, at, UnitAction::ResetLevelAndExp), Ok("Reset level and EXP to level 1; stat gains were left untouched".into()));
+        assert_eq!(rd(&m, at + unit::LEVEL, 1), 1);
+        assert_eq!(rd(&m, at + unit::EXP, 4), 0);
+        // A stale address is refused before any write.
+        let stale = HEAP_BASE + 0xB00;
+        assert!(apply_unit_action(&m, stale, UnitAction::SetLevel(10)).is_err());
+    }
+
+    #[test]
+    fn heap_scan_finishes_without_walking_the_guest_range() {
+        let m = fake();
+        m.write(HEAP_BASE + 0x804, &cai_record());
+        let seen = std::sync::Mutex::new(Vec::new());
+        struct Watched<'a>(&'a Fake, &'a std::sync::Mutex<Vec<(u64, u64)>>);
+        impl Memory for Watched<'_> {
+            fn read(&self, a: u64, b: &mut [u8]) -> bool { self.0.read(a, b) }
+            fn write(&self, a: u64, d: &[u8]) -> bool { self.0.write(a, d) }
+            fn regions(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+                self.1.lock().unwrap().push((lo, hi));
+                self.0.regions(lo, hi)
+            }
+        }
+        let w = Watched(&m, &seen);
+        let (units, _) = scan_units(&w, ScanUnitsConfig::default(), None, None);
+        assert_eq!(units, vec![HEAP_BASE + 0x804]);
+        assert_eq!(*seen.lock().unwrap(), vec![HEAP_RANGE], "a heap hit stops before the guest-range scan");
     }
 
     #[test]
@@ -2362,6 +2563,10 @@ unregistersymbol(diet)
             cancelled: false,
             timed_out: false,
             device_lost: false,
+            regions_examined: 0,
+            bytes_examined: 0,
+            candidates_rejected: 0,
+            workers: 0,
         }));
 
         let (units, prog) = scan_units(&m, config, Some(&cancel), Some(&progress));
@@ -2404,6 +2609,10 @@ unregistersymbol(diet)
             cancelled: false,
             timed_out: false,
             device_lost: false,
+            regions_examined: 0,
+            bytes_examined: 0,
+            candidates_rejected: 0,
+            workers: 0,
         }));
 
         let (units, prog) = scan_units(&m, config, Some(&cancel), Some(&progress));
@@ -2446,6 +2655,10 @@ unregistersymbol(diet)
             cancelled: false,
             timed_out: false,
             device_lost: false,
+            regions_examined: 0,
+            bytes_examined: 0,
+            candidates_rejected: 0,
+            workers: 0,
         }));
 
         let (units, prog) = scan_units(&m, config, Some(&cancel), Some(&progress));
@@ -2858,6 +3071,10 @@ mod live_probe {
             cancelled: false,
             timed_out: false,
             device_lost: false,
+            regions_examined: 0,
+            bytes_examined: 0,
+            candidates_rejected: 0,
+            workers: 0,
         }));
         let done = Arc::new(AtomicBool::new(false));
 

@@ -51,6 +51,10 @@ pub struct Ui {
     scan_start: Option<Instant>,
     /// Per unit: infinite HP, quick level-up, max stats.
     unit_cheats: HashMap<u64, [bool; 3]>,
+    /// The unit one-shot actions (Restore HP, Set Level 10, Reset) apply to.
+    selected_unit: Option<u64>,
+    /// A Reset was requested once; the second request is the confirmation.
+    pending_reset: Option<u64>,
     /// Item pickup multiplier and its live convoy search.
     item_factor: u32,
     item_on: bool,
@@ -68,6 +72,8 @@ impl Ui {
     pub fn reset_units(&mut self) {
         self.units.clear();
         self.unit_cheats.clear();
+        self.selected_unit = None;
+        self.pending_reset = None;
         self.searching = None;
         self.scan_cancel = None;
         self.scan_progress = None;
@@ -454,8 +460,8 @@ fn all_ids(e: &Entry) -> Vec<String> {
 
 const QUICK: [(&str, &str); 3] = [
     ("Infinite HP", "HP is held at the unit's max HP every tick, including from 0 HP"),
-    ("Quick level-up", "the level rises one step every quarter second, up to 40"),
-    ("Max stats", "max HP and every stat set to 200 (the game may cap them by class)"),
+    ("Quick level-up", "+1 level every quarter second with a valid running EXP total, up to 40"),
+    ("Max stats (99)", "max HP and every stat set to 99"),
 ];
 
 fn clock_text(value: &[u8]) -> String {
@@ -659,7 +665,7 @@ pub fn quick(app: &mut App, ui: &mut egui::Ui) {
                 .color(p.muted),
         );
         ui.label(
-            crate::i18n::text("Each unit has three switches: Infinite HP (HP held at max, even from 0), Quick level-up (one level every quarter second, to 40) and Max stats (max HP and every stat set to 200). The in-game menu's Quick tab (F10) has the same switches.")
+            crate::i18n::text("Each unit has three switches: Infinite HP (HP held at max, even from 0), Quick level-up (one level every quarter second, to 40) and Max stats (max HP and every stat set to 99). Select a unit for the one-shot Restore HP, Set Level 10 and Reset buttons. The in-game menu's Quick tab (F10) uses this same state.")
                 .size(12.5)
                 .color(p.body),
         );
@@ -672,11 +678,22 @@ pub fn quick(app: &mut App, ui: &mut egui::Ui) {
                 let progress = app.cheats_ui.scan_progress.clone();
                 let start = app.cheats_ui.scan_start;
 
-                let (completed, total, found, elapsed, cancelled, timed_out, device_lost) = if let Some(ref p) = progress {
+                let (completed, total, found, elapsed, cancelled, timed_out, device_lost, regions, bytes, rejected) = if let Some(ref p) = progress {
                     let pg = p.lock().unwrap_or_else(|e| e.into_inner());
-                    (pg.completed_pieces, pg.total_pieces, pg.units_found, pg.elapsed_secs, pg.cancelled, pg.timed_out, pg.device_lost)
+                    (
+                        pg.completed_pieces,
+                        pg.total_pieces,
+                        pg.units_found,
+                        pg.elapsed_secs,
+                        pg.cancelled,
+                        pg.timed_out,
+                        pg.device_lost,
+                        pg.regions_examined,
+                        pg.bytes_examined,
+                        pg.candidates_rejected,
+                    )
                 } else {
-                    (0, 0, 0, 0.0, false, false, false)
+                    (0, 0, 0, 0.0, false, false, false, 0, 0, 0)
                 };
 
                 // Cancel and the deadline are observed when a read returns. The status says so rather than implying a
@@ -688,7 +705,16 @@ pub fn quick(app: &mut App, ui: &mut egui::Ui) {
                 } else if cancelled {
                     "Cancelling; waiting for the current memory read to return".to_string()
                 } else if total > 0 {
-                    format!("Scanning… {}/{} pieces, {} units found ({:.1}s)", completed, total, found, elapsed)
+                    format!(
+                        "Scanning… {}/{} pieces, {} unit(s), {} rejected, {} regions, {:.0} MB ({:.1}s)",
+                        completed,
+                        total,
+                        found,
+                        rejected,
+                        regions,
+                        bytes as f64 / (1024.0 * 1024.0),
+                        elapsed
+                    )
                 } else {
                     "Searching…".to_string()
                 };
@@ -719,6 +745,10 @@ pub fn quick(app: &mut App, ui: &mut egui::Ui) {
                             cancelled: false,
                             timed_out: false,
                             device_lost: false,
+                            regions_examined: 0,
+                            bytes_examined: 0,
+                            candidates_rejected: 0,
+                            workers: 0,
                         }));
                         let start = Instant::now();
                         let out_cancel = cancel.clone();
@@ -752,6 +782,17 @@ pub fn quick(app: &mut App, ui: &mut egui::Ui) {
 
         // Check for completed scan.
         if let Some(done) = app.cheats_ui.searching.as_ref().and_then(|s| s.lock().unwrap().take()) {
+            let diagnostics = app.cheats_ui.scan_progress.as_ref().map(|p| {
+                let pg = p.lock().unwrap_or_else(|e| e.into_inner());
+                format!(
+                    "{} region(s), {:.1} MB, {} rejected, {} worker(s), {:.1}s",
+                    pg.regions_examined,
+                    pg.bytes_examined as f64 / (1024.0 * 1024.0),
+                    pg.candidates_rejected,
+                    pg.workers,
+                    pg.elapsed_secs
+                )
+            });
             app.cheats_ui.searching = None;
             app.cheats_ui.scan_cancel = None;
             app.cheats_ui.scan_progress = None;
@@ -760,7 +801,17 @@ pub fn quick(app: &mut App, ui: &mut egui::Ui) {
                 Ok(units) => {
                     app.cheats_ui.units = units.into_iter().take(40).collect();
                     app.cheats_ui.unit_cheats.retain(|k, _| app.cheats_ui.units.contains(k));
-                    app.notify(String::from("Unit scan complete"), Tone::Ok);
+                    if !app.cheats_ui.units.contains(&app.cheats_ui.selected_unit.unwrap_or(0)) {
+                        app.cheats_ui.selected_unit = None;
+                    }
+                    app.notify(
+                        format!(
+                            "Unit scan complete: {} record(s) found{}",
+                            app.cheats_ui.units.len(),
+                            diagnostics.map(|d| format!(" · {d}")).unwrap_or_default()
+                        ),
+                        Tone::Ok,
+                    );
                 }
                 Err(e) => {
                     app.notify(format!("Unit scan failed: {e}"), Tone::Bad);
@@ -771,7 +822,7 @@ pub fn quick(app: &mut App, ui: &mut egui::Ui) {
         let Some(g) = game.as_deref() else { return };
         egui::Grid::new("quick-units").num_columns(6).spacing([12.0, 6.0]).striped(true).show(ui, |ui| {
             if !app.cheats_ui.units.is_empty() {
-                for h in ["Slot", "Lv", "HP", QUICK[0].0, QUICK[1].0, QUICK[2].0] {
+                for h in ["Select", "Lv", "HP", QUICK[0].0, QUICK[1].0, QUICK[2].0] {
                     ui.label(crate::i18n::text(h).font(theme::semibold(12.0)).color(p.muted));
                 }
                 ui.end_row();
@@ -784,16 +835,65 @@ pub fn quick(app: &mut App, ui: &mut egui::Ui) {
                 let max_hp = b[cheats::unit::MAX_HP as usize];
                 let hp = u16::from_le_bytes([b[0x20], b[0x21]]);
                 let level = b[cheats::unit::LEVEL as usize];
-                let on = app.cheats_ui.unit_cheats.entry(a).or_default();
-                ui.label(crate::i18n::text(format!("{}", n + 1)).color(p.ink)).on_hover_text(format!("record at {a:#x}"));
+                let selected = app.cheats_ui.selected_unit == Some(a);
+                if ui
+                    .selectable_label(selected, format!("Unit {}", n + 1))
+                    .on_hover_text(format!("record at {a:#x}"))
+                    .clicked()
+                {
+                    app.cheats_ui.selected_unit = Some(a);
+                    app.cheats_ui.pending_reset = None;
+                }
                 ui.label(format!("{level}"));
                 ui.label(format!("{hp} / {max_hp}"));
+                let on = app.cheats_ui.unit_cheats.entry(a).or_default();
                 for (i, (_, help)) in QUICK.iter().enumerate() {
                     widgets::toggle(ui, &p, &mut on[i]).on_hover_text(*help);
                 }
                 ui.end_row();
             }
         });
+        if let Some(a) = app.cheats_ui.selected_unit {
+            ui.horizontal(|ui| {
+                if widgets::button(ui, &p, "Restore HP", true).clicked() {
+                    match cheats::apply_unit_action(g, a, cheats::UnitAction::RestoreHp) {
+                        Ok(text) => app.notify(text, Tone::Ok),
+                        Err(text) => app.notify(text, Tone::Bad),
+                    }
+                }
+                if widgets::button(ui, &p, "Set Level 10", true).clicked() {
+                    match cheats::apply_unit_action(g, a, cheats::UnitAction::SetLevel(10)) {
+                        Ok(text) => app.notify(text, Tone::Ok),
+                        Err(text) => app.notify(text, Tone::Bad),
+                    }
+                }
+                let reset_label = if app.cheats_ui.pending_reset == Some(a) {
+                    "Confirm reset"
+                } else {
+                    "Reset level & EXP"
+                };
+                if widgets::button(ui, &p, reset_label, true).clicked() {
+                    if app.cheats_ui.pending_reset == Some(a) {
+                        match cheats::apply_unit_action(g, a, cheats::UnitAction::ResetLevelAndExp) {
+                            Ok(text) => app.notify(text, Tone::Ok),
+                            Err(text) => app.notify(text, Tone::Bad),
+                        }
+                        app.cheats_ui.pending_reset = None;
+                    } else {
+                        app.cheats_ui.pending_reset = Some(a);
+                        app.notify(
+                            "Reset sets this unit to level 1 and 0 EXP. It does not undo stat gains; press Confirm reset.",
+                            Tone::Warn,
+                        );
+                    }
+                }
+            });
+            ui.label(
+                crate::i18n::text("Reset corrects level and experience only. Fortune's Weave's per-character base stats and level-up history are not available from the live record, so the launcher does not invent a stat rebuild.")
+                    .size(11.5)
+                    .color(p.muted),
+            );
+        }
         ui.label(crate::i18n::text("\"Unit can move again\" is not available yet: where the game keeps a unit's moved flag has not been found.").size(12.0).color(p.muted));
     });
     // The cheat thread holds each switched-on cheat every tick, so they keep

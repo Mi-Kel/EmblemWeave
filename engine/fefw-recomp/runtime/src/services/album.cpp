@@ -12,26 +12,35 @@
 // Switch 2, 0x400 on Switch 1), buffer 1 the image (both MapAlias in-buffers). Reply: the 0x20-byte ApplicationAlbumEntry. Cmds 203
 // (Ex0, no ApplicationData) and 210 (Ex2, a user id list) share the raw layout and take the image as their largest buffer.
 // ApplicationAlbumEntry layout from libnx caps.h (CapsApplicationAlbumEntry v1: u64 size, u64 hash, AlbumFileDateTime, storage,
-// content, pad, unk_x1f = 1). The PNG is encoded by the Windows Imaging Component.
+// content, pad, unk_x1f = 1).
+//
+// The PNG is encoded by the Windows Imaging Component on Windows. Other platforms use the small encoder below (8-bit truecolor,
+// zlib "stored" deflate blocks), because the album has to work without a platform imaging library.
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
+#include "nxrt/platform.h"
 #include "services_internal.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
 
 #pragma comment(lib, "windowscodecs")
 #pragma comment(lib, "ole32")
+#endif
 
 namespace nxrt::services {
 
@@ -48,17 +57,132 @@ constexpr uint8_t kStorageSd = 1;       // CapsAlbumStorage_Sd
 constexpr uint8_t kContentScreenshot = 0;
 
 std::filesystem::path exe_dir() {
-    wchar_t buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return std::filesystem::current_path();
-    return std::filesystem::path(buf).parent_path();
+    const std::string path = ::nxrt::platform::module_path();
+    if (path.empty()) return std::filesystem::current_path();
+    return std::filesystem::u8path(path).parent_path();
 }
+
+#ifdef _WIN32
 
 template <typename T>
 void release(T*& p) {
     if (p) p->Release();
     p = nullptr;
 }
+
+#else
+
+uint32_t crc32_bytes(const uint8_t* data, size_t size) {
+    static const std::array<uint32_t, 256> table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; ++i) c = table[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+uint32_t adler32_bytes(const uint8_t* data, size_t size) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < size; ++i) {
+        a = (a + data[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+void put_be32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v >> 24));
+    out.push_back(static_cast<uint8_t>(v >> 16));
+    out.push_back(static_cast<uint8_t>(v >> 8));
+    out.push_back(static_cast<uint8_t>(v));
+}
+
+// One PNG chunk: length, type, data, CRC32 of the type and data.
+void png_chunk(std::vector<uint8_t>& out, const char* type, const uint8_t* data, size_t size) {
+    put_be32(out, static_cast<uint32_t>(size));
+    const size_t crc_from = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (size) out.insert(out.end(), data, data + size);
+    put_be32(out, crc32_bytes(out.data() + crc_from, out.size() - crc_from));
+}
+
+// 8-bit RGB PNG. Every row uses filter 0 (none), and the zlib stream is made of stored deflate blocks, so the encoder needs no
+// compression library and the file is always valid (about 3 bytes per pixel plus 5 bytes per 64 KiB block).
+bool write_png_portable(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err) {
+    if (width == 0 || height == 0) {
+        if (err) *err = "empty image";
+        return false;
+    }
+    const size_t stride = static_cast<size_t>(width) * 3;
+    std::vector<uint8_t> raw((stride + 1) * height);
+    for (size_t y = 0; y < height; ++y) {
+        uint8_t* row = raw.data() + y * (stride + 1);
+        *row++ = 0;   // filter: none
+        const uint8_t* src = rgba + y * static_cast<size_t>(width) * 4;
+        for (size_t x = 0; x < width; ++x) {
+            row[x * 3 + 0] = src[x * 4 + 0];
+            row[x * 3 + 1] = src[x * 4 + 1];
+            row[x * 3 + 2] = src[x * 4 + 2];
+        }
+    }
+
+    std::vector<uint8_t> z;
+    z.reserve(raw.size() + raw.size() / 65535 * 5 + 16);
+    z.push_back(0x78);   // CMF: deflate, 32 KiB window
+    z.push_back(0x01);   // FLG: no dictionary, fastest level; (0x7801 % 31 == 0)
+    for (size_t offset = 0; offset < raw.size();) {
+        const size_t n = std::min<size_t>(65535, raw.size() - offset);
+        const bool final_block = offset + n == raw.size();
+        z.push_back(final_block ? 1 : 0);   // BFINAL, BTYPE 00 (stored)
+        z.push_back(static_cast<uint8_t>(n));
+        z.push_back(static_cast<uint8_t>(n >> 8));
+        const uint16_t inverted = static_cast<uint16_t>(~static_cast<uint16_t>(n));
+        z.push_back(static_cast<uint8_t>(inverted));
+        z.push_back(static_cast<uint8_t>(inverted >> 8));
+        z.insert(z.end(), raw.begin() + static_cast<std::ptrdiff_t>(offset), raw.begin() + static_cast<std::ptrdiff_t>(offset + n));
+        offset += n;
+    }
+    put_be32(z, adler32_bytes(raw.data(), raw.size()));
+
+    std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    uint8_t ihdr[13] = {};
+    ihdr[0] = static_cast<uint8_t>(width >> 24);
+    ihdr[1] = static_cast<uint8_t>(width >> 16);
+    ihdr[2] = static_cast<uint8_t>(width >> 8);
+    ihdr[3] = static_cast<uint8_t>(width);
+    ihdr[4] = static_cast<uint8_t>(height >> 24);
+    ihdr[5] = static_cast<uint8_t>(height >> 16);
+    ihdr[6] = static_cast<uint8_t>(height >> 8);
+    ihdr[7] = static_cast<uint8_t>(height);
+    ihdr[8] = 8;    // bit depth
+    ihdr[9] = 2;    // color type: truecolor RGB
+    png_chunk(out, "IHDR", ihdr, sizeof ihdr);
+    png_chunk(out, "IDAT", z.data(), z.size());
+    png_chunk(out, "IEND", nullptr, 0);
+
+    std::ofstream f(file, std::ios::binary | std::ios::trunc);
+    if (!f) {
+        if (err) *err = "cannot open the file for writing";
+        return false;
+    }
+    f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    f.close();
+    if (!f) {
+        if (err) *err = "writing the PNG failed";
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+        return false;
+    }
+    return true;
+}
+
+#endif
 
 }  // namespace
 
@@ -69,6 +193,7 @@ std::filesystem::path album_dir() {
 }
 
 bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err) {
+#ifdef _WIN32
     // 24-bit BGR rows (the album keeps no alpha; the game's alpha channel is whatever its render target held).
     const size_t stride = static_cast<size_t>(width) * 3;
     std::vector<uint8_t> bgr(stride * height);
@@ -118,6 +243,9 @@ bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uin
         return false;
     }
     return true;
+#else
+    return write_png_portable(file, rgba, width, height, err);
+#endif
 }
 
 namespace {
@@ -154,7 +282,11 @@ uint32_t save_screenshot(Request& req, Response& rsp) {
     const std::time_t t = std::chrono::system_clock::to_time_t(now);
     const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
     std::tm lt{};
+#ifdef _WIN32
     localtime_s(&lt, &t);
+#else
+    localtime_r(&t, &lt);
+#endif
 
     std::lock_guard<std::mutex> lk(save_mu);
     const std::filesystem::path dir = album_dir();

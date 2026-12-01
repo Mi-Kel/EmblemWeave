@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 #include "test_win32.h"
 
@@ -202,8 +203,22 @@ NXTEST(misc_caps_su_saves_png) {
     CHECK(r.get<uint64_t>(0) > 0);
     CHECK_EQ(r.get<uint8_t>(0x1F), 1u);
     size_t pngs = 0;
-    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
-        if (e.path().extension() == ".png") ++pngs;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        if (e.path().extension() != ".png") continue;
+        ++pngs;
+        // The file is a PNG: signature, IHDR, and the 1280x720 size the attribute asked for.
+        std::ifstream png(e.path(), std::ios::binary);
+        uint8_t head[24] = {};
+        png.read(reinterpret_cast<char*>(head), sizeof head);
+        CHECK_EQ(png.gcount(), static_cast<std::streamsize>(sizeof head));
+        const uint8_t signature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        CHECK(std::memcmp(head, signature, sizeof signature) == 0);
+        CHECK(std::memcmp(head + 12, "IHDR", 4) == 0);
+        const uint32_t width = (uint32_t(head[16]) << 24) | (uint32_t(head[17]) << 16) | (uint32_t(head[18]) << 8) | head[19];
+        const uint32_t height = (uint32_t(head[20]) << 24) | (uint32_t(head[21]) << 16) | (uint32_t(head[22]) << 8) | head[23];
+        CHECK_EQ(width, 1280u);
+        CHECK_EQ(height, 720u);
+    }
     CHECK_EQ(pngs, 1u);
     std::filesystem::remove_all(dir, ec);
     config_clear();

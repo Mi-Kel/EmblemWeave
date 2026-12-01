@@ -28,6 +28,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/game.h"
+#include "nxrt/gamebanana.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/services_api.h"
@@ -496,6 +497,13 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
         }
         if (at == std::string::npos) break;
         list.erase(0, at + 1);
+    }
+    // The opt-in GameBanana menu text, generated at start from the player's own Msg files. It is base game data, so it sits
+    // below installed mods just like the package overlay: a mod that replaces System.msbt keeps the last word.
+    if (const std::string text = gamebanana::ensure_text_override(); !text.empty()) {
+        NXLOG_I("fs", "gamebanana menu text (generated from the player's files, below mods): %s", text.c_str());
+        overlays.emplace_back(text, std::string(), false);
+        ++package_overlays;
     }
     // Installed mods are laid over the game and the packed-file overlay, in name order; a later overlay wins.
     for (const RomfsMod& m : installed_mods()) {

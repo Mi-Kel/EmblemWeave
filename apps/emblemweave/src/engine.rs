@@ -4881,6 +4881,10 @@ pub fn desired_values(g: &crate::config::Graphics, a: &crate::config::Audio) -> 
     // The game-specific ultrawide hooks. `auto` is the runtime's own default;
     // `off` is the switch F1 exposes, and it is never forced back on here.
     d.insert("fefw.ultrawide".into(), if g.ultrawide { "auto" } else { "off" }.into());
+    d.insert(
+        "fefw.gamebanana_menu".into(),
+        if g.gamebanana_menu { "1" } else { "0" }.into(),
+    );
     // Never ask the engine for an upscaler whose DLLs are not there: the run
     // folder is created by this launcher, so it is the one place they can be,
     // and a mode the engine cannot load is a black picture with working sound.
@@ -5244,6 +5248,10 @@ fn adopt_from(
     }
     if let Some(v) = take_back(desired, applied, on_file, "fefw.ultrawide") {
         changed |= put(&mut g.ultrawide, !v.trim().eq_ignore_ascii_case("off"));
+    }
+    if let Some(v) = take_back(desired, applied, on_file, "fefw.gamebanana_menu") {
+        let on = !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no");
+        changed |= put(&mut g.gamebanana_menu, on);
     }
     if let Some(v) = take_back(desired, applied, on_file, "display.aspect") {
         // "auto" is the engine's own default; leaving it out keeps the page's
@@ -8783,6 +8791,21 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         // The launcher's own untouched choices are not adopted as if they were
         // the game's.
         assert!(!adopt_from(&mut g, &mut crate::config::Audio::default(), &desired, &desired, &desired));
+    }
+
+    /// The GameBanana host feature is a normal launcher setting: its value is
+    /// written for the game and a value the game's file carries comes back.
+    #[test]
+    fn gamebanana_menu_choice_is_written_and_comes_back() {
+        let mut g = crate::config::Graphics::default();
+        g.gamebanana_menu = true;
+        let a = crate::config::Audio::default();
+        let desired = desired_values(&g, &a);
+        assert_eq!(desired.get("fefw.gamebanana_menu").map(String::as_str), Some("1"));
+        let mut on_file = desired.clone();
+        on_file.insert("fefw.gamebanana_menu".into(), "0".into());
+        assert!(adopt_from(&mut g, &mut crate::config::Audio::default(), &desired, &desired, &on_file));
+        assert!(!g.gamebanana_menu, "the file is the newer choice");
     }
 
     /// A reset is not a normal Play: the player asks for the defaults because

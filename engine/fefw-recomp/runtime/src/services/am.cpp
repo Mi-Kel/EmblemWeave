@@ -18,9 +18,11 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/gamebanana.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/platform.h"
 #include "nxrt/services_api.h"
 #include "services_internal.h"
 
@@ -988,6 +990,9 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
             } else if (a->id == kAppletIdController) {
                 controller_applet_start(*a);
             } else if (const char* why = cancelled_applet(a->id)) {
+                // The opt-in GameBanana entry: the text override turned the DLC item into "Mods", so Yes opens the fixed page
+                // in the host browser. The applet still ends cancelled, which keeps the game on its known-safe branch.
+                if (a->id == kAppletIdShop) gamebanana::open_for_shop_async();
                 NXLOG_I("am", "library applet 0x%x started (%s): it ends as cancelled by the player", a->full_id, why);
                 applet_finish(*a);
             } else {

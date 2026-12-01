@@ -1,10 +1,9 @@
-# GameBanana main-menu investigation
+# GameBanana main-menu entry
 
-Status: 30 November 2026. This is an investigation, not a shipped feature. The
-menu text and confirmation are replaceable, but the browser action is not
-reachable from a Trinity code mod with the interfaces this runtime exposes.
-Shipping only one half would leave a menu that says one thing and behaves
-another; that was rejected.
+Status: implemented 30 November 2026, opt-in and off by default. The runtime has
+the fixed browser action and generates the text override from the player's own
+dump; the launcher exposes the opt-in as a host feature. No game text or
+pre-patched message file is shipped.
 
 ## What the menu actually is
 
@@ -27,9 +26,8 @@ labels and values are:
 | `MID_Title_eShop_Restart_Message` | `Once your download is complete, close and then restart Fire Emblem: Fortune's Weave to access the purchased DLC.` |
 
 The same labels exist in `EUen`, all the European languages, `JPja`, `KRko`,
-`CNzh` and `TWzh`. The localized values are in those files; a text replacement
-must update each language independently if the entry is not to fall back to
-English.
+`CNzh` and `TWzh`. The localized values are in those files; the generated
+override updates every `Msg/<language>` file it can read.
 
 The entry's position, styling and navigation are not separate resources: the
 message is referenced by the existing menu layout. Replacing the text does not
@@ -40,115 +38,108 @@ applet; pressing No never calls it. Replacing
 `MID_Title_eShop_Help_Confirm` changes the question and keeps the dialog's
 buttons and behavior.
 
-## What happens on Yes
+### The text table's encoding
 
-The game calls `nn::ec::ShowShopAddOnContentList`. The runtime handles that
-request as library applet `0x1000014` and currently answers it as cancelled by
-the player:
+Despite the `FF FE` bytes at 0x08, the TXT2 strings are **UTF-8 byte strings**:
+`DLC` is stored as `44 4c 43 00`, and the next label starts at its own offset.
+Writing UTF-16LE into that table makes the game draw only `M` from `Mods` and
+leaves the rest of the string as garbage. The runtime therefore treats each
+string as opaque bytes and refuses a table whose first string looks like
+UTF-16LE (`44 00 4c 00`), instead of writing the wrong encoding.
 
-```text
-runtime/src/services/am.cpp
-  constexpr uint32_t kAppletIdShop = 0x14;
-  cancelled_applet(): case kAppletIdShop: return "shop: no eShop here";
-  GetResult:         kAppletCanceled for the shop applet
-```
+## Implementation
 
-The comment at the GetResult path explains why it is cancelled: the SDK's
-`ShowShopPage` does not read the 0x1010-byte return value it aborts without.
-The game treats the cancellation as the player backing out of the store. That
-is a deliberate offline behavior, not an unimplemented service.
+### Runtime opt-in
 
-The browser is therefore a **host runtime action**, not a game-code action.
-There is no `ShellExecute`, `CreateProcess`, `SDL_OpenURL` or equivalent in the
-runtime's game path today. The launcher's `open_url` belongs to the egui
-launcher and is not available inside the game process.
+`[fefw] gamebanana_menu = 0` in `fefw.ini`, default off. The launcher writes it
+from **Graphics → GameBanana menu** with the text saying it is a host feature,
+not a mod. There is no URL field: the target is the constant
+`https://gamebanana.com/games/26274`.
 
-## What a Trinity code mod can and cannot do
+### Fixed browser action
 
-Trinity's NXP interface has UI, settings, plugin-directory file access and a
-frame callback. It has no game-resource editor, no applet handler and no OS
-integration. Its registry lets independent mods communicate; it does not grant
-the game's applet manager a new behavior.
+`runtime/src/services/gamebanana.cpp`:
 
-A legacy `NxModApi` code mod can register `edit_file` and edit a game data file
-as the RomFS image is built. That makes a text mod possible in principle. The
-file is zstd-compressed MSBT, not a plain text table: it has a label table, a
-text table, translation/attribute tables and section alignment. The runtime has
-zstd, but the repository has no MSBT writer, and the section layout is large
-and version-sensitive (the USen file has multiple aligned sections, including
-`LBL1`, `ATO1`, `ATR1`, `TSY1` and `TXT2`). A writer would need to preserve the
-tag stream and every unrelated section and be regenerated for each language and
-game build. Editing the compressed bytes in place is not generally possible
-because the replacement strings have different lengths.
+- `open_for_shop()` checks the setting and that the text override exists, then
+  calls `opener(kUrl)`.
+- `open_for_shop_async()` runs that on a detached host thread. The applet
+  service must not hold its lock or the guest's `Start` call while Windows
+  starts a cold browser; the synchronous version froze the game for the rest of
+  the run when tested.
+- Windows uses `ShellExecuteW(nullptr, L"open", url, nullptr, nullptr,
+  SW_SHOWNORMAL)` and checks the result against 32. No command line is built,
+  no `system()` or shell is used, and the URL is not configurable.
+- POSIX uses `fork`/`execlp("xdg-open", ...)`, also without a shell.
+- The applet's result stays `kAppletCanceled` (0x2C80), so the game's
+  `ShowShopPage` path remains on its known-safe branch.
 
-A RomFS replacement can carry a pre-patched `System.msbt.zst`, but that means
-redistributing game text, which this project does not do. Generating it from
-the player's own dump is possible, but it is a separate asset-generation
-pipeline, not a Trinity plugin.
+`runtime/src/services/am.cpp` calls the async action when the shop applet
+starts; the applet still logs and finishes cancelled immediately.
 
-## Why the two halves are not independent
+### Locally generated text override
 
-- Text alone gives a `Mods` entry that still says it opens eShop and then does
-  nothing, because the applet remains cancelled.
-- A browser hook alone gives a hidden browser launch from a menu still labeled
-  `DLC`, with the eShop question and the eShop help text.
-- Patching the menu text from the executable would require a build-specific
-  offset and would not change the localized message table; it is exactly the
-  kind of unsafe offset patch this project avoids.
-- Changing the applet to report success would make `ShowShopPage` read a
-  0x1010-byte result the runtime does not have. Returning success without that
-  result risks an SDK abort or undefined game behavior. Cancelling remains the
-  known-safe return.
+`runtime/src/services/gamebanana.cpp` parses the MSBT section table, walks
+LBL1, and rebuilds only TXT2. Every preceding section (`LBL1`, `ATO1`, `ATR1`,
+`TSY1`) and every tag is copied byte for byte; only the header's file size and
+TXT2 change. TXT2 offsets are rebuilt for the new string lengths and the result
+is read back before it can reach the game. The four `MID_Title_eShop*` labels
+become:
 
-## Safe implementation path, if it is added later
+- `Mods`
+- `Browse community mods for Fire Emblem: Fortune's Weave on GameBanana.`
+- `Do you want to open GameBanana?`
+- `The GameBanana page has been opened in your browser. Press Next to return to the title menu.`
 
-1. Add one host-side, fixed-purpose runtime setting, for example
-   `[fefw] gamebanana_menu = 0` in `fefw.ini`, default off. It is not a URL
-   field: the target is the constant
-   `https://gamebanana.com/games/26274`.
-2. When the setting is on and the shop applet starts, open the default browser
-   through `ShellExecuteW(nullptr, L"open", kGameBananaUrl, nullptr, nullptr,
-   SW_SHOWNORMAL)` on Windows. Do not build a command line and do not use
-   `system()`; that avoids shell and argument injection. Keep the existing
-   `kAppletCanceled` result so the game's `ShowShopPage` path stays on its
-   known-safe branch. If `ShellExecuteW` returns ≤ 32, log the failure at WARN
-   and leave the dialog result unchanged.
-3. Generate the text override locally from the player's dump: parse the MSBT,
-   replace the four `MID_Title_eShop*` labels in every `Msg/<language>` file,
-   preserve every other section and tag, recompress, and install it as a RomFS
-   override. Never ship the generated file or the game's text. Use `Mods` for
-   `MID_Title_eShop` and `Do you want to open GameBanana?` for
-   `MID_Title_eShop_Help_Confirm`; update the help/restart text or leave it
-   out of the visible path.
-4. Gate the piece on an explicit opt-in and show in the launcher that it is a
-   host feature, not a normal mod. The current launcher has no such toggle.
-5. Test on the exact update/build: launch the menu, confirm the label and
-   dialog, press No (no browser, returns to the menu), press Yes (the default
-   browser opens exactly the GameBanana URL), then close the browser and
-   confirm the game returns to the menu without a crash or a stuck applet.
-   Repeat in every supported language installed by the player. A headless run
-   can test the browser helper in isolation but cannot test the menu.
+The source is the player's extracted `[fs] romfs` folder and the folders in
+`[fs] romfs_overlay`, first match per language. Each language's
+`Msg/<language>/System.msbt.zst` is decompressed, patched, recompressed with
+zstd and written to a temporary folder, which `fs.cpp` installs as a RomFS
+overlay **below** installed mods. Nothing is written into the game dump. If no
+message file can be read or patched, the menu text is left alone and the
+browser is not opened: the two halves never ship separately.
 
-## Closest viable alternative today
+## Verification
 
-The launcher already links the game's GameBanana page and can browse its mod
-list. That is the safe, current route: use **Mods → Install → GameBanana** to
-find mods, and use the [GameBanana game page](https://gamebanana.com/games/26274)
-in a browser. It does not replace the in-game DLC entry, but it requires no
-game-asset rewrite, no executable patch and no host behavior change.
+Built with `game-build/scripts/build_fefw.ps1` and tested on the installed
+data (`E:/EmblemWeave`), using a copy of the installed save so the player's save
+was not changed.
+
+| Check | Result |
+| --- | --- |
+| Unit tests: `ctest -R '^svc_gamebanana$'` | 4 tests passed (`gamebanana_patches_the_menu_labels_and_leaves_the_rest`, malformed/foreign rejection, zstd, generation and browser gating). |
+| Local generation on installed data | 12 language files generated from the player's own Msg files and the log reported 12 generated menu language(s); no source file changed. |
+| Title menu with the setting on | The fourth entry reads **Mods**; hovering it shows the GameBanana help text. |
+| Confirm dialog | Reads **Do you want to open GameBanana?** with No selected by default. |
+| No | The dialog closed, the title menu returned, and `fefw.log` has no browser action. |
+| Yes | `am: library applet 0x1000014 started ... cancelled`, then `gamebanana: opened https://gamebanana.com/games/26274 in the default browser; the shop applet still ends cancelled`; the restart notice shows the new text; Next returns to the title menu; no crash or stuck applet. |
+| Setting off | No `gamebanana` log line and no generated overlay: the normal DLC path is untouched. |
+
+A separate clean-save run that skipped the opening movie with PLUS hit an
+unrelated `audren` heap-corruption crash (`0xC0000374`); it is not on this
+feature's path and was not used for the verification above.
+
+### Not verified / limits
+
+- Only the English (USen) menu was inspected visually. The generated override
+  exists for all 12 installed languages and uses the same English labels, but
+  each language's on-screen layout was not checked one by one.
+- The launcher toggle was added to the source; a rebuilt launcher was not
+  exercised for this report. The ini key was tested directly.
+- The 30 fps path was not re-run; the feature does not depend on frame rate.
 
 ## Evidence
 
-- Exact labels and values: `E:/FEFW/romfs/Msg/USen/System.msbt.zst`, read with
-  `EmblemWeave/.inspect/fefw-editor/msbt.py`; file hash and language list above.
+- Implementation: `runtime/src/services/gamebanana.cpp`,
+  `runtime/include/nxrt/gamebanana.h`, `runtime/src/services/am.cpp`,
+  `runtime/src/services/fs.cpp`, `runtime/src/platform/{win32,posix}`,
+  `runtime/tests/test_svc_gamebanana.cpp`, `runtime/docs/CONFIG.md`.
+- Browser action in the applet path: `runtime/src/services/am.cpp`
+  (`open_for_shop_async`) and `runtime/src/services/gamebanana.cpp` (`kUrl`,
+  `open_for_shop`, `ShellExecuteW`).
+- Text generation and MSBT handling: `runtime/src/services/gamebanana.cpp`
+  (`patch_msbt`, `patch_msbt_zst`, `ensure_text_override`).
 - Shop applet path: `runtime/src/services/am.cpp`, `kAppletIdShop`,
   `cancelled_applet` and the `GetResult` handler.
-- No browser launch in the runtime game path: source search for `ShellExecute`,
-  `CreateProcess`, `SDL_OpenURL` and `open_url` under `runtime/src` and
-  `runtime/games`; the only hits are build dependencies, launcher code and
-  ImGui's own optional shell helper, not the game path.
-- The installed game was update 131072; the runtime host was
-  `E:\EmblemWeave\data\play\fefw.exe` with SHA-256
-  `47c00cf895f8375d8a426e48e7bc31d8d14993118fe2ca4ad39aa45303b0af0c`. This
-  investigation did not perform a windowed menu interaction, so it does not
-  claim a visual result.
+- Installed game: update 131072; runtime host
+  `E:\\EmblemWeave\\data\\play\\fefw.exe`; installed data and save were reused
+  by the test run through a temporary ini.

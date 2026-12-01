@@ -142,7 +142,7 @@ if(NOT WIN32)
         src/diag/crash.cpp src/diag/ftrace.cpp src/diag/memguard.cpp src/diag/registry.cpp src/diag/sampler.cpp
         src/diag/symbols.cpp src/diag/watchdog.cpp src/diag/cpu_info.cpp src/diag/gauge.cpp src/diag/stackwalk.cpp
         src/media/movie_mf.cpp src/media/movie_ffmpeg.cpp
-        src/services/album.cpp src/services/audio_devices.cpp src/services/audio_xaudio2.cpp
+        src/services/audio_devices.cpp src/services/audio_xaudio2.cpp
         src/services/mods_dll.cpp
         src/testtools/tt_core.cpp src/testtools/tt_game.cpp src/testtools/tt_runner.cpp src/testtools/tt_script.cpp
     )
@@ -193,7 +193,8 @@ if(EXISTS "${NXRT_RECOMP_INCLUDE}")
 endif()
 target_link_libraries(nxrt PUBLIC nxrt_zstd)
 if(WIN32)
-    target_link_libraries(nxrt PUBLIC psapi)
+    # ShellExecuteW for the single fixed GameBanana URL (services/gamebanana.cpp).
+    target_link_libraries(nxrt PUBLIC psapi shell32)
     # Media Foundation (src/media/movie_mf.cpp, Switch 1 movies) is loaded only when a movie asks for it: Windows N editions ship without
     # it, and a load-time import would keep the game from starting there at all (0xC0000135).
     target_link_libraries(nxrt PUBLIC delayimp)

@@ -4,6 +4,7 @@
 // VirtualAlloc for the guest arenas, SRW locks for the runtime's short critical sections and CreateFileW for files.
 #include <windows.h>
 #include <bcrypt.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 
 #include <process.h>
@@ -736,6 +737,14 @@ std::string host_path(const char* path_utf8) {
 
 uint32_t process_id() {
     return static_cast<uint32_t>(GetCurrentProcessId());
+}
+
+bool open_url(const char* url_utf8) {
+    const std::wstring url = wide(url_utf8);
+    if (url.empty()) return false;
+    // ShellExecuteW with the "open" verb: the default browser, no command line, no shell, no arguments from anywhere.
+    const HINSTANCE r = ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(r) > 32;
 }
 
 bool process_alive(uint32_t pid) {

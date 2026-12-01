@@ -318,6 +318,9 @@ std::string host_path(const char* path_utf8);
 
 // --- process identity ----------------------------------------------------------------------------------------------------
 uint32_t process_id();
+// Opens an https URL in the host's default browser. The runtime has exactly one caller and one constant URL
+// (services/gamebanana.cpp); this is deliberately not a general shell or command launcher.
+bool open_url(const char* url_utf8);
 bool process_alive(uint32_t pid);   // false when there is no such process (one that may not be inspected counts as alive)
 
 // --- shared libraries (the FFmpeg Opus decoder, src/services/misc.cpp) -----------------------------------------------------

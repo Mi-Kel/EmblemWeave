@@ -358,6 +358,17 @@ fn advanced_graphics(app: &mut App, ui: &mut egui::Ui) {
                 widgets::toggle(ui, &p, &mut g.ultrawide);
             },
         );
+        widgets::setting_row(
+            ui,
+            &p,
+            "GameBanana menu",
+            "A host feature, not a mod: the title menu's DLC entry becomes Mods, and confirming it opens the fixed GameBanana page for this game in \
+             your browser. The menu text is generated locally from your own game files, never downloaded or shipped. Off keeps the normal DLC entry \
+             ([fefw] gamebanana_menu). Applies at the game's next start.",
+            |ui| {
+                widgets::toggle(ui, &p, &mut g.gamebanana_menu);
+            },
+        );
         if let Some((w, h)) = crate::engine::wide_output_size(g) {
             if g.ultrawide {
                 widgets::pending_note(

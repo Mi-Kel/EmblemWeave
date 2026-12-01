@@ -11,6 +11,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -945,6 +946,20 @@ std::string host_path(const char* path_utf8) {
 
 uint32_t process_id() {
     return static_cast<uint32_t>(::getpid());
+}
+
+bool open_url(const char* url_utf8) {
+    if (!url_utf8 || !*url_utf8) return false;
+    const pid_t pid = ::fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        ::execlp("xdg-open", "xdg-open", url_utf8, static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 bool process_alive(uint32_t pid) {

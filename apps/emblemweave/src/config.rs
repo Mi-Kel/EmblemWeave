@@ -80,6 +80,11 @@ pub struct Graphics {
     /// keep the menus in the centred 16:9 area. `auto` (on) is the runtime's
     /// default; off stretches the 16:9 picture to a wide output as before.
     pub ultrawide: bool,
+    /// `[fefw] gamebanana_menu`: an opt-in host feature, not a mod. The runtime
+    /// rewrites the title menu's DLC labels in the player's own message files
+    /// and opens the fixed GameBanana page when the entry is confirmed. Off by
+    /// default; the game keeps its normal DLC/eShop entry.
+    pub gamebanana_menu: bool,
     pub render_scale: f32,
     pub upscaling: String,
     /// How crisp the final picture is: the engine's `[upscale] sharpness`, in
@@ -139,6 +144,7 @@ impl Default for Graphics {
             frame_limit: 60,
             aspect: "16:9".into(),
             ultrawide: true,
+            gamebanana_menu: false,
             render_scale: 1.0,
             upscaling: "Off".into(),
             sharpening: "Default".into(),

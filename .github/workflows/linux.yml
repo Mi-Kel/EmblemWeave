@@ -51,9 +51,8 @@ jobs:
           bin=target/x86_64-unknown-linux-gnu/release/EmblemWeave
           file "$bin"
           # A native Linux binary, not a Windows one under a wrapper.
-          # readelf prints the class as `Class: ELF64`; `file` above is the one
-          # that spells out "ELF 64-bit".
-          readelf -h "$bin" | grep -q 'Class:[[:space:]]*ELF64'
+          # readelf says `Class: ELF64`; `file` is what prints "ELF 64-bit".
+          readelf -h "$bin" | grep 'Class:[[:space:]]*ELF64' >/dev/null
           test -x "$bin"
           # Nothing may be linked that a stock desktop does not ship.
           if ldd "$bin" | grep 'not found'; then

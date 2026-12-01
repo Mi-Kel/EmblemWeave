@@ -1,0 +1,46 @@
+name: NSO tooling tests
+
+# `engine/fefw-recomp/tools/nso` turns the console's ExeFS `main` into the plain copy the lifter and the
+# runtime read. Most tests build synthetic NSOs with the standard library; the two real-decoder tests use
+# the same `zbic` package the launcher installs, so a damaged stream and a valid ZBIC segment are exercised
+# through the actual binding instead of a mock. `release-validation.yml` covers `tools/`; this job covers the
+# engine's Python tools, so a change to the NSO validation cannot land without its tests.
+on:
+  push:
+    paths:
+      - 'engine/fefw-recomp/tools/nso/**'
+      - '.github/workflows/nso-python-tests.yml'
+  pull_request:
+    paths:
+      - 'engine/fefw-recomp/tools/nso/**'
+      - '.github/workflows/nso-python-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nso-python-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    name: python -m unittest discover -s tools/nso
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the real segment decoders
+        run: python -m pip install --disable-pip-version-check zbic lz4
+
+      - name: Compile the NSO tools
+        working-directory: engine/fefw-recomp
+        run: python -m py_compile tools/nso/*.py
+
+      - name: NSO preparation tests
+        working-directory: engine/fefw-recomp
+        run: python -m unittest discover -s tools/nso -v

@@ -1,8 +1,8 @@
 name: Release validation
 
-# Fast, artifact-free checks for the release tooling. The full release workflow builds the launcher and engine; this one
-# can run on every pull request and only needs Python and PowerShell. It catches a broken verifier, a manifest schema
-# change, a stale version pointer and a malformed packaging script before a tag is cut.
+# Fast, artifact-free checks for the release tooling and the `tools/` harnesses. The full release workflow builds the
+# launcher and engine; this one can run on every pull request and only needs Python and PowerShell. It catches a broken
+# verifier, a manifest schema change, a stale version pointer and a malformed packaging script before a tag is cut.
 on:
   pull_request:
   push:
@@ -28,6 +28,10 @@ jobs:
         run: python -m py_compile tools/*.py
       - name: Release validation tests
         run: python -m unittest discover -s tools/tests -v
+      # The harness tests live beside the harnesses, not in tools/tests, so discovery above does not reach them.
+      # They use temporary folders and log samples only: no game, save, or engine binary is needed.
+      - name: Harness tests under tools/
+        run: python -m unittest tools.test_cutscene_matrix tools.test_issue79_fixture -v
       - name: Check the checked-in release pointers
         run: python tools/check_release.py
 

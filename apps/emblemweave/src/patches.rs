@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 pub const MODULES: [&str; 6] = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "rtld"];
 const MAX_PATCH_BYTES: u64 = 16 * 1024 * 1024;
 const NSO_HEADER: usize = 0x100;
+const NSO_FLAGS: usize = 0x0C;
+/// Compression bits 0-2 and the ZBIC bit 7. Hash bits 3-5 are not compression.
+const NSO_COMPRESSION_MASK: u32 = 0x87;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -727,6 +730,16 @@ pub fn apply(ins: &Inspection, main: &Path) -> Result<Applied, String> {
         return Err(format!("the active code patches cannot be applied:\n{}", ins.refusal()));
     }
     let original = std::fs::read(main).map_err(|e| format!("reading {}: {e}", main.display()))?;
+    if original.len() < NSO_HEADER || &original[..4] != b"NSO0" {
+        return Err(format!("{} is not an NSO0 image, so ExeFS patch offsets cannot be applied to it", main.display()));
+    }
+    let flags = u32::from_le_bytes(original[NSO_FLAGS..NSO_FLAGS + 4].try_into().expect("four bytes"));
+    if flags & NSO_COMPRESSION_MASK != 0 {
+        return Err(format!(
+            "{} is a compressed NSO (header flags 0x{flags:X}); ExeFS patches apply only to the uncompressed copy in game/dump/exefs. The file was left unchanged, and the build stopped before lifting code.",
+            main.display()
+        ));
+    }
     let original_sha = hash(&original);
     let mut bytes = original.clone();
     let mut count = 0;
@@ -966,6 +979,22 @@ mod tests {
         std::fs::write(&target, ips(0x124, &[0xCC], false)).unwrap();
         let changed = inspect(&mods, Some(bid), Some(0x400));
         assert_ne!(ins.fingerprint(), changed.fingerprint());
+    }
+
+    #[test]
+    fn apply_refuses_a_compressed_nso_without_touching_it() {
+        let d = temp("compressed");
+        let main = d.join("main");
+        let mut bytes = vec![0u8; 0x400];
+        bytes[..4].copy_from_slice(b"NSO0");
+        bytes[NSO_FLAGS..NSO_FLAGS + 4].copy_from_slice(&0xBFu32.to_le_bytes());
+        bytes[0x40..0x54].copy_from_slice(&(0..20).map(|i| i as u8).collect::<Vec<_>>());
+        std::fs::write(&main, &bytes).unwrap();
+        let ins = inspect(&d.join("mods"), main_build_id(&main), Some(bytes.len() as u64));
+        let error = apply(&ins, &main).unwrap_err();
+        assert!(error.contains("compressed NSO"), "{error}");
+        assert!(error.contains("left unchanged"), "{error}");
+        assert_eq!(std::fs::read(&main).unwrap(), bytes, "a refused patch must not rewrite the input");
     }
 
     #[test]

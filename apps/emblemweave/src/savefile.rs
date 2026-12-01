@@ -101,6 +101,17 @@ pub struct Convoy {
 }
 
 impl Convoy {
+    /// The item id stored in one filled row, when the row is inside the
+    /// payload. Empty rows have no item.
+    pub fn item_id(&self, payload: &[u8], index: usize) -> Option<u32> {
+        let slot = self.slots.get(index)?;
+        if slot.item_at == 0 {
+            return None;
+        }
+        let at = self.at.checked_add(slot.item_at)?;
+        u32_at(payload, at)
+    }
+
     /// A byte pattern that finds this convoy in the game's memory. It starts at
     /// the convoy pointer (which tells this `Transporter` copy apart from the
     /// restart and reliquary copies), keeps the row count and empty rows exact,
@@ -264,20 +275,63 @@ impl Slot {
         out
     }
 
-    /// Write the slot back. The original file is kept once as `<slot>.orig`;
-    /// the new file is written beside the slot and swapped in.
+    /// Write the slot back. The first write keeps the untouched original as
+    /// `<slot>.orig`; the new file is written beside the slot, checked with the
+    /// same decoder and checksums the game uses, and only then swapped in.
     pub fn save(&mut self) -> Result<(), String> {
         let orig = with_suffix(&self.path, ".orig");
         if self.path.is_file() && !orig.exists() {
             std::fs::copy(&self.path, &orig).map_err(|e| format!("keeping the original: {e}"))?;
         }
         let bytes = self.to_bytes();
+        // Validate exactly what will land on disk before replacing the slot. A
+        // checksum or frame that the game's native decoder rejects must never
+        // be written, even if the in-memory payload looked readable.
+        let check = Slot::from_bytes(&self.path, bytes.clone())?;
+        let problems = check.verify();
+        if !problems.is_empty() {
+            return Err(format!("the edited slot failed validation: {}", problems.join(", ")));
+        }
+        check.native_check()?;
         let tmp = with_suffix(&self.path, ".tmp");
         std::fs::write(&tmp, &bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("replacing {}: {e}", self.path.display()))?;
         self.zstd_at = self.zstd_at.min(bytes.len());
         self.raw = bytes;
+        self.payload = check.payload;
         Ok(())
+    }
+
+    /// Whether [`Slot::restore_original`] has a copy to restore.
+    pub fn has_original(&self) -> bool {
+        with_suffix(&self.path, ".orig").is_file()
+    }
+
+    /// Put the untouched copy kept by [`Slot::save`] back. The current file is
+    /// first copied to `<slot>.pre-restore`, so restoring is itself reversible.
+    /// Returns the number of bytes restored.
+    pub fn restore_original(&mut self) -> Result<usize, String> {
+        let orig = with_suffix(&self.path, ".orig");
+        if !orig.is_file() {
+            return Err("the original copy is not available for this slot".into());
+        }
+        let raw = std::fs::read(&orig).map_err(|e| format!("reading {}: {e}", orig.display()))?;
+        let restored = Slot::from_bytes(&self.path, raw)?;
+        let problems = restored.verify();
+        if !problems.is_empty() {
+            return Err(format!("the original copy failed validation: {}", problems.join(", ")));
+        }
+        restored.native_check()?;
+        let before = with_suffix(&self.path, ".pre-restore");
+        if self.path.is_file() {
+            std::fs::copy(&self.path, &before).map_err(|e| format!("keeping the edited slot: {e}"))?;
+        }
+        let tmp = with_suffix(&self.path, ".tmp");
+        std::fs::write(&tmp, &restored.raw).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| format!("replacing {}: {e}", self.path.display()))?;
+        let n = restored.raw.len();
+        *self = restored;
+        Ok(n)
     }
 
     pub fn blocks(&self) -> Vec<Block> {
@@ -313,6 +367,33 @@ impl Slot {
     /// its marker/count layout the convoy. Looking for that layout inside the
     /// block is what the editor does too, because the block's first bytes are
     /// its end pointer rather than the row count.
+    /// Set the quantities of a convoy without moving any row. A quantity of
+    /// zero is refused: an empty row has no tag or item bytes, so turning a
+    /// filled row into one would change the row's size and every pointer after
+    /// it. Use the game to remove an item.
+    pub fn set_convoy_quantities(&mut self, c: &Convoy, quantities: &[u16]) -> Result<usize, String> {
+        if quantities.len() != c.slots.len() {
+            return Err("the convoy changed while it was being edited; reopen the slot".into());
+        }
+        for (i, (slot, &qty)) in c.slots.iter().zip(quantities).enumerate() {
+            if slot.item_at == 0 {
+                if qty != 0 {
+                    return Err(format!("row {i} is empty and cannot be given a quantity"));
+                }
+                continue;
+            }
+            if !(1..=9999).contains(&qty) {
+                return Err(format!("row {i}: a quantity must be between 1 and 9999"));
+            }
+            let at = c.at + slot.qty_at;
+            self.payload
+                .get_mut(at..at + 2)
+                .ok_or("the convoy row is outside the save payload")?
+                .copy_from_slice(&qty.to_le_bytes());
+        }
+        Ok(c.slots.len())
+    }
+
     pub fn convoy(&self) -> Option<Convoy> {
         let b = self.block("Transporter")?;
         let p = &self.payload;
@@ -528,6 +609,10 @@ impl Slot {
 
     pub fn write_unit(&mut self, u: &Unit) {
         let p = &mut self.payload;
+        // The person id at `at` is never changed; the class id directly after
+        // it is. Learned classes are a separate list and are deliberately not
+        // rewritten: changing one does not rebuild the class history.
+        p[u.at + 4..u.at + 8].copy_from_slice(&u.class.to_le_bytes());
         for (i, v) in u.stats.iter().enumerate() {
             p[u.stats_at + 2 * i..u.stats_at + 2 * i + 2].copy_from_slice(&v.to_le_bytes());
         }
@@ -1101,6 +1186,7 @@ mod tests {
     }
 
     #[test]
+    #[test]
     fn class_history_is_parsed_and_written_in_place() {
         let mut p = vec![0u8; 64];
         let at = 8usize;
@@ -1142,6 +1228,62 @@ mod tests {
         slot.write_unit(&unit);
         assert_eq!(&slot.payload[at + 1..at + 5], &0x1111_1111u32.to_le_bytes());
         assert_eq!(&slot.payload[at + 7..at + 11], &0x2222_2222u32.to_le_bytes());
+    }
+
+    #[test]
+    fn convoy_quantities_are_changed_without_moving_rows() {
+        let mut payload = vec![0u8; 64];
+        payload[7..9].copy_from_slice(&3u16.to_le_bytes());
+        payload[9] = 0x41;
+        payload[10..14].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let convoy = Convoy {
+            at: 0,
+            count: 1,
+            slots: vec![ConvoySlot { qty_at: 7, tag_at: 9, item_at: 10 }],
+        };
+        let mut slot = super::Slot {
+            path: std::path::PathBuf::from("Auto"),
+            raw: Vec::new(),
+            zstd_at: 0,
+            payload,
+        };
+        assert_eq!(convoy.item_id(&slot.payload, 0), Some(0x1234_5678));
+        assert_eq!(slot.set_convoy_quantities(&convoy, &[42]).unwrap(), 1);
+        assert_eq!(&slot.payload[7..9], &42u16.to_le_bytes());
+        assert_eq!(&slot.payload[10..14], &0x1234_5678u32.to_le_bytes());
+        assert!(slot.set_convoy_quantities(&convoy, &[0]).is_err());
+    }
+
+    #[test]
+    fn a_unit_class_is_written_at_the_record_not_the_person_id() {
+        let mut slot = super::Slot {
+            path: std::path::PathBuf::from("Auto"),
+            raw: Vec::new(),
+            zstd_at: 0,
+            payload: vec![0u8; 64],
+        };
+        slot.payload[0..4].copy_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+        let unit = Unit {
+            at: 0,
+            name: "Unit".into(),
+            class: 0x0102_0304,
+            class_name: "Class".into(),
+            stats_at: 16,
+            stats: [1; 9],
+            level_at: 34,
+            level: 5,
+            exp: 0,
+            max_hp: 20,
+            hp_width: 4,
+            masteries: Vec::new(),
+            classes: Vec::new(),
+            items: Vec::new(),
+            spells: Vec::new(),
+        };
+        slot.write_unit(&unit);
+        assert_eq!(&slot.payload[0..4], &0xAABB_CCDDu32.to_le_bytes());
+        assert_eq!(&slot.payload[4..8], &0x0102_0304u32.to_le_bytes());
+        assert_eq!(slot.payload[34], 5);
     }
 
     #[test]
@@ -1203,6 +1345,7 @@ mod edits {
         let copy = dir.join("Auto");
         std::fs::copy(&auto, &copy).unwrap();
         let mut s = super::Slot::open(&copy).unwrap();
+        let original_gold = s.player().unwrap().gold;
         let mut u = s.units(&ids).into_iter().find(|u| !u.masteries.is_empty() && u.items.len() >= 2).expect("a unit with masteries and two items");
         let other = u.items[1].1;
         let class_edit = if let Some(&(at, old)) = u.classes.first() {
@@ -1219,6 +1362,26 @@ mod edits {
         let mut pl = s.player().unwrap();
         pl.gold = 123_456;
         s.set_player(&pl);
+        let mut convoy_before = s.convoy().map(|c| {
+            let quantities: Vec<u16> = c
+                .slots
+                .iter()
+                .map(|slot| {
+                    if slot.item_at == 0 {
+                        0
+                    } else {
+                        u16::from_le_bytes([s.payload[c.at + slot.qty_at], s.payload[c.at + slot.qty_at + 1]])
+                    }
+                })
+                .collect();
+            (c, quantities)
+        });
+        if let Some((c, quantities)) = convoy_before.as_mut() {
+            if let Some(index) = c.slots.iter().position(|slot| slot.item_at != 0) {
+                quantities[index] = quantities[index].saturating_add(1).max(1);
+                s.set_convoy_quantities(c, quantities.as_slice()).unwrap();
+            }
+        }
         s.save().unwrap();
         assert!(dir.join("Auto.orig").is_file());
         let again = super::Slot::open(&copy).unwrap();
@@ -1235,6 +1398,23 @@ mod edits {
                 "the existing class-history entry keeps its slot"
             );
         }
+        if let Some((_, quantities)) = convoy_before {
+            let after = again.convoy().unwrap();
+            for (i, expected) in quantities.iter().enumerate() {
+                let slot = &after.slots[i];
+                let actual = if slot.item_at == 0 {
+                    0
+                } else {
+                    u16::from_le_bytes([again.payload[after.at + slot.qty_at], again.payload[after.at + slot.qty_at + 1]])
+                };
+                assert_eq!(actual, *expected);
+            }
+        }
+        let mut restored = super::Slot::open(&copy).unwrap();
+        assert!(restored.has_original());
+        restored.restore_original().unwrap();
+        assert_eq!(restored.player().unwrap().gold, original_gold);
+        assert!(dir.join("Auto.pre-restore").is_file());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -1249,7 +1429,8 @@ mod probe {
         let dir = crate::saves::account_dir(&crate::config::Config::save_dir().unwrap()).join("000");
         let s = super::Slot::open(&dir.join("Auto")).unwrap();
         for u in s.units(&ids) {
-            println!("{} class {} lv{} hp{}", u.name, ids.classes.get(&u.class).map(String::as_str).unwrap_or("?"), u.level, u.max_hp);
+            println!("{} class {} lv{} hp{} at {} stats_at {} stats {:?} hp_width {}", u.name, ids.classes.get(&u.class).map(String::as_str).unwrap_or("?"), u.level, u.max_hp, u.at, u.stats_at, u.stats, u.hp_width);
+            println!("  bytes {:02x?}", &s.payload[u.at..(u.at + 64).min(s.payload.len())]);
             println!("  masteries {:?}", u.masteries.iter().map(|(_, k, v)| format!("{}={v}({})", super::MASTERY_NAMES[*k as usize], super::grade(*v))).collect::<Vec<_>>());
             println!("  classes {:?}", u.classes.iter().map(|(_, c)| ids.classes.get(c).cloned().unwrap_or_else(|| format!("{c:08x}"))).collect::<Vec<_>>());
             println!("  items {:?}", u.items.iter().map(|(_, i)| ids.items.get(i).cloned().unwrap_or_default()).collect::<Vec<_>>());

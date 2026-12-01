@@ -1,10 +1,11 @@
 //! Main-character portraits for save profiles.
 //!
-//! The five renders in `assets/portraits` are decoded once and uploaded as
+//! The six renders in `assets/portraits` are decoded once and uploaded as
 //! textures the first time a card needs them. A profile can be assigned a
 //! portrait explicitly, or left on Automatic: the route lord stored in the
 //! newest readable slot is used, and the card falls back to the generic
-//! silhouette only when neither source names one.
+//! silhouette only when neither source names one. Eshmel has two entries
+//! because the game uses two bodies and two sets of artwork.
 
 use crate::theme;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
@@ -18,10 +19,11 @@ pub struct Portrait {
     png: &'static [u8],
 }
 
-pub const ALL: [Portrait; 5] = [
+pub const ALL: [Portrait; 6] = [
     Portrait { key: "cai", label: "Cai", png: include_bytes!("../assets/portraits/Portrait_cai_child_of_ribeira_feh.png") },
     Portrait { key: "dietrich", label: "Dietrich", png: include_bytes!("../assets/portraits/Portrait_dietrich_alluring_killer_feh.png") },
-    Portrait { key: "eshmel", label: "Eshmel", png: include_bytes!("../assets/portraits/Portrait_eshmel_pale_raven_herald_feh.png") },
+    Portrait { key: "eshmel", label: "Eshmel (F)", png: include_bytes!("../assets/portraits/Portrait_eshmel_pale_raven_herald_feh.png") },
+    Portrait { key: "eshmel_m", label: "Eshmel (M)", png: include_bytes!("../assets/portraits/Portrait_eshmel_male_pale_raven_herald_feh.png") },
     Portrait { key: "leda", label: "Leda", png: include_bytes!("../assets/portraits/Portrait_leda_rose_of_caelus_feh.png") },
     Portrait { key: "theodora", label: "Theodora", png: include_bytes!("../assets/portraits/Portrait_theodora_mighty_queen_feh.png") },
 ];
@@ -71,10 +73,13 @@ pub fn key_for_name(text: &str) -> Option<&'static str> {
 /// lord in its newest readable slot, then the profile name (which is useful when
 /// someone names a run after a character before saving).
 pub fn for_profile(explicit: Option<&str>, leader: Option<&str>, profile: &str) -> Option<&'static str> {
+    // Try the portrait registry before the fuzzy name match: `for_profile`
+    // receives concrete keys such as `eshmel_m`, and `key_for_name` would
+    // otherwise collapse that back to the female `eshmel` entry.
     explicit
         .and_then(Portrait::by_key)
         .map(|p| p.key)
-        .or_else(|| leader.and_then(key_for_name))
+        .or_else(|| leader.and_then(|key| Portrait::by_key(key).map(|p| p.key).or_else(|| key_for_name(key))))
         .or_else(|| key_for_name(profile))
 }
 
@@ -183,9 +188,17 @@ mod tests {
     }
 
     #[test]
+    fn eshmel_has_distinct_female_and_male_entries() {
+        assert_eq!(Portrait::by_key("eshmel").unwrap().label, "Eshmel (F)");
+        assert_eq!(Portrait::by_key("eshmel_m").unwrap().label, "Eshmel (M)");
+        assert_eq!(ALL.len(), 6);
+    }
+
+    #[test]
     fn an_explicit_choice_beats_the_save() {
         assert_eq!(for_profile(Some("leda"), Some("cai"), "Run A"), Some("leda"));
         assert_eq!(for_profile(None, Some("eshmel"), "Run A"), Some("eshmel"));
+        assert_eq!(for_profile(None, Some("eshmel_m"), "Run A"), Some("eshmel_m"));
         assert_eq!(for_profile(None, None, "Theodora route"), Some("theodora"));
     }
 }

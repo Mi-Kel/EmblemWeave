@@ -17,6 +17,7 @@
 //! import. When the game has not created its save yet, the import writes the
 //! `.meta` the engine expects.
 
+use crate::savefile::EshmelVariant;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -2217,17 +2218,21 @@ pub fn profile_slots(p: &Profile, ids: &crate::savefile::Ids) -> Vec<SlotInfo> {
                 Ok(slot) => {
                     let player = slot.player();
                     let roster = slot.units(ids);
-                    // The route lord is who the save is following. Fall back to
-                    // the first protagonist in the roster only for slots whose
-                    // route byte is not one of the five known routes.
+                    // The route lord is who the save is following. Eshmel's
+                    // route code is shared by both bodies, so the profile id in
+                    // GameUserData chooses the artwork; an unreadable id keeps
+                    // the long-standing female cover. Fall back to the first
+                    // protagonist in the roster only for slots whose route byte
+                    // is not one of the five known routes.
+                    let eshmel = slot.eshmel_variant();
                     let leader = slot
                         .route_lord()
-                        .map(str::to_string)
+                        .map(|key| leader_portrait_key(key, eshmel).to_string())
                         .or_else(|| {
                             roster
                                 .iter()
                                 .find_map(|u| crate::portraits::key_for_name(&u.name))
-                                .map(str::to_string)
+                                .map(|key| leader_portrait_key(key, eshmel).to_string())
                         });
                     let problems = slot.verify();
                     let summary = slot.summary();
@@ -2273,6 +2278,35 @@ pub fn profile_slots(p: &Profile, ids: &crate::savefile::Ids) -> Vec<SlotInfo> {
             .then_with(|| a.relative.cmp(&b.relative))
     });
     out
+}
+
+/// The route lord's portrait key. Eshmel's route byte does not distinguish
+/// bodies; only a verified profile id does. Unknown profiles stay on the
+/// existing female cover rather than guessing from the roster or the name.
+fn leader_portrait_key(key: &'static str, eshmel: Option<EshmelVariant>) -> &'static str {
+    match (key, eshmel) {
+        ("eshmel", Some(EshmelVariant::Male)) => "eshmel_m",
+        _ => key,
+    }
+}
+
+#[cfg(test)]
+mod portrait_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_verified_male_profile_leaves_the_female_cover() {
+        assert_eq!(
+            leader_portrait_key("eshmel", Some(EshmelVariant::Male)),
+            "eshmel_m"
+        );
+        assert_eq!(
+            leader_portrait_key("eshmel", Some(EshmelVariant::Female)),
+            "eshmel"
+        );
+        assert_eq!(leader_portrait_key("eshmel", None), "eshmel");
+        assert_eq!(leader_portrait_key("theodora", None), "theodora");
+    }
 }
 
 /// A summary of a profile for the carousel. The newest readable slot supplies

@@ -451,6 +451,16 @@ impl Slot {
         route_lord_key(*self.payload.get(at + 3)?)
     }
 
+    /// Eshmel's body type from the player-profile record in `GameUserData`.
+    /// The record stores an Eshmel person id, then one of the game's own
+    /// `PRF_イシュマール` portrait ids: the three base ids are Type A (male), and
+    /// the three `（女性）` ids are Type B (female). A save with none of those
+    /// ids is not guessed at; the caller keeps the existing fallback.
+    pub fn eshmel_variant(&self) -> Option<EshmelVariant> {
+        let b = self.block("GameUserData")?;
+        eshmel_variant_in(&self.payload, b.start, b.end)
+    }
+
     /// The player's custom name, when the slot stores one. The game writes it
     /// as `[0x03, 0x09, 0x00, len, name bytes, 0]` in the player data and in the
     /// restart/unit-pool copies, so every copy is found and changed together.
@@ -747,6 +757,49 @@ pub fn route_lord_key(code: u8) -> Option<&'static str> {
         9 => Some("eshmel"),
         _ => None,
     }
+}
+
+/// Which Eshmel body the player selected. The save records this as a portrait
+/// profile id, not as a gender byte or a roster variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EshmelVariant {
+    Male,
+    Female,
+}
+
+/// `PID_イシュマール`, the player's person id in the profile record.
+const ESHMEL_PID: u32 = 0x9940_8C08;
+
+/// `PRF_イシュマール`, `PRF_イシュマール（第二部）`, `PRF_イシュマール（第三部）`.
+const ESHMEL_MALE_PROFILES: [u32; 3] = [0x70EB_CDB9, 0x4C98_9ECD, 0xE920_8C4A];
+
+/// The same three profiles with `（女性）` (female) in their game-data names.
+const ESHMEL_FEMALE_PROFILES: [u32; 3] = [0xFAAD_4DB8, 0x8C18_55B2, 0xA4FB_BEEF];
+
+/// Read the player-profile record without touching it. The marker is the
+/// fixed `28 08 00` field head, followed by the unit number, `PID_イシュマール`
+/// and the portrait id. Every real Eshmel profile checked (Part 3 route and
+/// chapter saves) has this order, and the Theodora saves carry a different PRF
+/// id in the same player record rather than an Eshmel id.
+fn eshmel_variant_in(p: &[u8], start: usize, end: usize) -> Option<EshmelVariant> {
+    let end = end.min(p.len());
+    let mut at = start;
+    while at + 15 <= end {
+        if p[at..at + 3] == [0x28, 0x08, 0x00]
+            && u32_at(p, at + 7) == Some(ESHMEL_PID)
+        {
+            let prf = u32_at(p, at + 11)?;
+            if ESHMEL_MALE_PROFILES.contains(&prf) {
+                return Some(EshmelVariant::Male);
+            }
+            if ESHMEL_FEMALE_PROFILES.contains(&prf) {
+                return Some(EshmelVariant::Female);
+            }
+            return None;
+        }
+        at += 1;
+    }
+    None
 }
 
 /// A zstd frame holding `data` in raw blocks.
@@ -1522,6 +1575,49 @@ mod tests {
         assert_eq!(route_lord_key(4), Some("leda"));
         assert_eq!(route_lord_key(9), Some("eshmel"));
         assert_eq!(route_lord_key(0), None);
+    }
+
+    fn eshmel_profile_record(prf: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 9];
+        p.extend([0x28, 0x08, 0x00]);
+        p.extend(0xCA20_A8A6u32.to_le_bytes());
+        p.extend(ESHMEL_PID.to_le_bytes());
+        p.extend(prf.to_le_bytes());
+        p.extend([0x93, 0x6D, 0x2D, 0xCB, 0x03]);
+        p
+    }
+
+    #[test]
+    fn eshmel_portrait_profile_ids_are_the_game_data_hashes() {
+        for (got, name) in ESHMEL_MALE_PROFILES
+            .iter()
+            .zip(["PRF_イシュマール", "PRF_イシュマール（第二部）", "PRF_イシュマール（第三部）"])
+            .chain(ESHMEL_FEMALE_PROFILES.iter().zip([
+                "PRF_イシュマール（女性）",
+                "PRF_イシュマール（第二部・女性）",
+                "PRF_イシュマール（第三部・女性）",
+            ]))
+        {
+            assert_eq!(*got, id_hash(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn eshmel_variant_comes_from_the_profile_id_and_never_from_a_guess() {
+        for prf in ESHMEL_MALE_PROFILES {
+            let p = eshmel_profile_record(prf);
+            assert_eq!(eshmel_variant_in(&p, 0, p.len()), Some(EshmelVariant::Male));
+        }
+        for prf in ESHMEL_FEMALE_PROFILES {
+            let p = eshmel_profile_record(prf);
+            assert_eq!(eshmel_variant_in(&p, 0, p.len()), Some(EshmelVariant::Female));
+        }
+        let unknown = eshmel_profile_record(0x1234_5678);
+        assert_eq!(eshmel_variant_in(&unknown, 0, unknown.len()), None);
+        let mut wrong_person = eshmel_profile_record(ESHMEL_FEMALE_PROFILES[0]);
+        wrong_person[16..20].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+        assert_eq!(eshmel_variant_in(&wrong_person, 0, wrong_person.len()), None);
+        assert_eq!(eshmel_variant_in(&[0u8; 32], 0, 32), None);
     }
 
     fn payload_with_name(name: &[u8]) -> Vec<u8> {

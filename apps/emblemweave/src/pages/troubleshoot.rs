@@ -19,6 +19,135 @@ pub struct Ui {
     /// Set by the crash notification or the crash row so the next frame opens
     /// Report An Issue with the automatic report in front of the player.
     pub open_report: bool,
+    /// The external fallback builds, measured away from the UI thread because
+    /// a build tree can be large.
+    pub scratch: Option<Result<Vec<crate::engine::ExternalBuild>, String>>,
+    pub scratch_scan: Option<std::sync::mpsc::Receiver<Result<Vec<crate::engine::ExternalBuild>, String>>>,
+}
+
+#[cfg(windows)]
+fn start_scratch_scan(app: &mut App) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::engine::list_external_builds());
+    });
+    app.trouble_ui.scratch = None;
+    app.trouble_ui.scratch_scan = Some(rx);
+}
+
+#[cfg(windows)]
+fn poll_scratch_scan(app: &mut App, ctx: &egui::Context) {
+    let Some(rx) = app.trouble_ui.scratch_scan.take() else {
+        return;
+    };
+    match rx.try_recv() {
+        Ok(result) => app.trouble_ui.scratch = Some(result),
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            app.trouble_ui.scratch_scan = Some(rx);
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            app.trouble_ui.scratch = Some(Err("The build scratch scan stopped unexpectedly.".into()));
+        }
+    }
+}
+
+/// List and remove the per-checkout external fallback builds. Nothing is
+/// deleted here: the button opens the same confirmation used by the other
+/// destructive actions, and the engine re-checks the folder before removing it.
+#[cfg(windows)]
+fn scratch_folders(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
+    let base = crate::engine::external_build_base();
+    let current = crate::engine::root().map(|r| std::fs::canonicalize(&r).unwrap_or(r));
+    let scanning = app.trouble_ui.scratch_scan.is_some();
+    let can_remove = !app.busy();
+    let mut result = app.trouble_ui.scratch.take();
+    let mut refresh = false;
+    let mut open: Option<std::path::PathBuf> = None;
+    let mut remove: Option<std::path::PathBuf> = None;
+
+    widgets::section(ui, p, "Build scratch folders", |ui| {
+        if let Some(base) = &base {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(crate::i18n::text("External fallback builds are kept under:").size(12.0).color(p.muted));
+                ui.label(egui::RichText::new(base.display().to_string()).font(theme::mono(11.5)).color(p.body));
+                if widgets::button(ui, p, "Open", true).clicked() {
+                    open = Some(base.clone());
+                }
+                if widgets::button(ui, p, "Refresh", !scanning).clicked() {
+                    refresh = true;
+                }
+            });
+        } else {
+            ui.label(crate::i18n::text("LOCALAPPDATA is not set, so the external build folder cannot be listed.").size(12.5).color(p.warn));
+        }
+        ui.label(
+            crate::i18n::text("These are only created when Windows refuses the short build junction. Each one belongs to the checkout named in its .source marker; removing one never touches the checkout, the normal build, saves or mods. The next fallback build recreates it.")
+                .size(11.5)
+                .color(p.muted),
+        );
+        ui.add_space(theme::SPACE_S);
+        if scanning {
+            ui.label(crate::i18n::text("Measuring the fallback builds…").size(12.5).color(p.body));
+        } else {
+            match &result {
+                None => {}
+                Some(Err(e)) => {
+                    ui.label(crate::i18n::text(format!("The fallback builds could not be listed: {e}")).size(12.5).color(p.warn));
+                }
+                Some(Ok(builds)) if builds.is_empty() => {
+                    ui.label(crate::i18n::text("No external fallback build folders are present.").size(12.5).color(p.muted));
+                }
+                Some(Ok(builds)) => {
+                    for build in builds {
+                        let is_current = current.as_ref().is_some_and(|c| c == &build.source);
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(build.source.display().to_string()).font(theme::mono(11.5)).color(p.body));
+                                ui.label(egui::RichText::new(build.path.display().to_string()).font(theme::mono(10.5)).color(p.muted));
+                                ui.horizontal(|ui| {
+                                    widgets::pill(ui, p, &crate::fmt_size(build.bytes), Tone::Neutral);
+                                    if is_current {
+                                        widgets::pill(ui, p, "this checkout", Tone::Accent);
+                                    }
+                                });
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                let remove_button = widgets::button(ui, p, "Remove", can_remove);
+                                if remove_button
+                                    .on_hover_text(if can_remove {
+                                        "Delete this marked fallback build folder. It is recreated if a later build needs it."
+                                    } else {
+                                        "Wait for the current task to finish before removing a build folder."
+                                    })
+                                    .clicked()
+                                {
+                                    remove = Some(build.path.clone());
+                                }
+                                if widgets::button(ui, p, "Open", true).clicked() {
+                                    open = Some(build.path.clone());
+                                }
+                            });
+                        });
+                        ui.add_space(theme::SPACE_XS);
+                    }
+                }
+            }
+        }
+    });
+
+    if refresh {
+        start_scratch_scan(app);
+    } else {
+        app.trouble_ui.scratch = result;
+    }
+    if let Some(dir) = open {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    }
+    if let Some(dir) = remove {
+        app.confirm = Some(crate::Confirm::RemoveBuildScratch(dir));
+    }
 }
 
 fn tool_status() -> (Tone, String) {
@@ -71,6 +200,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         "Troubleshooter",
         "The usual causes, the checks this launcher already runs, and one report to attach when none of it matches.",
     );
+
+    #[cfg(windows)]
+    {
+        if app.trouble_ui.scratch.is_none() && app.trouble_ui.scratch_scan.is_none() {
+            start_scratch_scan(app);
+        }
+        poll_scratch_scan(app, ui.ctx());
+    }
 
     let (data_tone, data_text) = data_status(app);
     let (tools_tone, tools_text) = tool_status();
@@ -219,6 +356,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .color(p.muted),
         );
     });
+
+    #[cfg(windows)]
+    scratch_folders(app, ui, &p);
 
     widgets::section(ui, &p, "The graphics device was lost at startup (#72)", |ui| {
         ui.label(

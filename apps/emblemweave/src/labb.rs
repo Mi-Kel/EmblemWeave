@@ -616,6 +616,164 @@ impl Summary {
     }
 }
 
+/// A conservative summary of whether the selected configuration is a sensible
+/// match for the detected hardware. This is advisory: it combines capability
+/// evidence with measured evidence and never claims that a successful run
+/// proves every scene or every future driver state will be stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compatibility {
+    Recommended,
+    Limited,
+    BelowRecommended,
+    Unsupported,
+    Incomplete,
+}
+
+impl Compatibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            Compatibility::Recommended => "Recommended",
+            Compatibility::Limited => "Limited",
+            Compatibility::BelowRecommended => "Below recommended specifications",
+            Compatibility::Unsupported => "Unsupported configuration",
+            Compatibility::Incomplete => "Assessment incomplete",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompatibilityAssessment {
+    pub level: Compatibility,
+    pub summary: String,
+    pub reasons: Vec<String>,
+}
+
+/// Classify the current configuration from the same detected profile, engine
+/// validation and measured run the Lab already uses. Thresholds are the Lab's
+/// existing pressure/frame-time thresholds rather than a second set of invented
+/// minimum specifications.
+pub fn assess(
+    config: &Config,
+    profile: Option<&SystemProfile>,
+    summary: Option<&Summary>,
+) -> CompatibilityAssessment {
+    let Some(profile) = profile else {
+        return CompatibilityAssessment {
+            level: Compatibility::Incomplete,
+            summary: "The system profile has not been read yet, so no hardware claim can be made.".into(),
+            reasons: vec!["Open the System Profile tab or refresh the Lab and try again.".into()],
+        };
+    };
+    let Some(active) = profile.active() else {
+        return CompatibilityAssessment {
+            level: Compatibility::Incomplete,
+            summary: "The active rendering GPU could not be identified.".into(),
+            reasons: vec![
+                "The launcher will not guess a GPU model. Use Troubleshooter → Copy graphics diagnostics to include the raw device list in a report.".into(),
+            ],
+        };
+    };
+
+    let (warnings, errors) = crate::engine::validate_graphics_config(&config.graphics);
+    let mut reasons = Vec::new();
+    if !errors.is_empty() {
+        reasons.extend(errors.iter().cloned());
+        return CompatibilityAssessment {
+            level: Compatibility::Unsupported,
+            summary: "The selected configuration contains values the engine cannot apply safely.".into(),
+            reasons,
+        };
+    }
+
+    let mut limited = false;
+    let mut below = false;
+    for warning in warnings.iter().take(4) {
+        limited = true;
+        reasons.push(warning.clone());
+    }
+
+    let vram = active.device.vram_mb;
+    if active.device.kind == "Integrated" || vram <= 4 * 1024 {
+        limited = true;
+        reasons.push(format!(
+            "{} is a {} adapter with {} of reported video memory; expensive upscaling, frame generation or high render scales leave little headroom.",
+            active.device.name,
+            if active.device.kind.is_empty() { "graphics" } else { active.device.kind },
+            if vram == 0 { "unknown".into() } else { memory::gb(vram) }
+        ));
+    }
+
+    let pressure = profile.pressure.overall();
+    if pressure >= Level::High {
+        limited = true;
+        reasons.push(format!(
+            "The launcher observed {} memory pressure while building this profile.",
+            pressure.label()
+        ));
+    }
+
+    if let Some(s) = summary {
+        if s.samples > 0 {
+            if s.avg_fps > 0.0 && (s.avg_fps < 30.0 || (s.low1_fps > 0.0 && s.low1_fps < 25.0)) {
+                below = true;
+                reasons.push(format!(
+                    "The measured run averaged {:.1} fps with a 1% low of {:.1} fps.",
+                    s.avg_fps, s.low1_fps
+                ));
+            } else if s.avg_fps > 0.0 && (s.avg_fps < 45.0 || (s.low1_fps > 0.0 && s.low1_fps < 30.0)) {
+                limited = true;
+                reasons.push(format!(
+                    "The measured run averaged {:.1} fps with a 1% low of {:.1} fps; frame delivery is not comfortably above 30 fps.",
+                    s.avg_fps, s.low1_fps
+                ));
+            }
+            if s.max_shader_backlog >= 4 {
+                limited = true;
+                reasons.push(format!(
+                    "Up to {} shader compilations were waiting during the run, which can cause first-use hitches.",
+                    s.max_shader_backlog
+                ));
+            }
+            if let Some(pct) = s.gpu_peak_pct().filter(|p| *p >= Thresholds::from(&config.lab).gpu_high) {
+                limited = true;
+                reasons.push(format!("Video memory reached {pct}% of the driver's budget during the run."));
+            }
+        } else {
+            reasons.push("No measured run is available; this classification uses hardware and configuration evidence only.".into());
+        }
+    } else {
+        reasons.push("No measured run is available; this classification uses hardware and configuration evidence only.".into());
+    }
+
+    let level = if below {
+        Compatibility::BelowRecommended
+    } else if limited {
+        Compatibility::Limited
+    } else {
+        Compatibility::Recommended
+    };
+    let summary = match level {
+        Compatibility::Recommended => format!(
+            "{} appears suitable for the selected settings based on the available capability evidence.",
+            active.device.name
+        ),
+        Compatibility::Limited => format!(
+            "{} can run the game, but the evidence suggests reducing one or more graphics options.",
+            active.device.name
+        ),
+        Compatibility::BelowRecommended => format!(
+            "{} may struggle with the current configuration; the measured frame delivery is below a comfortable target.",
+            active.device.name
+        ),
+        Compatibility::Unsupported => "The selected configuration requests values the engine cannot apply safely.".into(),
+        Compatibility::Incomplete => "The available evidence is not sufficient for a hardware classification.".into(),
+    };
+    if reasons.is_empty() {
+        reasons.push("No capability warnings, pressure indicators or adverse frame-time evidence were found.".into());
+    }
+    CompatibilityAssessment { level, summary, reasons }
+}
+
 fn gauge(map: &BTreeMap<String, i64>, key: &str) -> Option<i64> {
     map.get(key).copied()
 }
@@ -1722,6 +1880,29 @@ mod tests {
         }
     }
 
+    fn assessment_profile(kind: &'static str, vram_mb: u64) -> SystemProfile {
+        SystemProfile {
+            captured_ms: 0,
+            cpu: CpuFacts { brand: "CPU".into(), architecture: "x86_64".into(), physical: Some(4), logical: 8, sse42: true, popcnt: true, cx16: true, avx: true, fma: true, build: "test".into() },
+            memory: host(16384, 8192, 32768, 16000),
+            gpus: vec![crate::gpu::Profile {
+                device: crate::gpu::Device { name: "Test GPU".into(), kind, vram_mb, av1_decode: true },
+                vendor: "Test".into(),
+                vendor_id: 0x1234,
+                device_id: 1,
+                api_version: "Vulkan 1.3.0".into(),
+                driver: "test-driver".into(),
+                extensions: vec!["VK_KHR_swapchain".into()],
+                heaps: vec![crate::gpu::Heap { size_mb: vram_mb, device_local: true, budget_mb: Some(vram_mb), usage_mb: Some(0) }],
+            }],
+            active_gpu: Some(0),
+            display: Display { resolution: None, refresh_hz: None },
+            storage: None,
+            pressure: Pressure::default(),
+            gpu_budget: None,
+        }
+    }
+
     #[test]
     fn gpu_pressure_thresholds_are_ordered_and_do_not_apply_host_percentages() {
         let t = Thresholds::from(&crate::config::Lab::default());
@@ -1741,6 +1922,36 @@ mod tests {
         assert_eq!(classify_host(&host(16384, 6000, 32768, 3000), &t).unwrap().0, Level::High);
         assert_eq!(classify_host(&host(16384, 6000, 32768, 900), &t).unwrap().0, Level::Critical);
         assert!(classify_host(&memory::Snapshot::default(), &t).is_none());
+    }
+
+    #[test]
+    fn compatibility_separates_unknown_unsupported_limited_and_measured_results() {
+        let config = Config::default();
+        assert_eq!(assess(&config, None, None).level, Compatibility::Incomplete);
+
+        let mut unsupported = Config::default();
+        unsupported.graphics.render_scale = 9.0;
+        assert_eq!(
+            assess(&unsupported, Some(&assessment_profile("Discrete", 8192)), None).level,
+            Compatibility::Unsupported
+        );
+
+        assert_eq!(
+            assess(&config, Some(&assessment_profile("Integrated", 2048)), None).level,
+            Compatibility::Limited
+        );
+
+        let slow = Summary { samples: 1, avg_fps: 20.0, low1_fps: 15.0, ..Summary::default() };
+        assert_eq!(
+            assess(&config, Some(&assessment_profile("Discrete", 8192)), Some(&slow)).level,
+            Compatibility::BelowRecommended
+        );
+
+        let good = Summary { samples: 1, avg_fps: 60.0, low1_fps: 55.0, ..Summary::default() };
+        assert_eq!(
+            assess(&config, Some(&assessment_profile("Discrete", 8192)), Some(&good)).level,
+            Compatibility::Recommended
+        );
     }
 
     #[test]

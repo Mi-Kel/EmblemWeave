@@ -558,6 +558,25 @@ fn recommend_tab(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
         return;
     };
     let recs = labb::recommend(&app.config, Some(&profile), app.lab.summary.as_ref());
+    let assessment = labb::assess(&app.config, Some(&profile), app.lab.summary.as_ref());
+    widgets::section(ui, p, "Hardware compatibility", |ui| {
+        let tone = match assessment.level {
+            labb::Compatibility::Recommended => Tone::Ok,
+            labb::Compatibility::Limited => Tone::Warn,
+            labb::Compatibility::BelowRecommended => Tone::Bad,
+            labb::Compatibility::Unsupported => Tone::Bad,
+            labb::Compatibility::Incomplete => Tone::Neutral,
+        };
+        widgets::status_line(ui, p, tone, assessment.level.label(), &assessment.summary);
+        for reason in assessment.reasons.iter().take(6) {
+            ui.label(crate::i18n::text(format!("• {reason}")).size(11.5).color(p.body));
+        }
+        ui.label(
+            egui::RichText::new("Advisory only: a passing assessment does not guarantee that every scene, shader or future driver state is stable. The engine still validates the configuration at launch and keeps a rollback snapshot.")
+                .size(11.0)
+                .color(p.muted),
+        );
+    });
     if recs.is_empty() {
         widgets::section(ui, p, "No recommendation", |ui| {
             ui.label(

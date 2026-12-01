@@ -197,6 +197,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.confirm = Some(crate::Confirm::SafeGraphics);
             }
+            if app.config.safe_mode_previous.is_some()
+                && widgets::button(ui, &p, "Restore graphics from before Safe Graphics", true)
+                    .clicked()
+            {
+                if app.config.restore_safe_mode_previous() {
+                    match app.config.save() {
+                        Ok(()) => app.notify("Previous graphics settings restored. The next Play writes and validates them.", Tone::Ok),
+                        Err(e) => app.notify(format!("Settings restored in the launcher but could not be saved: {e}"), Tone::Warn),
+                    }
+                }
+            }
+            if app.config.last_working_graphics.is_some()
+                && widgets::button(ui, &p, "Restore last working graphics", true).clicked()
+            {
+                if app.config.restore_last_working_graphics() {
+                    match app.config.save() {
+                        Ok(()) => app.notify("Last working graphics restored. The next Play writes and validates them.", Tone::Ok),
+                        Err(e) => app.notify(format!("Last working graphics restored in the launcher but could not be saved: {e}"), Tone::Warn),
+                    }
+                }
+            }
             if widgets::button(ui, &p, "Open the game log", true).clicked() {
                 if let Some(dir) = crate::engine::run_dir() {
                     let _ = std::process::Command::new("explorer").arg(dir).spawn();
@@ -218,6 +239,53 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .size(12.5)
             .color(p.muted),
         );
+    });
+
+    widgets::section(ui, &p, "Graphics diagnostics", |ui| {
+        ui.label(
+            egui::RichText::new(
+                "Copy or save this before opening an issue. It includes the detected Vulkan adapters and driver versions, system memory, the complete launcher graphics configuration, the Safe Graphics recovery snapshot, ReShade state and the shader/pipeline cache files. It is generated locally and is never uploaded automatically. The Windows profile path is replaced with %USERPROFILE%.",
+            )
+            .size(12.5)
+            .color(p.body),
+        );
+        ui.add_space(theme::SPACE_S);
+        ui.horizontal_wrapped(|ui| {
+            if widgets::button(ui, &p, "Copy graphics diagnostics", true).clicked() {
+                let text = crate::crash_report::graphics_diagnostics(&app.config);
+                ui.ctx().copy_text(text);
+                app.notify("Graphics diagnostics copied to the clipboard", Tone::Ok);
+            }
+            if widgets::button(ui, &p, "Save graphics diagnostics", true).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("emblemweave-graphics-diagnostics.txt")
+                    .save_file()
+                {
+                    match std::fs::write(&path, crate::crash_report::graphics_diagnostics(&app.config)) {
+                        Ok(()) => app.notify(format!("Graphics diagnostics written to {}", path.display()), Tone::Ok),
+                        Err(e) => app.notify(format!("Could not write the diagnostics: {e}"), Tone::Bad),
+                    }
+                }
+            }
+            if widgets::button(ui, &p, "Open the run folder", true).clicked() {
+                if let Some(dir) = crate::engine::run_dir() {
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                } else {
+                    app.notify("The run folder is not available yet. Build or start the game once.", Tone::Warn);
+                }
+            }
+        });
+        if let Some(latest) = crate::crash_report::latest() {
+            ui.add_space(theme::SPACE_XS);
+            ui.label(
+                egui::RichText::new(format!("Latest automatic crash report: {}", latest.display()))
+                    .font(theme::mono(11.0))
+                    .color(p.muted),
+            );
+        } else {
+            ui.add_space(theme::SPACE_XS);
+            ui.label(egui::RichText::new("No automatic crash report has been written yet.").size(11.5).color(p.muted));
+        }
     });
 
     widgets::section(ui, &p, "The graphics device was lost at startup (#72)", |ui| {

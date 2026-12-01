@@ -292,15 +292,17 @@ impl Slot {
     /// `<slot>.orig`; the new file is written beside the slot, checked with the
     /// same decoder and checksums the game uses, and only then swapped in.
     pub fn save(&mut self) -> Result<(), String> {
-        let orig = with_suffix(&self.path, ".orig");
-        if self.path.is_file() && !orig.exists() {
-            std::fs::copy(&self.path, &orig).map_err(|e| format!("keeping the original: {e}"))?;
-        }
         let bytes = self.to_bytes();
         // Validate exactly what will land on disk before replacing the slot. A
         // checksum or frame that the game's native decoder rejects must never
         // be written, even if the in-memory payload looked readable.
         let check = Self::checked(&self.path, bytes.clone(), "edited slot")?;
+        // Only a slot that passed validation may leave an original behind: a
+        // refused first save must not create .orig for a file it never wrote.
+        let orig = with_suffix(&self.path, ".orig");
+        if self.path.is_file() && !orig.exists() {
+            std::fs::copy(&self.path, &orig).map_err(|e| format!("keeping the original: {e}"))?;
+        }
         let tmp = with_suffix(&self.path, ".tmp");
         std::fs::write(&tmp, &bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("replacing {}: {e}", self.path.display()))?;
@@ -610,29 +612,39 @@ impl Slot {
         out
     }
 
-    pub fn write_unit(&mut self, u: &Unit) {
+    /// Write the editable fields of `u` back into the payload, returning how
+    /// many bytes were written. The unit must be one [`Slot::units`] returned:
+    /// an offset that no longer fits the payload is refused instead of
+    /// panicking, so a stale editor state cannot take the launcher down.
+    pub fn write_unit(&mut self, u: &Unit) -> Result<usize, String> {
         let p = &mut self.payload;
+        let mut written = 0usize;
         // The person id at `at` is never changed; the class id directly after
         // it is. Learned classes are a separate list and are deliberately not
         // rewritten: changing one does not rebuild the class history.
-        p[u.at + 4..u.at + 8].copy_from_slice(&u.class.to_le_bytes());
+        let class_at = u.at.checked_add(4).ok_or("the unit's class offset overflows")?;
+        written += put(p, class_at, &u.class.to_le_bytes(), "the unit's class")?;
         for (i, v) in u.stats.iter().enumerate() {
-            p[u.stats_at + 2 * i..u.stats_at + 2 * i + 2].copy_from_slice(&v.to_le_bytes());
+            let at = u.stats_at.checked_add(2 * i).ok_or("a stat offset overflows")?;
+            written += put(p, at, &v.to_le_bytes(), "a unit stat")?;
         }
-        p[u.level_at] = u.level;
+        written += put(p, u.level_at, &[u.level], "the unit's level")?;
         for &(o, _, v) in &u.masteries {
-            p[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            written += put(p, o, &v.to_le_bytes(), "a mastery")?;
         }
         for &(o, id) in u.classes.iter().chain(&u.items).chain(&u.spells) {
-            p[o..o + 4].copy_from_slice(&id.to_le_bytes());
+            written += put(p, o, &id.to_le_bytes(), "an item, spell or class id")?;
         }
         let total = (u.level.max(1) as u16 - 1) * 100 + u.exp.min(99) as u16;
-        p[u.level_at + 1..u.level_at + 3].copy_from_slice(&total.to_le_bytes());
+        let exp_at = u.level_at.checked_add(1).ok_or("the unit's experience offset overflows")?;
+        written += put(p, exp_at, &total.to_le_bytes(), "the unit's experience")?;
+        let hp_at = u.level_at.checked_add(5).ok_or("the unit's HP offset overflows")?;
         match u.hp_width {
-            4 => p[u.level_at + 5..u.level_at + 9].copy_from_slice(&(u.max_hp as u32).to_le_bytes()),
-            2 => p[u.level_at + 5..u.level_at + 7].copy_from_slice(&u.max_hp.to_le_bytes()),
-            _ => p[u.level_at + 5] = u.max_hp.min(255) as u8,
+            4 => written += put(p, hp_at, &(u.max_hp as u32).to_le_bytes(), "the unit's max HP")?,
+            2 => written += put(p, hp_at, &u.max_hp.to_le_bytes(), "the unit's max HP")?,
+            _ => written += put(p, hp_at, &[u.max_hp.min(255) as u8], "the unit's max HP")?,
         }
+        Ok(written)
     }
 }
 
@@ -640,6 +652,16 @@ fn with_suffix(p: &Path, s: &str) -> PathBuf {
     let mut o = p.as_os_str().to_owned();
     o.push(s);
     PathBuf::from(o)
+}
+
+/// Write `bytes` at `at`, refusing an offset that does not fit the payload.
+fn put(p: &mut [u8], at: usize, bytes: &[u8], what: &str) -> Result<usize, String> {
+    let end = at.checked_add(bytes.len()).ok_or_else(|| format!("{what}: the offset overflows"))?;
+    let len = p.len();
+    p.get_mut(at..end)
+        .ok_or_else(|| format!("{what}: the offset {at} is outside the save payload ({len} bytes)"))?
+        .copy_from_slice(bytes);
+    Ok(bytes.len())
 }
 
 /// The save's route code to the portrait key of its route lord. The codes are
@@ -1228,7 +1250,7 @@ mod tests {
             items: Vec::new(),
             spells: Vec::new(),
         };
-        slot.write_unit(&unit);
+        slot.write_unit(&unit).expect("the class history is written");
         assert_eq!(&slot.payload[at + 1..at + 5], &0x1111_1111u32.to_le_bytes());
         assert_eq!(&slot.payload[at + 7..at + 11], &0x2222_2222u32.to_le_bytes());
     }
@@ -1283,7 +1305,7 @@ mod tests {
             items: Vec::new(),
             spells: Vec::new(),
         };
-        slot.write_unit(&unit);
+        slot.write_unit(&unit).expect("the unit is written");
         assert_eq!(&slot.payload[0..4], &0xAABB_CCDDu32.to_le_bytes());
         assert_eq!(&slot.payload[4..8], &0x0102_0304u32.to_le_bytes());
         assert_eq!(slot.payload[34], 5);
@@ -1327,7 +1349,39 @@ mod tests {
         assert!(err.contains("not a Fortune's Weave save slot"), "{err}");
         assert_eq!(std::fs::read(&file).unwrap(), before, "the slot file must not change");
         assert!(!super::with_suffix(&file, ".tmp").exists());
+        assert!(!super::with_suffix(&file, ".orig").exists(), "a refused save must not keep an original");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_unit_refuses_a_stale_unit_without_writing() {
+        let mut slot = super::Slot {
+            path: std::path::PathBuf::from("Auto"),
+            raw: Vec::new(),
+            zstd_at: 0,
+            payload: vec![0u8; 64],
+        };
+        let before = slot.payload.clone();
+        let unit = Unit {
+            at: 60, // the class id at +4 is past the payload
+            name: "Unit".into(),
+            class: 1,
+            class_name: "Class".into(),
+            stats_at: 0,
+            stats: [0; 9],
+            level_at: 0,
+            level: 1,
+            exp: 0,
+            max_hp: 1,
+            hp_width: 1,
+            masteries: Vec::new(),
+            classes: Vec::new(),
+            items: Vec::new(),
+            spells: Vec::new(),
+        };
+        let err = slot.write_unit(&unit).unwrap_err();
+        assert!(err.contains("outside the save payload"), "{err}");
+        assert_eq!(slot.payload, before, "a refused unit must not write");
     }
 
     #[test]
@@ -1444,7 +1498,7 @@ mod edits {
         assert!(class_edit.is_some(), "the real Auto slot has a class-history entry");
         u.masteries[0].2 = 2560;
         u.items[0].1 = other;
-        s.write_unit(&u);
+        s.write_unit(&u).expect("the unit writes");
         let mut pl = s.player().unwrap();
         pl.gold = 123_456;
         s.set_player(&pl);

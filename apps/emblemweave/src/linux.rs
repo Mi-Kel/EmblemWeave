@@ -198,7 +198,8 @@ pub fn runtime_available() -> bool {
     if let Some(found) = *cache {
         return found;
     }
-    let found = runner("").is_ok();
+    let setting = std::env::var("EMBLEMWEAVE_LINUX_RUNNER").unwrap_or_default();
+    let found = runner(&setting).is_ok();
     *cache = Some(found);
     found
 }

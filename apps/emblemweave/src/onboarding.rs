@@ -21,7 +21,7 @@ pub fn wanted(app: &App) -> bool {
         && app.screenshot.is_none()
         && app.tour.is_none()
         && app.confirm.is_none()
-        && !crate::engine::ready()
+        && (!crate::engine::can_play() || app.config.onboarding.step >= STEP_BUILD)
 }
 
 /// Show the guide if it is wanted. Called after the page and floating panels so
@@ -31,10 +31,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let p = app.config.theme.palette();
-    let data_ready = app.game.exefs.is_some() && (app.game.romfs.is_some() || app.game.nup.is_some());
+    let data_ready = app.game.files_readable();
     let rows = crate::deps::cached();
     let blocking = rows.as_deref().map(crate::deps::blocking).map(|v| v.len()).unwrap_or(0);
-    let ready = crate::engine::ready();
+    let ready = crate::engine::can_play();
     let detecting = app.running(JobKind::Detect).is_some();
     let building = app.running(JobKind::Engine).is_some();
 
@@ -45,7 +45,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let step = guide_step(
         app.config.onboarding.step,
         host_builds,
-        data_ready,
+        data_ready || detecting || app.game.checks.is_empty(),
         rows.is_some() && blocking > 0,
         ready,
     );
@@ -69,6 +69,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         SetupPage,
         Install,
         PickEngine,
+        UseEnginePath,
         Recheck,
         Build,
         Play,
@@ -77,17 +78,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     let action: std::cell::Cell<Option<Action>> = std::cell::Cell::new(None);
 
+    let engine_path_id = egui::Id::new("first-run-engine-path");
+    let mut engine_path = ctx.data(|d| d.get_temp::<String>(engine_path_id)).unwrap_or_default();
+
     let shown = widgets::modal(ctx, &p, "first-run-guide", title, &subtitle, 700.0, |ui| {
         ui.set_min_height(300.0);
         match step {
             0 => {
-                ui.label(crate::i18n::text("A native PC copy, built from your own copy of the game.").font(theme::display(18.0)).color(p.ink));
+                ui.label(crate::i18n::text(if host_builds { "A native PC copy, built from your own copy of the game." } else { "A Windows PC build of the game, run through Proton from your own copy." }).font(theme::display(18.0)).color(p.ink));
                 ui.add_space(5.0);
                 ui.label(crate::i18n::text("Nothing is downloaded or run without asking. Your game dump is read where it is; saves, mods and settings stay in the launcher's own folder.").size(12.0).color(p.body));
                 ui.add_space(14.0);
                 intro_row(ui, &p, 1, "Point at your game files", "Choose the folder that holds exefs and romfs. The guide checks what it can read before it lets you continue.");
-                intro_row(ui, &p, 2, "Install the tools once", "The guide asks Windows to install only what this PC is missing. A release with the bundled shader translator needs no .NET SDK.");
-                intro_row(ui, &p, 3, "Build once, then play", "The first build is the slow one. Later builds only redo what changed, and this guide remembers where you stopped.");
+                intro_row(ui, &p, 2, if host_builds { "Install the tools once" } else { "Get the Windows engine" }, if host_builds { "The guide asks Windows to install only what this PC is missing. A release with the bundled shader translator needs no .NET SDK." } else { "Point the launcher at an engine folder built on a Windows PC. Nothing is compiled on this Linux host." });
+                intro_row(ui, &p, 3, if host_builds { "Build once, then play" } else { "Play through Proton" }, if host_builds { "The first build is the slow one. Later builds only redo what changed, and this guide remembers where you stopped." } else { "The engine runs through Proton, umu-run or Wine. Saves, mods and settings stay in this launcher's folder." });
             }
             1 => {
                 ui.label(crate::i18n::text("EmblemWeave reads these files once; it never changes or moves them.").size(12.0).color(p.body));
@@ -195,7 +199,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if ready {
                     widgets::status_line(ui, &p, Tone::Ok, "Build complete", "The native executable is ready.");
                 } else if !host_builds && cfg!(target_os = "linux") {
-                    ui.label(crate::i18n::text("This launcher is native Linux; the game engine is the Windows build, run through Proton. Build the game once on a Windows PC, or copy an engine folder from one, then point this launcher at it. Saves, mods and settings stay here.").size(12.0).color(p.body));
+                    let engine_built = crate::engine::ready();
+                    let text = if engine_built {
+                        "The Windows engine is ready. Install Proton, umu-run or Wine to launch it; saves, mods and settings stay here."
+                    } else {
+                        "This launcher is native Linux; the game engine is the Windows build, run through Proton. Build the game once on a Windows PC, or copy an engine folder from one, then point this launcher at it. Saves, mods and settings stay here."
+                    };
+                    ui.label(crate::i18n::text(text).size(12.0).color(p.body));
                     ui.add_space(9.0);
                     match crate::engine::root() {
                         Some(root) => file_row(ui, &p, "Engine folder", true, Some(&root)),
@@ -211,13 +221,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     );
                     ui.add_space(5.0);
                     ui.horizontal_wrapped(|ui| {
-                        if widgets::primary_button(ui, &p, "Use an engine folder…", true).clicked() {
+                        let pick_label = if crate::engine::ready() { "Change engine folder…" } else { "Use an engine folder…" };
+                        if widgets::primary_button(ui, &p, pick_label, true).clicked() {
                             action.set(Some(Action::PickEngine));
                         }
                         if widgets::button(ui, &p, "Engine setup", true).clicked() {
                             action.set(Some(Action::SetupPage));
                         }
                     });
+                    ui.add_space(4.0);
+                    ui.label(crate::i18n::text("Or paste the engine folder path:").size(11.0).color(p.body));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut engine_path).hint_text("…/engine/fefw-recomp").desired_width(380.0).font(theme::mono(11.5)));
+                        if widgets::button(ui, &p, "Use this path", true).clicked() {
+                            action.set(Some(Action::UseEnginePath));
+                        }
+                    });
+                    ui.label(crate::i18n::text("If the folder picker does not open, paste the path here instead.").size(10.5).color(p.muted));
                     ui.add_space(4.0);
                     ui.hyperlink_to(
                         crate::i18n::text("How the Linux build works"),
@@ -289,7 +309,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     }, |ui| {
         ui.horizontal(|ui| {
-            if step > 0 && !(step == STEP_BUILD && building) {
+            if step > 0 && step != STEP_READY && !(step == STEP_BUILD && building) {
                 // The tools screen is skipped where there is no Windows toolchain, so Back from the
                 // engine screen returns to the game files rather than to a screen that does not exist.
                 let back = if !host_builds && step == STEP_BUILD { 1 } else { step - 1 };
@@ -328,7 +348,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 action.set(Some(Action::Step(STEP_READY)));
                             }
                         } else if !host_builds && cfg!(target_os = "linux") {
-                            ui.label(crate::i18n::text("Point this launcher at a built engine to continue.").size(10.5).color(p.muted));
+                            let footer = if crate::engine::ready() {
+                                "Install Proton, umu-run or Wine to continue."
+                            } else {
+                                "Point this launcher at a built engine to continue."
+                            };
+                            ui.label(crate::i18n::text(footer).size(10.5).color(p.muted));
                         } else {
                             ui.label(crate::i18n::text("The build continues if this guide is closed.").size(10.5).color(p.muted));
                         }
@@ -347,6 +372,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
     });
 
+    ctx.data_mut(|d| d.insert_temp(engine_path_id, engine_path.clone()));
     if shown.close {
         app.config.onboarding.dismissed = true;
         app.config.onboarding.step = step;
@@ -388,18 +414,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Ok(_) => app.notify("Installing build tools in a new window. Accept the Windows prompt, then press Check again.", Tone::Ok),
             Err(e) => app.notify(e, Tone::Bad),
         },
-        Action::PickEngine => {
-            if let Some(dir) = rfd::FileDialog::new()
-                .set_title("Choose the engine folder (engine/fefw-recomp or an older EmblemWeave copy)")
-                .pick_folder()
-            {
-                match crate::engine::remember_root(&dir) {
-                    Ok(root) => {
-                        app.config.onboarding.step = STEP_BUILD;
-                        app.notify(format!("Using the engine in {}", root.display()), Tone::Ok);
-                    }
-                    Err(e) => app.notify(e, Tone::Bad),
-                }
+        Action::PickEngine => match rfd::FileDialog::new()
+            .set_title("Choose the engine folder (engine/fefw-recomp or an older EmblemWeave copy)")
+            .pick_folder()
+        {
+            Some(dir) => use_engine(app, &dir),
+            None => app.notify(
+                "The folder picker did not open. Paste the engine folder path in the guide and press Use this path.",
+                Tone::Warn,
+            ),
+        },
+        Action::UseEnginePath => {
+            let typed = engine_path.trim();
+            if typed.is_empty() {
+                app.notify("Paste the engine folder path first.", Tone::Warn);
+            } else {
+                use_engine(app, std::path::Path::new(typed));
             }
         }
         Action::Recheck => {
@@ -426,6 +456,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     }
     ctx.request_repaint();
+}
+
+/// Point the launcher at a built engine, whichever way the folder was chosen.
+fn use_engine(app: &mut App, dir: &std::path::Path) {
+    match crate::engine::remember_root(dir) {
+        Ok(root) => {
+            app.config.onboarding.step = STEP_BUILD;
+            app.notify(format!("Using the engine in {}", root.display()), Tone::Ok);
+        }
+        Err(e) => app.notify(e, Tone::Bad),
+    }
 }
 
 fn intro_row(ui: &mut egui::Ui, p: &theme::Palette, number: usize, title: &str, body: &str) {

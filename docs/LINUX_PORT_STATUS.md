@@ -163,18 +163,31 @@ The host-call move has started and the runtime library now compiles on Linux.
 
 Measured on Ubuntu 26.04, clang 21, Release: `ninja nxrt` links `libnxrt.a`; all 64 test sources compile; `nxrt_tests` links
 with no undefined symbols, through one `*_posix.cpp` per Windows-only area (ftrace, gauge/hitch, diag/crash/watchdog/symbols,
-memguard, the FFmpeg movie backend, modapi/screenshot/XAudio2, test tooling, the HDR note); each states what works and what is
+memguard, the FFmpeg movie backend, modapi/XAudio2, test tooling, the HDR note); each states what works and what is
 absent. logfault is a real implementation on both platforms now (`platform::module_path` / `platform::process_exit`), so `lm`,
-`fatal:u` and `fatal:p` are served on Linux too. `ctest`: 55 entries, 53 pass, 2 fail (`svc_misc`, `svc_time`);
-`tests/lift` is off on non-Windows because its guest ELFs need the Windows LLVM toolchain.
+`fatal:u` and `fatal:p` are served on Linux too. `ctest`: 55 entries, all pass (a build without `NDEBUG`, so the ported
+debug assertions are live); `tests/lift` is off on non-Windows because its guest ELFs need the Windows LLVM toolchain.
 
-The two failures are one `svc_misc` case that saves a screenshot (album) and one `svc_time` case that maps a guest
-shared-memory block at `0x6000050000` (`MapSharedMemory` returns `0xD401`, `release_fixed` fails). `svc_timezone` now builds
-the host rule from the host zoneinfo database, sharing the table-packing and validity code with the Windows branch, and the
-two host-clock cases pass because the test client copies a service's buffer writes back when the call returns instead of
-waiting for the request object to die. Resolving the two remaining cases is the next step; the runtime and its test binary
-build, link and run on Linux. `loader` used to fail one page-protection case because the test-side `VirtualQuery` shim named
-protections in Windows `PAGE_*` values while the `PAGE_*` macros here are `PROT_*`; the loader itself applied the right flags.
+The four groups that used to fail are now fixed rather than excluded:
+
+* `svc_audren_gen` and `svc_audren_srva`: two ported C# `Debug.Assert`s that a non-NDEBUG build enforces.
+  `BehaviourInfo::AppendError` asserted `ErrorCode == Success`, which every call site contradicts (each one only appends a
+  non-success code), and the generator's circular-buffer case created a sink that had never run `Update`, so its
+  `AddressInfo` was empty and the command asserted a zero buffer address. The assert now checks the intended non-success
+  invariant, and the test attaches the sink to a mapped `MemoryPoolInfo` first.
+* `svc_misc`: `caps:su` was Windows-only because `album.cpp` used WIC and `_WIN32` path/clock calls. `album.cpp` now builds
+  everywhere: `platform::module_path` and `localtime_r` replace the Win32 calls, WIC still encodes on Windows, and other
+  platforms use a small PNG encoder (8-bit truecolor, stored deflate) with no extra dependency. The test also checks the PNG
+  signature and IHDR size now.
+* `svc_time`: `alias_free` called `platform::release_fixed(base, 0)`. `VirtualFree` ignores the length, but `munmap` rejects
+  zero with `EINVAL`, so the view stayed mapped; the test's next map at the same address then failed with `0xD401`. The alias
+  reservation now records its full length and passes it to `release_fixed`.
+
+`svc_timezone` builds the host rule from the host zoneinfo database, sharing the table-packing and validity code with the
+Windows branch, and the two host-clock cases pass because the test client copies a service's buffer writes back when the
+call returns instead of waiting for the request object to die. `loader` used to fail one page-protection case because the
+test-side `VirtualQuery` shim named protections in Windows `PAGE_*` values while the `PAGE_*` macros here are `PROT_*`; the
+loader itself applied the right flags.
 
 The lifted libraries are still MSVC objects, and audio is still XAudio2, so this is a compile milestone, not a playable one.
 

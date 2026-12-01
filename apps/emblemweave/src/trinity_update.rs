@@ -270,8 +270,18 @@ pub fn download(release: &Release) -> Result<PathBuf, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+    unpack_verified(&archive, release, &expected)
+}
+
+/// Check a downloaded archive against the published size and SHA-256, then
+/// unpack and validate its payload. Every failure returns before the payload
+/// folder is created, so a partial or tampered archive never reaches install.
+fn unpack_verified(archive: &Path, release: &Release, expected: &str) -> Result<PathBuf, String> {
+    if !archive.is_file() {
+        return Err(format!("the download is missing: {}", archive.display()));
+    }
     if let Some(size) = release.asset.size {
-        let got = fs::metadata(&archive)
+        let got = fs::metadata(archive)
             .map_err(|e| format!("reading the download: {e}"))?
             .len();
         if got != size {
@@ -280,16 +290,34 @@ pub fn download(release: &Release) -> Result<PathBuf, String> {
             ));
         }
     }
-    let got = updater::sha256_file(&archive)?;
-    if got != expected {
+    let got = updater::sha256_file(archive)?;
+    if !got.eq_ignore_ascii_case(expected) {
         return Err(format!(
             "the download does not match SHA256SUMS: got {got}, expected {expected}; nothing was installed"
         ));
     }
-    let payload = dir.join("payload");
-    extract_zip(&archive, &payload)?;
+    let payload = archive
+        .parent()
+        .ok_or("the download has no folder")?
+        .join("payload");
+    extract_zip(archive, &payload)?;
     validate_payload(&payload, release)?;
     Ok(payload)
+}
+
+/// Verify a downloaded release archive and install it. `download` uses the
+/// same `unpack_verified` step, so a failed download or checksum mismatch
+/// returns before the installed folder is renamed, rewritten or backed up.
+pub fn install_archive(
+    archive: &Path,
+    release: &Release,
+    expected_sha256: &str,
+    target: &Path,
+    removed: &Path,
+    game_running: bool,
+) -> Result<InstallReport, String> {
+    let payload = unpack_verified(archive, release, expected_sha256)?;
+    install_payload(&payload, target, removed, release, game_running)
 }
 
 /// Unpack only the expected `TrinityCore/` tree. Absolute paths, `..`,
@@ -1134,6 +1162,121 @@ mod tests {
         assert_eq!(report.version, release.version_text());
         assert!(verify_installed(&target).ok);
         assert!(target.join("docs/REGISTRY.md").is_file());
+    }
+
+    fn payload_zip(path: &Path, version: &str) -> String {
+        let file = File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "id": "org.xion.trinity.core",
+            "name": "Trinity Core",
+            "version": version,
+            "abi": {"min": 1, "max": 1},
+            "entry": {"windows": "Trinity.dll"}
+        })
+        .to_string();
+        let mut dll = b"MZ\0\0\0".to_vec();
+        dll.extend_from_slice(b"trinity_get_interface");
+        dll.resize(2048, 0);
+        for (name, bytes) in [
+            ("TrinityCore/plugin.json", manifest.as_bytes()),
+            ("TrinityCore/exefs/Trinity.dll", dll.as_slice()),
+            ("TrinityCore/docs/RELEASE.md", b"notes"),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        updater::sha256_file(path).unwrap()
+    }
+
+    /// The installed copy must be byte-identical after a rejected update, with
+    /// no backup, staging folder or extracted payload left beside it.
+    fn assert_previous_copy_untouched(target: &Path, mods: &Path, removed: &Path) {
+        assert_eq!(installed_version(target).as_deref(), Some("0.2.0"));
+        assert_eq!(
+            fs::read(target.join("exefs").join(crate::trinity_bundle::DLL_NAME)).unwrap(),
+            b"MZold"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join(".nxp-settings.ini")).unwrap(),
+            "trinity.enabled=1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("user-note.txt")).unwrap(),
+            "mine"
+        );
+        assert!(read_marker(target).is_none());
+        let names: Vec<String> = fs::read_dir(mods)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["TrinityCore"]);
+        assert!(!removed.exists());
+    }
+
+    #[test]
+    fn a_failed_download_or_checksum_never_touches_the_installed_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let mods = root.path().join("mods");
+        let target = installed(root.path(), "0.2.0");
+        let removed = root.path().join("mods-removed");
+        let download = root.path().join("download");
+        fs::create_dir_all(&download).unwrap();
+        let archive = download.join("release.zip");
+        let mut release = release();
+        release.asset.size = None;
+
+        // The download never produced a file at all.
+        let error = install_archive(
+            &archive,
+            &release,
+            &"0".repeat(64),
+            &target,
+            &removed,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("download is missing"), "{error}");
+        assert_previous_copy_untouched(&target, &mods, &removed);
+
+        // curl wrote a partial file and the published size catches it.
+        fs::write(&archive, b"PK").unwrap();
+        let mut sized = release.clone();
+        sized.asset.size = Some(42);
+        let error = install_archive(&archive, &sized, &"0".repeat(64), &target, &removed, false)
+            .unwrap_err();
+        assert!(error.contains("incomplete"), "{error}");
+        assert_previous_copy_untouched(&target, &mods, &removed);
+
+        // A complete download whose bytes do not match SHA256SUMS.
+        fs::write(&archive, b"not the released archive").unwrap();
+        let error = install_archive(
+            &archive,
+            &release,
+            &"0".repeat(64),
+            &target,
+            &removed,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("does not match SHA256SUMS"), "{error}");
+        assert!(!download.join("payload").exists());
+        assert_previous_copy_untouched(&target, &mods, &removed);
+
+        // Control: the same path installs once the archive verifies.
+        let expected = payload_zip(&archive, "0.3.0");
+        let report =
+            install_archive(&archive, &release, &expected, &target, &removed, false).unwrap();
+        assert_eq!(report.version, "0.3.0");
+        assert_eq!(installed_version(&target).as_deref(), Some("0.3.0"));
+        assert_eq!(
+            fs::read_to_string(target.join(".nxp-settings.ini")).unwrap(),
+            "trinity.enabled=1\n"
+        );
+        assert!(report.backup.unwrap().is_dir());
     }
 
     #[test]

@@ -1297,6 +1297,17 @@ fn error_line(l: &str) -> bool {
             || lower.contains("out of memory")
             || lower.contains("not enough memory")
             || lower.contains("paging file is too small")
+            || lower.contains("compiler is out of heap space")
+            || lower.contains("cannot allocate memory")
+            || lower.contains("bad_alloc")
+            || lower.contains("lnk1102")
+            || lower.contains("fatal error c1060")
+            || lower.contains("clang frontend command failed")
+            || lower.contains("stack dump")
+            || lower.contains("internal compiler error")
+            || lower.contains("0xc0000005")
+            || lower.contains("0xc0000017")
+            || lower.contains("0xc0000409")
             || lower.contains("is not recognized as an internal or external command")
             || lower.contains("is not recognized as the name of a cmdlet"))
 }
@@ -1307,6 +1318,64 @@ fn error_line(l: &str) -> bool {
 fn path_too_long(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("path too long") || lower.contains("filename or extension is too long")
+}
+
+/// A build that ran out of memory, or a compiler that stopped unexpectedly.
+/// Reducing the number of parallel compiler processes is the one retry that
+/// helps both, so they are classified together; a plain compiler error is not.
+fn out_of_memory(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "out of memory",
+        "not enough memory",
+        "paging file is too small",
+        "compiler is out of heap space",
+        "cannot allocate memory",
+        "bad_alloc",
+        "lnk1102",
+        "fatal error c1060",
+        "0xc0000017",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn compiler_crashed(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "clang frontend command failed",
+        "stack dump",
+        "internal compiler error",
+        "0xc0000005",
+        "0xc0000409",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn parallel_instability(text: &str) -> bool {
+    out_of_memory(text) || compiler_crashed(text)
+}
+
+/// Whether the failure happened while the precompiled header itself was being
+/// generated or used. `cmake_pch.cxx.obj` is the object CMake builds from the
+/// header before any source is compiled, so an error under it is a PCH failure.
+fn pch_failure(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "precompiled header",
+        "pch file",
+        "-include-pch",
+        "invalid pch",
+        "pch was compiled with",
+        "nxrt_pch",
+        "c1853",
+        "c1050",
+        "c1090",
+        "cmake_pch",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// The Ninja task line that was running when a bare `path too long` stopped it.
@@ -1375,7 +1444,8 @@ pub fn first_error_block(text: &str) -> Option<String> {
 /// try for it. Text in, text out, so it can be checked without a build.
 pub fn verify_log_text(text: &str) -> String {
     let mut out = format!("{} lines\n", text.lines().count());
-    match first_error_block(text) {
+    let error = first_error_block(text);
+    match &error {
         Some(block) => {
             out.push_str("\nfirst error:\n");
             out.push_str(&block);
@@ -1394,6 +1464,12 @@ pub fn verify_log_text(text: &str) -> String {
     if !all.is_empty() {
         out.push_str(&format!("\nlast line: {}\n", all[all.len() - 1].trim()));
     }
+    // A successful log names the PCH target too; only a log with a real error
+    // is allowed to claim that one of the repairs below applies.
+    if error.is_none() {
+        out.push_str("\nno automatic repair matches this log\n");
+        return out;
+    }
     let mut repairs: Vec<&str> = Vec::new();
     if half_written_deps(text) {
         repairs.push("a fetched graphics dependency is half written; the launcher clears _deps and fetches again");
@@ -1403,6 +1479,12 @@ pub fn verify_log_text(text: &str) -> String {
     }
     if path_too_long(text) {
         repairs.push("Windows refused a generated path as too long; the launcher builds through a short temporary junction, or the project must be moved closer to the drive root");
+    }
+    if pch_failure(text) {
+        repairs.push("the precompiled header failed; the launcher retries without precompiled headers in a separate build folder");
+    }
+    if parallel_instability(text) {
+        repairs.push("the compiler ran out of memory or stopped unexpectedly; the launcher retries with fewer parallel jobs");
     }
     if repairs.is_empty() {
         out.push_str("\nno automatic repair matches this log\n");
@@ -1485,6 +1567,14 @@ fn needs_cache_reset(error: &str) -> bool {
         "build files cannot be regenerated",
         "still dirty after",
         "manifest 'build.ninja'",
+        "loading 'build.ninja'",
+        "rebuilding 'build.ninja'",
+        "still dirty after",
+        "manifest 'build.ninja'",
+        "build files cannot be regenerated",
+        "could not load cache",
+        "does not appear to contain cmakecache.txt",
+        "the current cmakecache.txt directory",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -1524,7 +1614,7 @@ pub fn cmd_breaker(path: &Path) -> Option<char> {
 /// The folder the game is built from, as the build's commands spell it.
 ///
 /// A path containing a character cmd.exe splits a command line at, or one deep enough that the object and PCH paths below
-/// it approach Windows' limit, is reached through a directory junction in the temporary folder. An 8.3 short name is not
+/// it approach Windows' limit, is reached through a directory junction in the user's build folder. An 8.3 short name is not
 /// enough on its own: CMake writes a custom
 /// command's `WORKING_DIRECTORY` (the engine's lift command sets it to the checkout root, NxRecomp.cmake) and a target's
 /// output folder as absolute paths, and it turns a short name back into the real long spelling there. The junction gives
@@ -1583,15 +1673,30 @@ fn build_dir(root: &Path) -> Result<BuildDir, String> {
     ))
 }
 
-/// A junction in the temporary folder that names `root` without the characters cmd.exe splits at, or nothing when one
-/// cannot be made. The name is derived from the real path, so the same checkout reuses the same junction across builds;
-/// a leftover from a killed build is replaced.
+/// A short view even when the path estimate did not call for one. Automatic
+/// recovery uses it after Ninja reports a path as too long, because the estimate
+/// can be wrong on a machine with a long temporary folder, a redirected profile,
+/// or a dependency whose generated path is longer than the engine's own.
+fn build_dir_forced(root: &Path) -> Result<BuildDir, String> {
+    #[cfg(windows)]
+    if let Some(link) = junction_view(root) {
+        return Ok(BuildDir {
+            path: link.clone(),
+            link: Some(link),
+        });
+    }
+    Err(format!(
+        "Windows refused a path in the build as too long, and a short temporary name for {} could not be made (the \\\n+         user's build folder or the temporary folder is unavailable, or creating the junction was refused). Move \\\n+         EmblemWeave to a shorter path, for example C:\\EmblemWeave, then press Build the game again.",
+        root.display()
+    ))
+}
+
+/// A junction that names `root` without the characters cmd.exe splits at, or nothing when one cannot be made. The
+/// name is derived from the real path, so the same checkout reuses the same junction across builds; a leftover from a
+/// killed build is replaced. `%LOCALAPPDATA%\\EmblemWeaveBuild` is preferred because a profile redirected into a deep
+/// OneDrive folder still leaves a short, writable, per-user place there; the temporary folder is the fallback.
 #[cfg(windows)]
 fn junction_view(root: &Path) -> Option<PathBuf> {
-    let temp = std::env::temp_dir();
-    if !temp.is_dir() || cmd_breaker(&temp).is_some() {
-        return None;
-    }
     let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     // FNV-1a over the real path: stable across runs, and only a naming hint, never a security decision.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1599,31 +1704,45 @@ fn junction_view(root: &Path) -> Option<PathBuf> {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    for attempt in 0..4 {
-        let name = if attempt == 0 {
-            format!("emblemweave-build-{hash:016x}")
-        } else {
-            format!("emblemweave-build-{hash:016x}-{attempt}")
-        };
-        let link = temp.join(name);
-        match std::fs::symlink_metadata(&link) {
-            // Only a link is removed: an unrelated real folder with this name is left alone, and the next name is tried.
-            Ok(meta) if meta.is_dir() && meta.file_type().is_symlink() => {
-                let _ = std::fs::remove_dir(&link);
-            }
-            Ok(_) => continue,
-            Err(_) => {}
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("EmblemWeaveBuild"));
+    }
+    roots.push(std::env::temp_dir().join("EmblemWeaveBuild"));
+    roots.push(std::env::temp_dir());
+    for base in roots {
+        if !base.is_dir() && std::fs::create_dir_all(&base).is_err() {
+            continue;
         }
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&real)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        crate::toolchain::hidden(&mut cmd);
-        if cmd.status().is_ok_and(|s| s.success()) && link.is_dir() {
-            return Some(link);
+        if cmd_breaker(&base).is_some() || path_units(&base) > 120 {
+            continue;
+        }
+        for attempt in 0..4 {
+            let name = if attempt == 0 {
+                format!("build-{hash:016x}")
+            } else {
+                format!("build-{hash:016x}-{attempt}")
+            };
+            let link = base.join(name);
+            match std::fs::symlink_metadata(&link) {
+                // Only a link is removed: an unrelated real folder with this name is left alone, and the next name is tried.
+                Ok(meta) if meta.is_dir() && meta.file_type().is_symlink() => {
+                    let _ = std::fs::remove_dir(&link);
+                }
+                Ok(_) => continue,
+                Err(_) => {}
+            }
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            crate::toolchain::hidden(&mut cmd);
+            if cmd.status().is_ok_and(|s| s.success()) && link.is_dir() {
+                return Some(link);
+            }
         }
     }
     None
@@ -1774,6 +1893,12 @@ fn run_env(
                 !l.trim().is_empty() && !l.trim_start().starts_with("ninja: build stopped")
             })
             .collect();
+        // The Ninja line that names the object, depfile or PCH being built. It is
+        // the only place a bare `path too long` says what path it refused, and it
+        // tells automatic recovery whether the precompiled header was involved.
+        let at = last_build_target(&lines)
+            .map(|t| format!("\n\nThe failure was while building:\n{t}"))
+            .unwrap_or_default();
         if said.is_empty() {
             // Nothing at all was printed. A script that security software or a
             // machine policy kills exits exactly like this, so saying "the log
@@ -1803,9 +1928,6 @@ fn run_env(
             } else {
                 block.join(" | ")
             };
-            let at = last_build_target(&lines)
-                .map(|t| format!("\n\nThe failure was while building:\n{t}"))
-                .unwrap_or_default();
             Err(format!(
                 "`{command}` failed ({status}): {detail}{at}\n\nWindows refused a path the build wrote as too long. This \
                  happens when the checkout is deep (for example under a nested OneDrive or Desktop folder) or when the \
@@ -1817,11 +1939,11 @@ fn run_env(
             // The error that was printed, wherever in the run it was printed,
             // under the command that printed it.
             Err(format!(
-                "`{command}` failed ({status}): {}",
+                "`{command}` failed ({status}): {}{at}",
                 block.join(" | ")
             ))
         } else {
-            Err(format!("`{command}` failed ({status}): {said}"))
+            Err(format!("`{command}` failed ({status}): {said}{at}"))
         }
     }
 }
@@ -1961,53 +2083,350 @@ fn remember(tail: &Tail, first: &FirstError, line: &str) {
     }
 }
 
-/// Run the fefw build, repairing each of the two failures it can repair once:
-/// a dependency fetched half written, and a build folder whose CMake cache names
-/// a toolchain that is not installed any more.
+/// The build folder a PCH-disabled retry uses. It is separate from `release` so
+/// the normal PCH build's cache is never rewritten by a fallback: a later build
+/// with PCH still finds the configuration it expects, and the fallback can be
+/// removed without touching it.
+const PCH_FALLBACK_CONFIG: &str = "release-nopch";
+
+/// A ceiling for the recovery loop. Every repair is also recorded in
+/// `RecoveryHistory`, so this only guards against a future repair that forgets
+/// to record itself; a normal sequence stops after at most nine attempts.
+const MAX_BUILD_ATTEMPTS: usize = 10;
+
+/// The parts of a build invocation that automatic recovery may change. `jobs`,
+/// `pch` and `short_path` persist across retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildOptions {
+    jobs: usize,
+    pch: bool,
+    short_path: bool,
+}
+
+impl BuildOptions {
+    fn new(jobs: usize) -> Self {
+        Self {
+            jobs: jobs.max(1),
+            pch: true,
+            short_path: false,
+        }
+    }
+}
+
+/// The arguments for one `build_fefw.ps1` attempt. The PCH-disabled retry gets
+/// its own `-BuildDir` and an explicit `NXRT_PCH=OFF`, so it cannot rewrite the
+/// normal build's cache; the normal attempt leaves the script's defaults alone.
+fn fefw_build_args(options: &BuildOptions, fefw_root: &Path) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-NoProfile".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-File".into(),
+        "game-build\\scripts\\build_fefw.ps1".into(),
+    ];
+    if !options.pch {
+        let fallback = fefw_root
+            .join("game-build")
+            .join("fefw")
+            .join("build")
+            .join(PCH_FALLBACK_CONFIG);
+        args.push("-BuildDir".into());
+        args.push(fallback.display().to_string());
+        args.push("-CMakeArgs".into());
+        args.push("-DNXRT_PCH=OFF".into());
+    }
+    args
+}
+
+/// Filesystem work that has to happen before a retry, never during a build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildRepair {
+    None,
+    /// A short view changes the source path written into CMakeCache, so the
+    /// generated configuration has to start over.
+    CleanConfig,
+    /// The whole configuration folder goes, for a cache made by another driver.
+    ResetConfig,
+    /// Fetched `_deps` sources are thrown away and fetched again.
+    RefetchDeps,
+    /// The PCH-disabled build folder is removed so it cannot carry a cache from
+    /// an older fallback.
+    DisablePch,
+    /// Only the job count changes; no files are touched first.
+    FewerJobs,
+}
+
+/// One retry chosen from a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildStep {
+    options: BuildOptions,
+    repair: BuildRepair,
+    note: String,
+}
+
+/// What the recovery loop has already tried. It prevents the same repair from
+/// being repeated for ever while still allowing a second, deeper reduction in
+/// parallelism.
+#[derive(Debug, Default, Clone)]
+struct RecoveryHistory {
+    short_path: bool,
+    pch_off: bool,
+    clean_config: bool,
+    refetch_deps: bool,
+    reset_config: bool,
+    job_reductions: usize,
+    notes: Vec<String>,
+}
+
+impl RecoveryHistory {
+    fn record(&mut self, step: &BuildStep) {
+        self.notes.push(step.note.clone());
+        match step.repair {
+            BuildRepair::CleanConfig => self.clean_config = true,
+            BuildRepair::ResetConfig => self.reset_config = true,
+            BuildRepair::RefetchDeps => self.refetch_deps = true,
+            BuildRepair::DisablePch => self.pch_off = true,
+            BuildRepair::FewerJobs => self.job_reductions += 1,
+            BuildRepair::None => {}
+        }
+        if !step.options.pch {
+            self.pch_off = true;
+        }
+        if step.options.short_path {
+            self.short_path = true;
+        }
+    }
+}
+
+/// The one retry the failure justifies, or `None` when the log does not name a
+/// cause the launcher can change. Plain compiler errors are deliberately not
+/// retried: rebuilding the same source with the same compiler produces the same
+/// error and only makes the user wait.
+fn next_build_step(
+    current: &BuildOptions,
+    failure: &str,
+    history: &RecoveryHistory,
+) -> Option<BuildStep> {
+    // Path first: a compiler cannot report a useful error about a file it could
+    // not open, and the graphics PCH in issue #128 is often only the last line
+    // before Ninja's bare `path too long`.
+    if path_too_long(failure) && !current.short_path && !history.short_path {
+        let mut options = current.clone();
+        options.short_path = true;
+        return Some(BuildStep {
+            options,
+            repair: BuildRepair::CleanConfig,
+            note: "the build path was too long; retrying through a short temporary junction".into(),
+        });
+    }
+    if pch_failure(failure) && current.pch && !history.pch_off {
+        let mut options = current.clone();
+        options.pch = false;
+        return Some(BuildStep {
+            options,
+            repair: BuildRepair::DisablePch,
+            note: "the precompiled header failed; retrying with precompiled headers off".into(),
+        });
+    }
+    if parallel_instability(failure) && current.jobs > 1 && history.job_reductions < 2 {
+        // First halve the workers, then go to one. Never repeat a job count.
+        let next = if history.job_reductions == 0 {
+            (current.jobs / 2).max(1)
+        } else {
+            1
+        };
+        if next < current.jobs {
+            let mut options = current.clone();
+            options.jobs = next;
+            return Some(BuildStep {
+                options,
+                repair: BuildRepair::FewerJobs,
+                note: format!(
+                    "the compiler ran out of memory or stopped unexpectedly; retrying with {next} {} instead of {}",
+                    if next == 1 { "worker" } else { "workers" },
+                    current.jobs
+                ),
+            });
+        }
+    }
+    if stale_build_cache(failure) && !history.clean_config {
+        return Some(BuildStep {
+            options: current.clone(),
+            repair: BuildRepair::CleanConfig,
+            note:
+                "the build folder's CMake cache cannot be reused; clearing it and configuring again"
+                    .into(),
+        });
+    }
+    if half_written_deps(failure) && !history.refetch_deps {
+        return Some(BuildStep {
+            options: current.clone(),
+            repair: BuildRepair::RefetchDeps,
+            note: "a fetched dependency is incomplete; clearing it and fetching again".into(),
+        });
+    }
+    // A folder CMake keeps as clang++ (the GNU driver) receives clang-cl flags such as -clang: and /W3 and stops in
+    // dav1d (issue 9). The script starts such a folder over, but a configure that swaps the compiler after its first
+    // pass can still leave one behind; throw the configuration folders away and let the script configure from nothing.
+    if driver_flags_rejected(failure) && !history.reset_config {
+        return Some(BuildStep {
+            options: current.clone(),
+            repair: BuildRepair::ResetConfig,
+            note: "the build folder is configured for the clang++ driver and rejects clang-cl flags; deleting it and compiling again".into(),
+        });
+    }
+    None
+}
+
+fn config_dirs(builds: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(builds)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// Remove only CMake's generated configuration for one build folder. Fetched
+/// `_deps` sources and compiled objects stay, so a reconfigure is cheap.
+fn clear_config_files(config: &Path) {
+    for name in [
+        "CMakeCache.txt",
+        "build.ninja",
+        ".ninja_deps",
+        ".ninja_log",
+        "cmake_install.cmake",
+    ] {
+        let _ = std::fs::remove_file(config.join(name));
+    }
+    let _ = std::fs::remove_dir_all(config.join("CMakeFiles"));
+}
+
+fn apply_repair(builds: &Path, repair: BuildRepair, log: &mut impl FnMut(&str)) {
+    match repair {
+        BuildRepair::None | BuildRepair::FewerJobs => {}
+        BuildRepair::RefetchDeps => {
+            log("clearing the fetched graphics dependencies so they are unpacked again");
+            for config in config_dirs(builds) {
+                let _ = std::fs::remove_dir_all(config.join("_deps"));
+            }
+        }
+        BuildRepair::CleanConfig => {
+            log("clearing the build folder's CMake cache and generated Ninja files");
+            for config in config_dirs(builds) {
+                clear_config_files(&config);
+            }
+        }
+        BuildRepair::ResetConfig => {
+            log("deleting the build folder's generated configuration so CMake starts from nothing");
+            for config in config_dirs(builds) {
+                let _ = std::fs::remove_dir_all(&config);
+            }
+        }
+        BuildRepair::DisablePch => {
+            let dir = builds.join(PCH_FALLBACK_CONFIG);
+            if dir.exists() {
+                log("clearing the previous build without precompiled headers");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+/// The failure the user sees after automatic recovery has given up. The first
+/// failure is kept because the last one may be a recovery attempt's own error
+/// (a junction that could not be made, for example), and the log location is
+/// included so the complete output is one step away.
+fn recovery_failure_text(
+    first: Option<&str>,
+    last: &str,
+    history: &RecoveryHistory,
+    log_dir: Option<&Path>,
+) -> String {
+    if history.notes.is_empty() {
+        return last.to_string();
+    }
+    let mut out = String::new();
+    if let Some(first) = first {
+        if first != last {
+            out.push_str(first);
+            out.push_str("\n\n");
+        }
+    }
+    out.push_str("EmblemWeave tried these automatic repairs:\n");
+    for note in &history.notes {
+        out.push_str(&format!("- {note}\n"));
+    }
+    out.push_str("\nThe last attempt failed with:\n");
+    out.push_str(last);
+    if let Some(dir) = log_dir {
+        out.push_str(&format!("\n\nThe full build log is in {}", dir.display()));
+    }
+    out
+}
+
+/// Run the fefw build, changing one thing at a time when the failure names a
+/// cause the launcher can repair. Every repair happens at most once (the job
+/// count once more, to reach a single worker), so a failure the log does not
+/// explain is reported immediately instead of being retried for ever.
 fn build_with_repairs(
     builds: &Path,
-    mut build: impl FnMut() -> Result<(), String>,
+    jobs: usize,
+    short_view_in_use: bool,
+    mut build: impl FnMut(&BuildOptions) -> Result<(), String>,
     mut log: impl FnMut(&str),
 ) -> Result<(), String> {
-    let mut repaired_deps = false;
-    let mut repaired_cache = false;
-    let mut repaired_driver = false;
+    let mut options = BuildOptions::new(jobs);
+    let mut repair = BuildRepair::None;
+    // A build already running through a junction cannot be shortened again; a
+    // second path retry would use the same folder and fail the same way.
+    let mut history = RecoveryHistory {
+        short_path: short_view_in_use,
+        ..RecoveryHistory::default()
+    };
+    let mut first_failure: Option<String> = None;
+    let mut attempts = 0usize;
     loop {
-        let e = match build() {
-            Ok(()) => break,
-            Err(e) => e,
-        };
-        if !repaired_deps && half_written_deps(&e) {
-            repaired_deps = true;
-            log("a fetched dependency is incomplete; clearing it and fetching again");
-            for config in std::fs::read_dir(builds).into_iter().flatten().flatten() {
-                let _ = std::fs::remove_dir_all(config.path().join("_deps"));
-            }
-            continue;
+        attempts += 1;
+        if attempts > MAX_BUILD_ATTEMPTS {
+            let last = "the build stopped after every automatic repair had been tried".to_string();
+            return Err(recovery_failure_text(
+                first_failure.as_deref(),
+                &last,
+                &history,
+                crate::jobs::log_dir().as_deref(),
+            ));
         }
-        if !repaired_cache && stale_build_cache(&e) {
-            repaired_cache = true;
-            log("the build folder was made by a different toolchain; clearing its CMake cache and configuring again");
-            for config in std::fs::read_dir(builds).into_iter().flatten().flatten() {
-                let _ = std::fs::remove_file(config.path().join("CMakeCache.txt"));
-                let _ = std::fs::remove_dir_all(config.path().join("CMakeFiles"));
-            }
-            continue;
+        if repair != BuildRepair::None {
+            apply_repair(builds, repair, &mut log);
+            repair = BuildRepair::None;
         }
-        // A folder CMake keeps as clang++ (the GNU driver) receives clang-cl flags such as -clang: and /W3 and stops in
-        // dav1d (issue 9). The script starts such a folder over, but a configure that swaps the compiler after its first
-        // pass can still leave one behind; throw the configuration folders away and let the script configure from nothing.
-        if !repaired_driver && driver_flags_rejected(&e) {
-            repaired_driver = true;
-            log("the build folder is configured for the clang++ driver and rejects clang-cl flags; deleting it and compiling again");
-            for config in std::fs::read_dir(builds).into_iter().flatten().flatten() {
-                let _ = std::fs::remove_dir_all(config.path());
+        match build(&options) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if first_failure.is_none() {
+                    first_failure = Some(e.clone());
+                }
+                match next_build_step(&options, &e, &history) {
+                    Some(step) => {
+                        log(&format!("automatic recovery: {}", step.note));
+                        history.record(&step);
+                        options = step.options;
+                        repair = step.repair;
+                    }
+                    None => {
+                        return Err(recovery_failure_text(
+                            first_failure.as_deref(),
+                            &e,
+                            &history,
+                            crate::jobs::log_dir().as_deref(),
+                        ));
+                    }
+                }
             }
-            continue;
         }
-        return Err(e);
     }
-    Ok(())
 }
 
 /// A fetch that stopped halfway leaves sources CMake then fails on: it names the
@@ -2021,11 +2440,24 @@ fn half_written_deps(reason: &str) -> bool {
 /// CMake refusing to work in a build folder it did not create: a compiler or a
 /// generator that is gone, or a cache from a different CMake.
 fn stale_build_cache(reason: &str) -> bool {
-    reason.contains("CMakeCache.txt")
-        || reason.contains("does not match the generator used previously")
-        || reason.contains("CMAKE_CXX_COMPILER")
-        || reason.contains("CMAKE_C_COMPILER")
-        || reason.contains("is not a full path")
+    let lower = reason.to_lowercase();
+    [
+        "cmakecache.txt",
+        "does not match the generator used previously",
+        "cmake_cxx_compiler",
+        "cmake_c_compiler",
+        "is not a full path",
+        "loading 'build.ninja'",
+        "rebuilding 'build.ninja'",
+        "still dirty after",
+        "manifest 'build.ninja'",
+        "build files cannot be regenerated",
+        "could not load cache",
+        "does not appear to contain cmakecache.txt",
+        "the current cmakecache.txt directory",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// The two error lines a clang++ build prints when it is handed the flags this project writes for clang-cl.
@@ -3308,8 +3740,9 @@ pub fn build(
     }
     // Use the adaptive concurrency from ToolchainManager
     let concurrency = toolchain_mgr.calculate_jobs(None);
-    let jobs = concurrency.calculated_jobs.to_string();
-    ctx.log(format!("build jobs: {} ({})", jobs, concurrency.calculated_jobs));
+    let jobs = concurrency.calculated_jobs;
+    let jobs_text = jobs.to_string();
+    ctx.log(format!("build jobs: {jobs}"));
     // The engine's scripts look for `vcvars64.bat` through vswhere, and their
     // `%ProgramFiles(x86)%` path breaks inside cmd's `for /f` parentheses, so
     // every build logged "'vswhere.exe' is not recognized". The path is already
@@ -3336,7 +3769,7 @@ pub fn build(
         variant.label()
     ));
     event_emitter.stage_progress("recompile", 0.1, "preparing build environment").ok();
-    let mut envs: Vec<(&str, &str)> = vec![("NX_JOBS", &jobs), ("FEFW_CPU_VARIANT", variant.key())];
+    let mut envs: Vec<(&str, &str)> = vec![("NX_JOBS", &jobs_text), ("FEFW_CPU_VARIANT", variant.key())];
     if let Some(vc) = &vc_env {
         envs.push(("NX_VCVARS", vc));
     }
@@ -3491,42 +3924,66 @@ pub fn build(
     // 5. fefw.exe.
     event_emitter.stage_started("fefw_exe", "Build fefw.exe", 5, 8).ok();
     ctx.start(4);
-    // The launcher already ran vcvars64 through toolchain::init and passes its INCLUDE, LIB and PATH to this step.
-    // NX_ENV_READY tells build_fefw.ps1's env.cmd not to run vcvars64 again: on a long inherited environment that second
-    // run crosses cmd.exe's 8191-character line limit before the runtime configure starts.
-    let mut fefw_envs: Vec<(&str, &str)> = vec![("NX_ENV_READY", "1")];
-    if let Some(vc) = &vc_env {
-        fefw_envs.push(("NX_VCVARS", vc));
-    }
-    let fefw_root = build_view.path.as_path();
-    let fefw = || {
-        run_env(
-            ctx,
-            fefw_root,
-            shell(),
-            &[
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                "game-build\\scripts\\build_fefw.ps1",
-            ],
-            &fefw_envs,
-        )
+    // The build folder the launcher's post-build steps and `game_exe()` use. A
+    // recovery may compile through a short spelling of the checkout, but the
+    // files are the same ones below this real path.
+    let builds = root.join("game-build").join("fefw").join("build");
+    // A short view made after a path failure has to live for every later retry,
+    // so all attempts configure and compile from the same spelling.
+    let mut forced_view: Option<BuildDir> = None;
+    let fefw = |options: &BuildOptions| -> Result<(), String> {
+        let fefw_root = if options.short_path {
+            if forced_view.is_none() {
+                forced_view = Some(build_dir_forced(&root)?);
+            }
+            forced_view
+                .as_ref()
+                .map(|v| v.path.as_path())
+                .unwrap_or(root.as_path())
+        } else {
+            build_view.path.as_path()
+        };
+        // The launcher already ran vcvars64 through toolchain::init and passes its
+        // INCLUDE, LIB and PATH to this step. NX_ENV_READY stops build_fefw.ps1's
+        // env.cmd from running vcvars64 again: on a long inherited environment that
+        // second run crosses cmd.exe's 8191-character line limit. NX_JOBS is
+        // explicit so a recovery retry really changes the number of workers.
+        let jobs = options.jobs.to_string();
+        let mut envs: Vec<(&str, &str)> = vec![("NX_ENV_READY", "1"), ("NX_JOBS", &jobs)];
+        if let Some(vc) = &vc_env {
+            envs.push(("NX_VCVARS", vc));
+        }
+        let args = fefw_build_args(options, fefw_root);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_env(ctx, fefw_root, shell(), &refs, &envs)?;
+        if !options.pch {
+            // The fallback's executable is copied beside the normal one: Play,
+            // verify_game_exe and the icon step all read the normal path.
+            let from = fefw_root
+                .join("game-build")
+                .join("fefw")
+                .join("build")
+                .join(PCH_FALLBACK_CONFIG)
+                .join("fefw.exe");
+            let to = builds.join("release").join("fefw.exe");
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
+            std::fs::copy(&from, &to).map_err(|e| {
+                format!(
+                    "the build without precompiled headers wrote {}, but copying it to {} failed: {e}",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+            ctx.log(format!(
+                "the build without precompiled headers succeeded; fefw.exe is in the normal build folder ({})",
+                to.display()
+            ));
+        }
+        Ok(())
     };
-    // Two failures the launcher can repair on its own, each once:
-    //
-    // - The runtime fetches its graphics dependencies into the build folder, and a
-    //   fetch that was interrupted leaves the source folder half written. CMake then
-    //   fails on a file that is not there, or says the patch no longer matches the
-    //   pinned source, and it never repairs itself: the download stamps are still in
-    //   place. Throw the fetched sources away and fetch once more. What was downloaded
-    //   is kept in %LOCALAPPDATA%\nxrt\deps, so this costs an unpack, not a download.
-    //
-    // - A build folder left by an older launcher names a compiler, generator or CMake
-    //   that is no longer installed, and CMake refuses to configure in it until its
-    //   cache goes. The downloads and the fetched sources stay.
-    let builds = fefw_root.join("game-build").join("fefw").join("build");
     for dir in std::fs::read_dir(&builds).into_iter().flatten().flatten() {
         if let Some(why) =
             crate::toolchain::cache_mismatch_in(&dir.path(), &resolved.compiler, "Ninja", "")
@@ -3539,7 +3996,7 @@ pub fn build(
         }
     }
     event_emitter.stage_progress("fefw_exe", 0.2, "checking build cache").ok();
-    build_with_repairs(&builds, fefw, |m| ctx.log(m))?;
+    build_with_repairs(&builds, jobs, build_view.link.is_some(), fefw, |m| ctx.log(m))?;
     event_emitter.stage_progress("fefw_exe", 0.8, "cleaning up linker temps").ok();
     // lld keeps its scratch files when a link is interrupted (a cancelled build, a
     // crash). They are never read again and one build folder had eight of them at
@@ -8045,7 +8502,9 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut said: Vec<String> = Vec::new();
         let out = super::build_with_repairs(
             &dir,
-            || {
+            8,
+            false,
+            |_| {
                 calls += 1;
                 if calls == 1 {
                     Err("pwsh build_fefw.ps1 failed (exit code: 1): CMake Error at _deps/imgui-src/CMakeLists.txt:3".to_string())
@@ -8079,7 +8538,9 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut calls = 0;
         let out = super::build_with_repairs(
             &dir,
-            || {
+            8,
+            false,
+            |_| {
                 calls += 1;
                 if calls == 1 {
                     Err("CMakeCache.txt is different than the one used previously".to_string())
@@ -8108,7 +8569,9 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut calls = 0;
         let out = super::build_with_repairs(
             &dir,
-            || {
+            8,
+            false,
+            |_| {
                 calls += 1;
                 Err("clang-cl: error: unknown argument '-fno-exceptions'".to_string())
             },
@@ -8140,6 +8603,307 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         assert!(!super::stale_build_cache(
             "Configuring incomplete, errors occurred!"
         ));
+    }
+
+    #[test]
+    fn automatic_recovery_changes_one_thing_at_a_time() {
+        use super::{next_build_step, BuildOptions, BuildRepair, RecoveryHistory};
+
+        let mut options = BuildOptions::new(16);
+        let mut history = RecoveryHistory::default();
+
+        let path = next_build_step(
+            &options,
+            "path too long\nninja: build stopped: subcommand failed.",
+            &history,
+        )
+        .expect("a long path is retried through a short view");
+        assert!(path.options.short_path);
+        assert_eq!(path.repair, BuildRepair::CleanConfig);
+        options = path.options.clone();
+        history.record(&path);
+
+        let pch = next_build_step(
+            &options,
+            "fatal error: precompiled header file is from a different version",
+            &history,
+        )
+        .expect("a PCH failure is retried without PCH");
+        assert!(!pch.options.pch);
+        assert_eq!(pch.repair, BuildRepair::DisablePch);
+        options = pch.options.clone();
+        history.record(&pch);
+
+        let fewer = next_build_step(&options, "clang-cl: fatal error: out of memory", &history)
+            .expect("an out-of-memory build is retried with fewer workers");
+        assert_eq!(fewer.options.jobs, 8);
+        assert_eq!(fewer.repair, BuildRepair::FewerJobs);
+        options = fewer.options.clone();
+        history.record(&fewer);
+
+        let one = next_build_step(&options, "error: out of memory", &history)
+            .expect("a second resource failure goes to one worker");
+        assert_eq!(one.options.jobs, 1);
+        options = one.options.clone();
+        history.record(&one);
+
+        assert!(
+            next_build_step(&options, "error: out of memory", &history).is_none(),
+            "the single-worker build is not retried again"
+        );
+        assert_eq!(history.notes.len(), 4, "{:?}", history.notes);
+    }
+
+    #[test]
+    fn a_plain_compiler_error_or_an_empty_log_is_not_retried() {
+        use super::{next_build_step, BuildOptions, RecoveryHistory};
+
+        let options = BuildOptions::new(16);
+        let history = RecoveryHistory::default();
+        assert!(next_build_step(
+            &options,
+            "clang-cl: error: no member named 'x' in 'Y'",
+            &history
+        )
+        .is_none());
+        assert!(next_build_step(&options, "", &history).is_none());
+        assert!(next_build_step(
+            &options,
+            "`cmd` failed (exit code: 1) and printed nothing at all",
+            &history
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_recovery_loop_does_not_repeat_the_same_repair() {
+        let dir = std::env::temp_dir().join(format!("ew-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seen = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let out = super::build_with_repairs(
+            &dir,
+            8,
+            false,
+            |options| {
+                seen.push((options.jobs, options.pch, options.short_path));
+                Err("fatal error: precompiled header file is from a different version".to_string())
+            },
+            |m| notes.push(m.to_string()),
+        );
+        assert!(out.is_err());
+        assert_eq!(
+            seen,
+            vec![(8, true, false), (8, false, false)],
+            "one PCH fallback, then stop"
+        );
+        assert!(
+            notes.iter().any(|m| m.contains("precompiled headers off")),
+            "{notes:?}"
+        );
+        assert!(
+            out.unwrap_err().contains("tried these automatic repairs"),
+            "the user is told what was attempted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resource_failures_step_down_to_one_worker_and_stop() {
+        let dir = std::env::temp_dir().join(format!("ew-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut jobs = Vec::new();
+        let out = super::build_with_repairs(
+            &dir,
+            16,
+            false,
+            |options| {
+                jobs.push(options.jobs);
+                Err("fatal error C1060: compiler is out of heap space".to_string())
+            },
+            |_| {},
+        );
+        assert!(out.is_err());
+        assert_eq!(jobs, vec![16, 8, 1], "halve once, then one worker");
+        let said = out.unwrap_err();
+        assert!(said.contains("8 workers instead of 16"), "{said}");
+        assert!(said.contains("1 worker instead of 8"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_build_already_using_a_short_view_is_not_shortened_again() {
+        let dir = std::env::temp_dir().join(format!("ew-already-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut calls = 0;
+        let out = super::build_with_repairs(
+            &dir,
+            8,
+            true,
+            |_| {
+                calls += 1;
+                Err("path too long\nninja: build stopped: subcommand failed.".to_string())
+            },
+            |_| {},
+        );
+        assert!(out.is_err());
+        assert_eq!(calls, 1, "the same short view is not tried a second time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_pch_fallback_uses_a_separate_build_folder() {
+        use super::{fefw_build_args, BuildOptions};
+
+        let root = std::path::Path::new(r"C:\EmblemWeave\engine\fefw-recomp");
+        let normal = fefw_build_args(&BuildOptions::new(8), root);
+        assert!(
+            !normal.iter().any(|a| a == "-BuildDir" || a.contains("NXRT_PCH")),
+            "a normal build leaves the script's configuration alone: {normal:?}"
+        );
+
+        let mut off = BuildOptions::new(8);
+        off.pch = false;
+        let args = fefw_build_args(&off, root);
+        let build_dir = args
+            .iter()
+            .position(|a| a == "-BuildDir")
+            .expect("the fallback gets its own build folder");
+        assert!(
+            args[build_dir + 1].ends_with("release-nopch"),
+            "{}",
+            args[build_dir + 1]
+        );
+        let cmake = args
+            .iter()
+            .position(|a| a == "-CMakeArgs")
+            .expect("the fallback turns PCH off explicitly");
+        assert_eq!(args[cmake + 1], "-DNXRT_PCH=OFF");
+    }
+
+    #[test]
+    fn stale_or_missing_ninja_state_is_reconfigured() {
+        use super::{next_build_step, BuildOptions, BuildRepair, RecoveryHistory};
+
+        for text in [
+            "ninja: error: loading 'build.ninja': The system cannot find the file specified",
+            "ninja: error: rebuilding 'build.ninja': subcommand failed",
+            "CMake Error: Could not load cache",
+            "The current CMakeCache.txt directory is different than the directory where it was created",
+            "ninja: error: manifest 'build.ninja' still dirty after 100 tries",
+        ] {
+            assert!(super::stale_build_cache(text), "{text}");
+            let step = next_build_step(
+                &BuildOptions::new(8),
+                text,
+                &RecoveryHistory::default(),
+            )
+            .expect(text);
+            assert_eq!(step.repair, BuildRepair::CleanConfig, "{text}");
+        }
+    }
+
+    #[test]
+    fn recovery_output_keeps_the_first_failure_and_the_log_location() {
+        let dir = std::env::temp_dir().join(format!("ew-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut calls = 0;
+        let said = super::build_with_repairs(
+            &dir,
+            4,
+            false,
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err("CMakeCache.txt is different than the one used previously".to_string())
+                } else {
+                    Err("clang-cl: error: unknown argument '-fno-exceptions'".to_string())
+                }
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(said.contains("CMakeCache.txt is different"), "{said}");
+        assert!(said.contains("unknown argument"), "{said}");
+        assert!(said.contains("tried these automatic repairs"), "{said}");
+        assert!(said.contains("The full build log is in"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pch_and_resource_failures_are_recognised_only_from_evidence() {
+        assert!(super::pch_failure(
+            "[15/489] Building CXX object runtime\\CMakeFiles\\nxrt_gfx.dir\\cmake_pch.cxx.obj"
+        ));
+        assert!(super::pch_failure("fatal error C1853: pch file is from a previous version"));
+        assert!(!super::pch_failure("clang-cl: error: no member named 'x'"));
+
+        assert!(super::out_of_memory("LINK : fatal error LNK1102: out of memory"));
+        assert!(super::out_of_memory("fatal error C1060: compiler is out of heap space"));
+        assert!(!super::out_of_memory("clang-cl: error: unknown argument '-x'"));
+        assert!(super::compiler_crashed("clang frontend command failed with exit code 70"));
+        assert!(super::parallel_instability("Stack dump:"));
+        assert!(!super::parallel_instability("error: use of undeclared identifier 'x'"));
+
+        let pch = super::verify_log_text("fatal error C1853: pch file is from a previous version\n");
+        assert!(pch.contains("without precompiled headers"), "{pch}");
+        let memory = super::verify_log_text("fatal error C1060: compiler is out of heap space\n");
+        assert!(memory.contains("fewer parallel jobs"), "{memory}");
+
+        // A finished build mentions the PCH target but must not be reported as a
+        // PCH failure just because the word appears in it.
+        let finished = super::verify_log_text(
+            "[15/489] Building CXX object runtime\\CMakeFiles\\nxrt_gfx.dir\\cmake_pch.cxx.obj\n[489/489] Linking CXX executable fefw.exe\n",
+        );
+        assert!(finished.contains("no automatic repair"), "{finished}");
+        assert!(!finished.contains("without precompiled headers"), "{finished}");
+    }
+
+    #[test]
+    fn a_missing_log_is_not_given_a_fabricated_reason() {
+        let report = super::verify_log_text("");
+        assert!(report.contains("no error line in this log"), "{report}");
+        assert!(!report.contains("repair:"), "{report}");
+        let text = super::recovery_failure_text(
+            None,
+            "the step printed nothing at all",
+            &super::RecoveryHistory::default(),
+            None,
+        );
+        assert_eq!(text, "the step printed nothing at all");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_forced_short_view_uses_a_junction_and_cleans_it_up() {
+        let dir = std::env::temp_dir().join(format!("ew-forced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker.txt"), "kept").unwrap();
+        let view = super::build_dir_forced(&dir).expect("a forced short view");
+        assert_ne!(view.path, dir);
+        assert_eq!(
+            std::fs::read_to_string(view.path.join("marker.txt")).unwrap(),
+            "kept"
+        );
+        let link = view.link.clone().expect("a forced view uses a junction");
+        drop(view);
+        assert!(!link.exists(), "the junction is removed");
+        assert!(dir.join("marker.txt").is_file(), "the checkout is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A directory junction cannot name a file, so this is a real creation
+        // failure with a readable explanation, not a panic or a silent fallback.
+        let file = std::env::temp_dir().join(format!("ew-forced-file-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let err = super::build_dir_forced(&file).unwrap_err();
+        assert!(err.contains("could not be made"), "{err}");
+        assert!(err.contains("C:\\EmblemWeave"), "{err}");
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

@@ -92,7 +92,11 @@ After every run, `tasklist` showed no `EmblemWeave.exe` child: the job is reaped
 
 ## 6. What changed in the product
 
-- Find Units now calls `scan_helper::scan_units_supervised`; Cancel and the 30 s deadline now **return**, even from a
-  read that does not.
-- The launcher-side scan code, result filtering (`scan_outcome`) and unit list are unchanged.
+- Find Units calls `scan_helper::scan_units_supervised`; Cancel and the deadline return even from a read that does not.
+- **2026-11-30 follow-up:** the scan now starts in `HEAP_RANGE` (the 0x78 guest heap), where the live unit records are,
+  and only scans the remaining guest range when the heap has no records. Defaults are one idle-priority worker,
+  4 MiB reads, a 768 MiB cap and a 20 s deadline. Progress is published every eighth piece, and the UI reports
+  regions, bytes, rejected candidates and elapsed time. This is the change that removes the 30 GB/64 MiB/five-thread
+  load described above; it is covered by the heap-first and candidate tests but has **not** yet been re-measured against
+  a running battle in this checkout. The 0.80 s/6 fps figures above are the earlier implementation's measurements.
 - `Cargo.toml` gains the `Win32_System_JobObjects`, `Win32_System_Kernel` and `Win32_Security` windows-sys features.

@@ -9,17 +9,18 @@ the user's game data, not from a bundled ID table.
 | Area | Fields |
 | --- | --- |
 | Player | Gold, renown, Karma Shards |
-| Unit | Level, experience, max HP, the eight stat gains, current class |
+| Unit | Level, experience, max HP, the eight stat gains, current class, registered class history |
 | Unit equipment | Weapon mastery values, item slots, spell slots |
 | Convoy | Quantity of each existing stack |
 | Supports | Points for each existing support pair in `GameUserData` |
 | Flags | Value of each existing named flag in `GameUserData` |
 
-Class editing changes the current class id only. Learned-class history, class
-skills and weapon compatibility are separate data and are not recomputed. The
-editor says so beside the class picker. Convoy rows are fixed-size list nodes;
-the editor changes quantities but never inserts or removes a row, because that
-would move every pointer after it.
+Class editing changes the current class id. The unit's registered class
+history is a separate fixed-length list; the editor shows each existing entry
+and can swap an id in place, but never inserts or removes one. Class skills and
+weapon compatibility are not recomputed, and the UI says so. Convoy rows are
+fixed-size list nodes; the editor changes quantities but never inserts or
+removes a row, because that would move every pointer after it.
 
 Named flags are the save's `GameUserData` lists. The editor shows every entry
 it can validate (hash, list, byte or wide i32) and edits values in place. A
@@ -69,12 +70,13 @@ therefore reversible too.
 ## Tests
 
 `savefile::tests` covers checksums, frame decoding, names, convoy quantities,
-class-id placement, flag scanning and in-place flag writes, support pair
-hashing, dense support-table scanning and point writes, and malformed-name
-rejection. `savefile::edits` copies a real Auto slot to a temporary folder,
-edits gold, Karma Shards, a mastery, an item, a convoy quantity, an existing
-flag and an existing support row, saves, reopens, rechecks every value and
-rechecks the original via `restore_original`. The support check requires the
+class-id placement, fixed-size class-history parsing and writes, flag scanning
+and in-place flag writes, support pair hashing, dense support-table scanning
+and point writes, and malformed-name rejection. `savefile::edits` copies a real Auto slot to a temporary folder,
+edits gold, Karma Shards, a mastery, an item, an existing class-history entry,
+a convoy quantity, an existing flag and an existing support row, saves,
+reopens, rechecks every value and rechecks the original via
+`restore_original`. The support check requires the
 real 2,628-row table from `Reliance.bin`, changes one row's points to 3200,
 and verifies the pair hash and value after reopening. Those are file-level
 checks. They prove the edited file round-trips through EmblemWeave's reader

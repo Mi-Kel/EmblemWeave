@@ -1,5 +1,31 @@
 # Find Units Diagnostics
 
+## Current implementation (2026-11-30)
+
+Find Units no longer starts by walking the whole guest range. `scan_units`
+first scans `HEAP_RANGE` (`0x78_0000_0000..0x7C_0000_0000`), where the live
+unit records are allocated. If that finds nothing it scans the rest of the
+guest range, then the bounded fallback. Defaults are one idle-priority worker,
+4 MiB reads, a 768 MiB cap and a 20 s deadline. The supervised helper still
+owns the scan so Cancel and the deadline can terminate a blocked
+`ReadProcessMemory`; the in-process fallback is only used when the helper
+cannot start.
+
+`ScanProgress` now carries `regions_examined`, `bytes_examined`,
+`candidates_rejected` and `workers` alongside elapsed time, pieces and units.
+`scan_outcome` discards partial results on cancel, timeout or device loss.
+
+Candidate validation requires the five growth bytes, three zero bytes, max HP,
+a current HP no greater than max HP, a level from 1 to 40, and a running EXP
+total no greater than `(level * 100 + 99)`. This rejects byte runs that the
+older 0x30-byte shape accepted.
+
+**Evidence status:** the heap-first, one-worker and 4 MiB changes compile and
+pass the synthetic scan/cancel/timeout/device-loss tests. They have not been
+re-measured against `fefw.exe` in this session; the measurements below are
+from the earlier 2 GB/8-thread implementation and are kept for comparison, not
+as a claim about the current build.
+
 ## Issue Summary
 
 **Issue #76**: "Find Units Fails and Stutters Audio/Visual"
@@ -62,11 +88,14 @@ fn scan_units_in(mem: &(dyn Memory + Sync), range: (u64, u64)) -> Vec<u64> {
 
 ```rust
 pub struct ScanUnitsConfig {
-    pub timeout_secs: f64,           // Default: 30s
-    pub max_fallback_bytes: u64,     // Default: 2 GB
-    pub thread_priority: &'static str, // "low" → BELOW_NORMAL
-    pub max_threads: usize,          // Default: 8 (was 16)
+    pub timeout_secs: f64,           // current default: 20 s
+    pub max_fallback_bytes: u64,     // current default: 768 MiB
+    pub thread_priority: &'static str, // current default: "idle"
+    pub max_threads: usize,          // current default: 1 (explicit values capped at 2)
 }
+
+// The measurements and table below describe the earlier 2 GB / eight-thread
+// implementation. The current defaults and heap-first range are above.
 
 pub struct ScanCancelToken { ... }
 pub struct ScanProgress { ... }

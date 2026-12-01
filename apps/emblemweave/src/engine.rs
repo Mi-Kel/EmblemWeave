@@ -9059,6 +9059,169 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_recovery_loop_drives_a_fake_build_script_through_path_pch_and_worker_repairs() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!("ew-fake-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let normal = root.join("work").join("build").join("fefw");
+        let short = root.join("short").join("fefw");
+        let nopch = short.join("release-nopch");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::write(normal.join("keep.txt"), b"normal").unwrap();
+        let script = root.join("fake_build.cmd");
+        std::fs::write(
+            &script,
+            r#"@echo off
+setlocal
+set "ATTEMPT=%~1"
+echo attempt %ATTEMPT% >>"%~dp0runs.txt"
+if "%ATTEMPT%"=="1" goto path
+if "%ATTEMPT%"=="2" goto pch
+if "%ATTEMPT%"=="3" goto oom
+if "%ATTEMPT%"=="4" goto oom
+goto success
+:path
+echo [1/2] Building CXX object runtime\CMakeFiles\nxrt_gfx.dir\cmake_pch.cxx.obj
+echo path too long
+exit /b 1
+:pch
+echo [1/2] Building CXX object runtime\CMakeFiles\nxrt_gfx.dir\cmake_pch.cxx.obj
+echo fatal error: precompiled header file is from a different version 1>&2
+exit /b 1
+:oom
+echo clang-cl: fatal error: out of memory 1>&2
+exit /b 1
+:success
+echo built > "%~dp0success.txt"
+exit /b 0
+"#
+                .replace('\n', "\r\n"),
+        )
+        .unwrap();
+
+        let mut active = normal.clone();
+        let mut attempts = 0;
+        let mut picked_short = false;
+        let mut picked_nopch = false;
+        let out = super::build_with_repairs(
+            &mut active,
+            super::BuildLayout::Configurations,
+            8,
+            false,
+            |options, chosen| {
+                attempts += 1;
+                if options.short_path && !picked_short {
+                    std::fs::create_dir_all(&short).unwrap();
+                    super::clear_config_files(&short);
+                    *chosen = short.clone();
+                    picked_short = true;
+                }
+                if !options.pch && !picked_nopch {
+                    std::fs::create_dir_all(&nopch).unwrap();
+                    *chosen = nopch.clone();
+                    picked_nopch = true;
+                }
+                let chosen_path = chosen.clone();
+                std::fs::write(chosen_path.join("CMakeCache.txt"), b"fake cache").unwrap();
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("calls.txt"))
+                    .and_then(|mut file| {
+                        use std::io::Write;
+                        writeln!(
+                            file,
+                            "{}|{}|{}|{}",
+                            attempts,
+                            chosen_path.display(),
+                            options.jobs,
+                            options.pch
+                        )
+                    })
+                    .unwrap();
+                let output = Command::new("cmd")
+                    .current_dir(&root)
+                    .arg("/C")
+                    .arg(&script)
+                    .arg(attempts.to_string())
+                    .output()
+                    .expect("run the fake build script");
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("results.txt"))
+                    .and_then(|mut file| {
+                        use std::io::Write;
+                        writeln!(
+                            file,
+                            "{}|{}|{}",
+                            attempts,
+                            output.status.success(),
+                            text.replace(['\r', '\n'], " ")
+                        )
+                    })
+                    .unwrap();
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(text)
+                }
+            },
+            |_| {},
+        );
+        assert!(out.is_ok(), "the fake build eventually succeeds: {out:?}");
+        assert_eq!(attempts, 5, "path, PCH, two worker reductions, success");
+        assert!(picked_short, "the path failure moved the build to a short folder");
+        assert!(picked_nopch, "the PCH failure moved to the no-PCH folder");
+
+        let runs = std::fs::read_to_string(root.join("runs.txt")).unwrap();
+        assert_eq!(
+            runs.lines().map(str::trim).collect::<Vec<_>>(),
+            ["attempt 1", "attempt 2", "attempt 3", "attempt 4", "attempt 5"]
+        );
+        let results = std::fs::read_to_string(root.join("results.txt")).unwrap();
+        let results: Vec<Vec<&str>> =
+            results.lines().map(|line| line.splitn(3, '|').collect()).collect();
+        assert_eq!(results.len(), 5, "{results:?}");
+        assert_eq!(results[0][1], "false");
+        assert!(results[0][2].contains("path too long"), "{}", results[0][2]);
+        assert_eq!(results[1][1], "false");
+        assert!(results[1][2].contains("cmake_pch"), "{}", results[1][2]);
+        assert_eq!(results[2][1], "false");
+        assert!(results[2][2].contains("out of memory"), "{}", results[2][2]);
+        assert_eq!(results[3][1], "false");
+        assert!(results[3][2].contains("out of memory"), "{}", results[3][2]);
+        assert_eq!(results[4][1], "true");
+        let calls = std::fs::read_to_string(root.join("calls.txt")).unwrap();
+        let calls: Vec<Vec<&str>> = calls.lines().map(|line| line.split('|').collect()).collect();
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls[0][1], normal.display().to_string(), "first run is the normal folder");
+        assert_eq!(calls[0][2], "8");
+        assert_eq!(calls[0][3], "true");
+        assert_eq!(calls[1][1], short.display().to_string(), "second run uses the short folder");
+        assert_eq!(calls[1][2], "8");
+        assert_eq!(calls[1][3], "true");
+        assert_eq!(calls[2][1], nopch.display().to_string(), "third run uses the no-PCH folder");
+        assert_eq!(calls[2][3], "false");
+        assert_eq!(calls[3][1], nopch.display().to_string());
+        assert_eq!(calls[3][2], "4", "the first OOM halves the workers");
+        assert_eq!(calls[3][3], "false");
+        assert_eq!(calls[4][1], nopch.display().to_string());
+        assert_eq!(calls[4][2], "1", "the second OOM goes to one worker");
+        assert_eq!(calls[4][3], "false");
+        assert!(root.join("success.txt").is_file());
+        assert_eq!(std::fs::read_to_string(normal.join("keep.txt")).unwrap(), "normal");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_plain_compiler_error_or_an_empty_log_is_not_retried() {
         use super::{next_build_step, BuildOptions, RecoveryHistory};

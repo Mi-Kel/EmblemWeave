@@ -35,6 +35,10 @@ fn zero_progress(remaining: f64) -> ScanProgress {
         cancelled: false,
         timed_out: false,
         device_lost: false,
+        regions_examined: 0,
+        bytes_examined: 0,
+        candidates_rejected: 0,
+        workers: 0,
     }
 }
 
@@ -367,6 +371,10 @@ mod win {
             "cancelled": p.cancelled,
             "timed_out": p.timed_out,
             "device_lost": p.device_lost,
+            "regions_examined": p.regions_examined,
+            "bytes_examined": p.bytes_examined,
+            "candidates_rejected": p.candidates_rejected,
+            "workers": p.workers,
         })
     }
 
@@ -390,6 +398,10 @@ mod win {
             cancelled: g("cancelled").as_bool().unwrap_or(false),
             timed_out: g("timed_out").as_bool().unwrap_or(false),
             device_lost: g("device_lost").as_bool().unwrap_or(false),
+            regions_examined: g("regions_examined").as_u64().unwrap_or(0) as usize,
+            bytes_examined: g("bytes_examined").as_u64().unwrap_or(0),
+            candidates_rejected: g("candidates_rejected").as_u64().unwrap_or(0) as usize,
+            workers: g("workers").as_u64().unwrap_or(0) as usize,
         })
     }
 

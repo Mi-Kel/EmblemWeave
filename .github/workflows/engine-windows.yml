@@ -23,6 +23,7 @@ on:
       - 'engine/fefw-recomp/recomp/**'
       - 'engine/fefw-recomp/tools/textures/**'
       - '.github/workflows/engine-windows.yml'
+  workflow_call:
   workflow_dispatch:
 
 permissions:

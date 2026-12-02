@@ -113,6 +113,13 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/launcher-tests.yml
 
+  # The launcher tests configure the runtime with NXRT_ASTC2BC7=OFF. Build the
+  # full runtime and link fefw.exe with the transcoder required as well, so a
+  # release cannot carry a package that only passes the launcher test path.
+  engine-gate:
+    needs: prepare
+    uses: ./.github/workflows/engine-windows.yml
+
   linux-translator:
     needs: prepare
     runs-on: ubuntu-latest
@@ -198,7 +205,7 @@ jobs:
           path: dist/linux/*.tar.gz
 
   publish:
-    needs: [prepare, windows, linux-translator, linux-launcher, runtime-gate]
+    needs: [prepare, windows, linux-translator, linux-launcher, runtime-gate, engine-gate]
     runs-on: ubuntu-latest
     outputs:
       dry_run: ${{ needs.prepare.outputs.dry_run }}

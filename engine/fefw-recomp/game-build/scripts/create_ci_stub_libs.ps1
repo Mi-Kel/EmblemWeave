@@ -36,8 +36,16 @@ extern const uint32_t nxmod_rtld_abi = 0;
 }
 '@ | Set-Content -LiteralPath $source -Encoding ascii
 
-$clang = (Get-Command clang-cl.exe -CommandType Application -ErrorAction Stop).Source
-$llvmLib = (Get-Command llvm-lib.exe -CommandType Application -ErrorAction Stop).Source
+# Use the same toolchain build_fefw.ps1 will use. The runner also has clang-cl in Visual Studio and Program Files;
+# asking Get-Command for "clang-cl.exe" without selecting one returns all of them and makes an invalid path.
+$llvmBin = $env:NX_LLVM_BIN
+if (-not $llvmBin) {
+    $llvmBin = Split-Path -Parent (Get-Command clang-cl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
+$clang = Join-Path $llvmBin 'clang-cl.exe'
+$llvmLib = Join-Path $llvmBin 'llvm-lib.exe'
+if (-not (Test-Path -LiteralPath $clang)) { throw "clang-cl.exe not found at $clang" }
+if (-not (Test-Path -LiteralPath $llvmLib)) { throw "llvm-lib.exe not found at $llvmLib" }
 $object = Join-Path $out 'nxmods_ci_stub.obj'
 
 & $clang /nologo /std:c++20 "/I$runtimeInclude" "/I$recompInclude" /c $source "/Fo$object"

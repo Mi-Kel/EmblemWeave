@@ -1770,7 +1770,10 @@ SOME_MISSING:STRING=value-NOTFOUND
         let system_cmake = installed.join("cmake.exe");
         std::fs::write(&system_cmake, b"").unwrap();
 
-        let path = format!("{};{}", carried.display(), installed.display());
+        // The separator is the platform's: `;` on Windows, `:` on Linux. A hard-coded `;` made the Linux CI read one
+        // long folder name and report CMake missing.
+        let path = std::env::join_paths([&carried, &installed]).unwrap();
+        let path = path.to_string_lossy();
         assert_eq!(find_in_path("cmake", &path), Some(system_cmake.clone()));
 
         let mut tc = Toolchain::default();

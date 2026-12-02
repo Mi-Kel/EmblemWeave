@@ -187,10 +187,11 @@ class BehaviourInfo {
     }
 
     // Append a new ErrorInfo to the error array. Entries past MaxErrorInfos are dropped.
-    // NOTE: the C# Debug.Assert here checks `ErrorCode == Success`, which looks inverted (callers only append non-success codes).
-    // It is kept literally; NXAUDREN_ASSERT compiles to nothing in Release builds.
+    // The C# Debug.Assert here checks `ErrorCode == Success`, which no caller can satisfy: every AppendError call site only
+    // appends a code that is not Success. The port asserts the intended invariant instead, so a debug build does not abort on
+    // a valid error report.
     void AppendError(BehaviourParameter::ErrorInfo& errorInfo) {
-        NXAUDREN_ASSERT(errorInfo.error_code == ResultCode::Success);
+        NXAUDREN_ASSERT(errorInfo.error_code != ResultCode::Success);
 
         if (_errorIndex <= static_cast<uint32_t>(Constants::MaxErrorInfos) - 1) {
             _errorInfos[_errorIndex++] = errorInfo;

@@ -85,7 +85,7 @@ struct State {
     uint64_t base = 0x7100000000ull;
     bool fps60 = false;
     bool fps120 = false;
-    uint32_t hook = 0, movie_select = 0, movie_count = 0, step_hook = 0, cursor_x = 0, cursor_y = 0;
+    uint32_t hook = 0, movie_select = 0, movie_count = 0, step_hook = 0, cursor_x = 0, cursor_y = 0, sort_hook = 0;
     std::atomic<uint64_t> cursor_fixes{0};
     std::atomic<uint64_t> cursor_ratio_milli{0};   // sum of used / game step, x1000, since the last clock log line
     bool smooth = false;
@@ -309,6 +309,7 @@ void play_install(uint64_t base, play::GameHost*, const play::Settings& settings
     int (*volatile write_profile)(void) = &__llvm_profile_write_file;
     if (write_profile != &nxrt_no_profile_write) tt::set_exit_handler(&exit_writing_profile);
     s.base = base;
+    s.sort_hook = sort_install(base);   // fefw_sort.cpp: f_710124f480's insert-after tail guard (#143)
     res_install(base);
     detail_install();   // before the game's file system is set up: the graphics settings files are edited as the RomFS is laid out
     crowd_install(base, settings.display.npc_distance);
@@ -377,7 +378,7 @@ void set_clock_log(int period_s) {
 void play_remove() {
     State& s = st();
     wide_remove();
-    for (uint32_t* h : {&s.hook, &s.movie_select, &s.movie_count, &s.step_hook, &s.cursor_x, &s.cursor_y}) {
+    for (uint32_t* h : {&s.hook, &s.movie_select, &s.movie_count, &s.step_hook, &s.cursor_x, &s.cursor_y, &s.sort_hook}) {
         if (*h) hook_remove(*h);
         *h = 0;
     }

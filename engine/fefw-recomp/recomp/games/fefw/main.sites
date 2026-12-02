@@ -20,6 +20,11 @@ inline 0x710180ef44
 # (`fdiv s0, s1, s0`) and the hook may replace it with the frame's real step
 inline 0x71007358b8
 inline 0x7100735934
+# unit reorder (runtime games/fefw/fefw_sort.cpp, issue #143): f_710124f480's insert-after path. The site is the tail check
+# (`cmp x16, x15`) before `ldr x13, [x15, #0x1b0]` and the store through it at 0x124f60c. A self-referencing record (its `next` key
+# resolves to its own object), including one for the list's tail, leaves the predecessor with no next; the hook points x15 at the
+# head's last node so the existing append path at 0x124f614 runs and the null is never stored through at 0x1a8.
+inline 0x710124f5f8
 # ultrawide (runtime games/fefw/fefw_wide.cpp, [fefw] ultrawide). The camera, UI, scissor, marker, 2D-effect and movie sites follow Kompas9's
 # MIT-licensed 3440x1440 IPS for this build (github.com/Kompas9/Switch-Game-Patches, games/Fire-Emblem-Fortunes-Weave); the picture / window
 # and off-screen indicator sites are this port's. The runtime computes every value from the output's aspect.

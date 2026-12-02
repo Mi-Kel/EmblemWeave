@@ -13,6 +13,8 @@
 
 #include "nxrt/game.h"
 
+struct Ctx;
+
 void nxrt_register_game_fefw();
 void nxrt_register_game_fefw_core();
 void nxrt_register_game_fefw_data();
@@ -129,4 +131,8 @@ MouseInfo mouse_info();
 void prompts_install(play::GameHost* host);
 void prompts_remove();
 void prompts_frame();      // main thread, once per frame (GamePlay::frame)
+// fefw_sort.cpp: issue #143, f_710124f480's insert-after path. sort_tail_guard is the inline hook at 0x124f5f8 (the tests call it
+// directly); sort_install registers it and returns the hook id (0 when it could not register).
+void sort_tail_guard(::Ctx* c, uint64_t addr, void* user);
+uint32_t sort_install(uint64_t base);
 }  // namespace nxrt::games::fefw

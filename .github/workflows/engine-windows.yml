@@ -46,19 +46,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llvm23
-          key: llvm-23.1.5-win64-v3
+          key: llvm-23.1.5-win64-v4
 
       - name: Install pinned LLVM 23.1.5
         shell: pwsh
         run: |
-          $expected = '62fdada7f6fa2b73856486dfbbdba3d2c1882991621615bcb55c60207611c6d4'
-          $archive = Join-Path $env:RUNNER_TEMP 'llvm23.tar.xz'
+          $expected = 'b2be33385ddc86e83511417a060de927ae8b09d1f3017cc3cdce5c73cd5029d7'
+          $archive = Join-Path $env:RUNNER_TEMP 'llvm23.tar.zst'
+          $tarFile = Join-Path $env:RUNNER_TEMP 'llvm23.tar'
           $dest = Join-Path $env:RUNNER_TEMP 'llvm23'
           $bin = Join-Path $dest 'clang+llvm-23.1.5-x86_64-pc-windows-msvc\bin'
           $marker = Join-Path $dest '.llvm-23.1.5-complete'
 
           if (-not (Test-Path $marker) -or -not (Test-Path (Join-Path $bin 'clang-cl.exe'))) {
-            $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/clang%2Bllvm-23.1.5-x86_64-pc-windows-msvc.tar.xz'
+            $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/clang%2Bllvm-23.1.5-x86_64-pc-windows-msvc.tar.zst'
             & "$env:SystemRoot\System32\curl.exe" -L --fail --retry 3 --retry-delay 5 -o $archive $url
             if ($LASTEXITCODE -ne 0) { throw "downloading LLVM failed ($LASTEXITCODE)" }
 
@@ -67,13 +68,18 @@ jobs:
               throw "LLVM archive hash mismatch: expected $expected, got $actual"
             }
 
-            # Windows' tar on the 2022 image cannot decompress zstd, but it handles xz natively; the xz archive avoids
-            # depending on an external zstd decoder. The completion marker keeps a partial cache from being reused.
+            # Windows' tar on the 2022 image cannot decompress zstd (and its xz path is extremely slow here).
+            # 7-Zip on the image decodes zstd; unpack the tar.zst to a tar and then unpack that.
+            $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+            if (-not (Test-Path $sevenZip)) { throw "7-Zip not found at $sevenZip; it is needed to unpack LLVM" }
             if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+            if (Test-Path $tarFile) { Remove-Item -LiteralPath $tarFile -Force }
             New-Item -ItemType Directory -Force -Path $dest | Out-Null
-            & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $dest
-            if ($LASTEXITCODE -ne 0) { throw "unpacking LLVM failed ($LASTEXITCODE)" }
-            Remove-Item -LiteralPath $archive -Force
+            & $sevenZip x $archive "-o$env:RUNNER_TEMP" -y
+            if ($LASTEXITCODE -ne 0) { throw "unpacking the LLVM zstd archive failed ($LASTEXITCODE)" }
+            & $sevenZip x $tarFile "-o$dest" -y
+            if ($LASTEXITCODE -ne 0) { throw "unpacking the LLVM tar archive failed ($LASTEXITCODE)" }
+            Remove-Item -LiteralPath $archive, $tarFile -Force
             Set-Content -LiteralPath $marker -Value 'LLVM 23.1.5 extracted from the pinned archive' -Encoding ascii
           }
 

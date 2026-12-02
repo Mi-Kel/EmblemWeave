@@ -5,9 +5,6 @@
 //   * modapi file edits (src/services/mods_dll.cpp): loading code mods means LoadLibrary on an exefs/*.dll and a guest-table ABI.
 //     On Linux no mod is loaded, so no edit is registered: file_edit_wanted answers false and file_edit_run false, which lets the
 //     RomFS image build without the per-file lookup.
-//   * the screenshot app (src/services/album.cpp): it decodes the guest's JPEG into a Windows bitmap and writes it through the
-//     Windows album folder. There is no POSIX album path, so make_screenshot_app returns null and the service is simply not
-//     installed (the game's screenshot call then reports "not available").
 //   * the audio sink (src/services/audio_xaudio2.cpp): XAudio2 is Windows-only. make_xaudio2_sink returns null and
 //     default_output_id returns "", so the audio service reports no output device instead of opening one.
 //
@@ -24,8 +21,6 @@
 #include "services_internal.h"
 
 namespace nxrt::services {
-
-std::shared_ptr<ipc::Service> make_screenshot_app() { return nullptr; }
 
 namespace modapi {
 

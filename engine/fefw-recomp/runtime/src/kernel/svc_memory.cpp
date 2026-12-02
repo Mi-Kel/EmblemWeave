@@ -98,7 +98,13 @@ bool in_map_region(uint64_t addr, uint64_t size) {
     return within(addr, size, kMapRegionBase, mem::kMainBase - kMapRegionBase) || within(addr, size, mem::kAliasBase, mem::kAliasSize);
 }
 
-std::map<uint64_t, uint64_t> g_reserve_base;   // window address -> base of its host reservation (differs when addr is not 64 KiB aligned)
+// The host reservation behind a window: its base (differs when addr is not 64 KiB aligned) and its whole length. POSIX
+// release_fixed needs both, unlike VirtualFree, which releases a reservation from its base address alone.
+struct AliasReservation {
+    uint64_t base;
+    uint64_t size;
+};
+std::map<uint64_t, AliasReservation> g_reserve_base;   // window address -> its host reservation
 
 // ---- gauges (include/nxrt/gauge.h): every callback takes g_mu, the lock of the state it reads ----
 // Removes its gauge when the file's statics are torn down (declared after the containers above, so it goes first).
@@ -148,20 +154,23 @@ bool alias_alloc(uint64_t addr, uint64_t size) {
         platform::release_fixed(p, static_cast<size_t>(end - base));
         return false;
     }
-    g_reserve_base[addr] = base;
+    g_reserve_base[addr] = AliasReservation{base, end - base};
     return true;
 }
 
 // Releases a window made by alias_alloc (its base address, whole allocation).
 void alias_free(uint64_t addr) {
-    uint64_t base = addr;
+    uint64_t base = addr, size = 0;
     auto it = g_reserve_base.find(addr);
     if (it != g_reserve_base.end()) {
-        base = it->second;
+        base = it->second.base;
+        size = it->second.size;
         g_reserve_base.erase(it);
     }
-    if (!platform::release_fixed(reinterpret_cast<void*>(base), 0)) {
-        NXLOG_E(kTag, "release_fixed(%llx) failed", U(base));
+    // munmap, unlike VirtualFree, needs the length the reservation was made with: a zero size fails with EINVAL and leaves the
+    // range mapped, so the next MapSharedMemory/MapTransferMemory at that address would be refused.
+    if (!platform::release_fixed(reinterpret_cast<void*>(base), static_cast<size_t>(size))) {
+        NXLOG_E(kTag, "release_fixed(%llx, %llx) failed", U(base), U(size));
     }
 }
 

@@ -298,7 +298,9 @@ uint32_t g_dirty = kAllDirty;
 const ProgLayout* g_sets_pl = nullptr;
 VkCommandBuffer g_sets_cb = VK_NULL_HANDLE;
 // [nvn] ubo_only_rebind (default true): a draw whose only binding change since the last draw is a uniform buffer pushes set 0 again and
-// keeps the texture and storage sets it has bound, instead of resolving every texture and building every set again. In the Dagsion
+// keeps the texture and storage sets it has bound, instead of resolving every texture and building every set again. It only qualifies when
+// set 0 is pushable and no descriptor outside set 0 reads the uniform banks (HandleInUniform, UniformBlock, UniformAsStorage or
+// PushConstants) or has an unclassified NvnSource: either can change with the uniform buffers and takes the full path. In the Dagsion
 // crowd about 600 of 3,200 draws a frame take it (most of the others change program); the plaza replay went from 4.16 to 3.99 us a draw.
 bool ubo_only_rebind_on() {
     static const bool on = nxrt::config_get_bool("nvn", "ubo_only_rebind", true);
@@ -538,6 +540,7 @@ struct RStats {
     uint64_t draws = 0, draws_desc = 0, draws_ubo = 0, draws_pipe = 0, sets = 0, set_hits = 0, set_writes = 0, res_tex = 0, res_img = 0, res_memo = 0;
     uint64_t binds = 0, binds_same = 0, layouts = 0, keys = 0, dispatches = 0;
     uint64_t miss_first = 0, miss_uboofs = 0, miss_ubo = 0, miss_tex = 0, miss_other = 0;   // set cache misses by what differs from the last set of that layout
+    uint64_t handle_word_updates = 0, handle_word_rebinds = 0;   // uniform writes (update/clear/copy) / same-range rebinds that covered a HandleInUniform word
     uint64_t out_fast = 0, out_full_all = 0, out_full_gen = 0, out_full_unmemo = 0, out_prog = 0, out_prog_marked = 0;   // out_draw_bindings passes
 };
 RStats g_rs;
@@ -601,7 +604,8 @@ void rs_report() {
             "sets %.2f (alloc+update %.2f) vb %.2f call %.2f out %.2f | sets/frame %.0f (%.1f%% cached, %.0f writes) | resolves/frame tex %.0f img %.0f (memo %.0f) | "
             "binds/frame %.0f (%.1f%% same) | set misses/frame: new layout or submission %.0f, only uniform offsets %.0f, only uniform buffers %.0f, "
             "textures %.0f, other %.0f | pool looks/frame %.1f, full scans/frame %.2f | rt_check %llu checked, %llu mismatches | uniform-only rebinds/frame %.0f | "
-            "lean %d: set 0 pushes/frame full %.0f, changed only %.0f, none %.0f (%.0f writes)",
+            "lean %d: set 0 pushes/frame full %.0f, changed only %.0f, none %.0f (%.0f writes) | "
+            "handle-in-uniform hits/frame: update %.0f, rebind %.0f",
             frames, fms(kRsAll), setup, fms(kRsCall), fms(kRsOut), fms(kRsDispatch),
             fms(kRsAll) - setup - fms(kRsCall) - fms(kRsOut) - fms(kRsDispatch), s.draws * pf, s.draws_desc * pf, s.draws_pipe * pf, s.layouts * pf,
             s.keys * pf, s.dispatches * pf, dus(kRsHead), dus(kRsPrep), dus(kRsFb), dus(kRsPass), dus(kRsPipe), dus(kRsDyn), dus(kRsSets), dus(kRsAlloc), dus(kRsVb),
@@ -611,7 +615,7 @@ void rs_report() {
             s.miss_ubo * pf, s.miss_tex * pf, s.miss_other * pf, static_cast<double>(looks - last_looks) * pf, static_cast<double>(scans - last_scans) * pf,
             static_cast<unsigned long long>(g_chk_n), static_cast<unsigned long long>(g_chk_bad), s.draws_ubo * pf, g_lean ? 1 : 0,
             static_cast<double>(g_lean_push_full) * pf, static_cast<double>(g_lean_push_delta) * pf, static_cast<double>(g_lean_push_none) * pf,
-            static_cast<double>(g_lean_push_writes) * pf);
+            static_cast<double>(g_lean_push_writes) * pf, static_cast<double>(s.handle_word_updates) * pf, static_cast<double>(s.handle_word_rebinds) * pf);
     g_lean_push_full = g_lean_push_delta = g_lean_push_none = g_lean_push_writes = 0;
     NXLOG_I("nvn.rstats", "out_prog_dirty %d: out passes/frame: fast %.0f, full %.0f (program bind or reset %.0f, generation %.0f, unmemoised %.0f) | program binds/frame %.0f, "
             "slots marked by them %.0f",
@@ -1204,7 +1208,8 @@ float ufs_scale_for(const BindingDesc& d, int idx) {
 }
 
 uint32_t read_handle_word(int stage, int bank, int word) {
-    // a texture handle the game wrote into uniform block (bank - 3)
+    // a texture handle the game wrote into uniform block (bank - 3). Read live guest memory: an UpdateUniformBuffer writes the handle
+    // words it covers through here; other GPU writes and rebinds invalidate the descriptor only. No per-submission shadow.
     const int ub = bank - 3;
     if (ub < 0 || ub >= 16) return 0;
     const GState::Bind& b = S.ubo[stage][ub];
@@ -1212,6 +1217,107 @@ uint32_t read_handle_word(int stage, int bank, int word) {
     uint32_t v = 0;
     std::memcpy(&v, host_ptr(b.addr) + static_cast<size_t>(word) * 4, 4);
     return v;
+}
+
+struct HandleWordHit { int stage = -1, bank = -1, word = -1; };
+enum HandleWordWrite { kHandleWordUpdate, kHandleWordRebind, kHandleWordClear, kHandleWordCopy };
+
+// True when [addr, addr + size) covers a texture/image handle word a bound stage's shader reads out of a uniform block (HandleInUniform).
+bool write_touches_handle_word(uint64_t addr, uint64_t size, HandleWordHit* hit = nullptr) {
+    for (int st = 0; st < 6; ++st) {
+        const ShaderInfo* s = S.stage[st];
+        if (!s) continue;
+        for (const DescriptorBinding& b : s->refl.bindings) {
+            const int ub = b.nvn.bank - 3;
+            if (!b.used || b.nvn.source != NvnSource::HandleInUniform || b.nvn.word < 0 || ub < 0 || ub >= 16) continue;
+            const GState::Bind& block = S.ubo[st][ub];
+            if (!block.addr || static_cast<uint64_t>(b.nvn.word) * 4 + 4 > block.size) continue;
+            const uint64_t w = block.addr + static_cast<uint64_t>(b.nvn.word) * 4;
+            if (addr < w + 4 && w < addr + size) {
+                if (hit) *hit = {st, b.nvn.bank, b.nvn.word};
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// True when the bound shader of `stage` reads a handle out of uniform block `slot` and [addr, addr + size) covers that word:
+// re-binding the same range may carry new contents there, which the set holds from when it was built.
+bool uniform_slot_covers_handle(int stage, int slot, uint64_t addr, uint64_t size, int* handle_word = nullptr) {
+    const ShaderInfo* s = stage >= 0 && stage < 6 ? S.stage[stage] : nullptr;
+    if (!s || slot < 0 || slot >= 16) return false;
+    const GState::Bind& block = S.ubo[stage][slot];
+    if (!block.addr) return false;
+    for (const DescriptorBinding& b : s->refl.bindings) {
+        if (!b.used || b.nvn.source != NvnSource::HandleInUniform || b.nvn.word < 0 || b.nvn.bank - 3 != slot) continue;
+        if (static_cast<uint64_t>(b.nvn.word) * 4 + 4 > block.size) continue;
+        const uint64_t w = block.addr + static_cast<uint64_t>(b.nvn.word) * 4;
+        if (addr < w + 4 && w < addr + size) {
+            if (handle_word) *handle_word = b.nvn.word;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char* handle_word_write_name(HandleWordWrite kind) {
+    switch (kind) {
+        case kHandleWordUpdate: return "UpdateUniformBuffer";
+        case kHandleWordRebind: return "same-address uniform rebind";
+        case kHandleWordClear: return "ClearBuffer";
+        case kHandleWordCopy: return "CopyBufferToBuffer";
+    }
+    return "GPU buffer write";
+}
+
+// One-shot evidence that a HandleInUniform path was reached, plus per-window counters for the replay_stats line.
+void note_handle_word_hit(HandleWordWrite kind, int stage, int bank, int word, uint64_t addr, uint64_t size) {
+    if (kind == kHandleWordRebind) ++g_rs.handle_word_rebinds;
+    else ++g_rs.handle_word_updates;   // every GPU write, not only UpdateUniformBuffer
+    static bool told[4] = {};
+    bool& told_this = told[static_cast<int>(kind)];
+    if (told_this) return;
+    told_this = true;
+    NXLOG_I(kTag, "%s covers a HandleInUniform word (stage %d, bank %d, word %d) in [0x%llx, +%llu): the next draw rebuilds its sets",
+            handle_word_write_name(kind), stage, bank, word,
+            static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
+}
+
+// A GPU write can replace a texture handle in a bound uniform block without going through UpdateUniformBuffer.
+// Force the next set build for the same word the update path watches; the rebuild reads live guest memory.
+bool invalidate_handle_words(uint64_t addr, uint64_t size, HandleWordWrite kind) {
+    HandleWordHit hit;
+    if (!write_touches_handle_word(addr, size, &hit)) return false;
+    note_handle_word_hit(kind, hit.stage, hit.bank, hit.word, addr, size);
+    g_dirty |= kDesc;
+    return true;
+}
+
+// UpdateUniformBuffer writes the GPU copy, not guest memory. Copy the bytes of that update which cover HandleInUniform words into the
+// guest word, and only those: read_handle_word then sees the same handle the block holds, while unrelated CPU-written bytes are untouched.
+// The bytes were captured when the command was recorded; UpdateUniformBuffer is a GPU-ordered write, so this handle is what the block
+// holds for later draws. A CPU write after recording is not ordered against it and needs the game's own synchronization.
+bool write_handle_words_through(uint64_t addr, uint64_t size, const uint8_t* data) {
+    if (!data) return false;
+    bool any = false;
+    for (int st = 0; st < 6; ++st) {
+        const ShaderInfo* s = S.stage[st];
+        if (!s) continue;
+        for (const DescriptorBinding& b : s->refl.bindings) {
+            const int ub = b.nvn.bank - 3;
+            if (!b.used || b.nvn.source != NvnSource::HandleInUniform || b.nvn.word < 0 || ub < 0 || ub >= 16) continue;
+            const GState::Bind& block = S.ubo[st][ub];
+            if (!block.addr || static_cast<uint64_t>(b.nvn.word) * 4 + 4 > block.size) continue;
+            const uint64_t w = block.addr + static_cast<uint64_t>(b.nvn.word) * 4;
+            if (addr >= w + 4 || w >= addr + size) continue;
+            const uint64_t lo = std::max(addr, w), hi = std::min(addr + size, w + 4);
+            nxrt::mem::ww::before_os_write(host_ptr(lo), hi - lo);
+            std::memcpy(host_ptr(lo), data + (lo - addr), static_cast<size_t>(hi - lo));
+            any = true;
+        }
+    }
+    return any;
 }
 
 // [nvn] resolve_memo (default on): within one draw or dispatch each texture and image binding is resolved once. samples_depth_target,
@@ -3812,7 +3918,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (pl->has_set[kPoolSet] && pool_state_moved(S.tpool.get(), S.spool.get())) g_dirty |= kDesc;   // registrations or layout moves since
     // Only uniform buffers changed: set 0 is pushed again below and the sets this program bound in this command buffer stay (the textures
     // and storage buffers they hold are what the draw would resolve again). Anything else since then (a bind, a new pass or command
-    // buffer, another program, a feedback loop) takes the full path.
+    // buffer, another program, a feedback loop) takes the full path. So does a program whose outside-set-0 descriptor reads the uniform banks
+    // or has an unclassified NvnSource: pl->ubo_only is false for it.
     bool ubo_fast = false;
     if (g_dirty & kDescUbo) {
         ubo_fast = !(g_dirty & kDesc) && pl->ubo_only && pl == g_sets_pl && F->cb == g_sets_cb && !g_fb_seen && ubo_only_rebind_on();
@@ -5349,7 +5456,7 @@ bool wm_keeps_open(Op op) {
 }
 
 // `batch`: an UpdateUniformBuffer (see batch_ubo_updates); the other writes (counters, events) are followed by more commands of their op.
-void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, bool batch = false) {
+bool do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, bool batch = false) {
     // a GPU-ordered write of up to 64 KiB into pool memory (UpdateUniformBuffer, counters, events)
     batch = batch && wm_batch_on();
     const uint64_t before = memory_barrier_count(F->cb);
@@ -5368,7 +5475,7 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, bool ba
     BufRef b = resolve_buffer(gpu_addr, size);
     if (!b.ok) {
         if (g_wm_open) g_wm_mark = memory_barrier_count(F->cb);
-        return;
+        return false;
     }
     gpu_wrote(gpu_addr, size, kWriteUpdate);
     vkCmdUpdateBuffer(F->cb, b.buffer, b.offset, size, data);
@@ -5384,6 +5491,7 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, bool ba
         g_wm_ranges.clear();
     }
     gstamp("write memory");
+    return true;
 }
 
 // ---- the interpreter ----------------------------------------------------------------------------------------------------------
@@ -5617,6 +5725,13 @@ void run_list(const CmdList& list, int depth) {
                             S.ubo_mask[p.stage] = (S.ubo_mask[p.stage] & ~bit) | (rg[i].address ? bit : 0u);
                             if (gfx) out_slot_changed(base + static_cast<int>(k));
                             changed = true;
+                        } else {
+                            int word = -1;
+                            if (uniform_slot_covers_handle(static_cast<int>(p.stage), static_cast<int>(k), rg[i].address, rg[i].size, &word)) {
+                                // Same range, possibly new contents: the set holds the handle word resolved when it was built.
+                                note_handle_word_hit(kHandleWordRebind, static_cast<int>(p.stage), static_cast<int>(k) + 3, word, rg[i].address, rg[i].size);
+                                g_dirty |= kDesc;
+                            }
                         }
                     }
                     if (changed) g_dirty |= kDescUbo; else ++g_rs.binds_same;
@@ -5889,8 +6004,12 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_ClearBuffer>();
                 end_pass();
                 BufRef b = resolve_buffer(p.address, p.size);
-                if (b.ok) vkCmdFillBuffer(F->cb, b.buffer, b.offset, p.size & ~3ull, p.value);
-                if (b.ok) gpu_wrote(p.address, p.size, kWriteFill);
+                if (b.ok) {
+                    // A fill can overwrite a HandleInUniform word; UpdateUniformBuffer is not the only writer of a uniform block.
+                    invalidate_handle_words(p.address, p.size, kHandleWordClear);
+                    vkCmdFillBuffer(F->cb, b.buffer, b.offset, p.size & ~3ull, p.value);
+                    gpu_wrote(p.address, p.size, kWriteFill);
+                }
                 memory_barrier(F->cb);
                 counters().clears.fetch_add(1);
                 gstamp("fill buffer");
@@ -5901,6 +6020,8 @@ void run_list(const CmdList& list, int depth) {
                 end_pass();
                 BufRef s = held_or_pool(p.src, p.size, kOutBufferRead, true), d = resolve_buffer(p.dst, p.size);
                 if (s.ok && d.ok) {
+                    // Same for a copy's destination: it bypasses UpdateUniformBuffer.
+                    invalidate_handle_words(p.dst, p.size, kHandleWordCopy);
                     VkBufferCopy c = {s.offset, d.offset, p.size};
                     vkCmdCopyBuffer(F->cb, s.buffer, d.buffer, 1, &c);
                     gpu_wrote(p.dst, p.size, kWriteCopy);
@@ -5918,7 +6039,14 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_UpdateUniformBuffer>();
                 const uint8_t* data = r.blob<P_UpdateUniformBuffer>();
                 const uint32_t n = static_cast<uint32_t>(p.size & ~3ull);
-                if (n) do_write_memory(p.address + static_cast<uint64_t>(p.offset), data, n, true);
+                if (n) {
+                    const uint64_t addr = p.address + static_cast<uint64_t>(p.offset);
+                    // The GPU update is invisible through host_ptr. Copy its handle words through to guest memory after the GPU write
+                    // so later submissions resolve the new handle: no one-submission shadow and no stale handle.
+                    if (do_write_memory(addr, data, n, true) && invalidate_handle_words(addr, n, kHandleWordUpdate)) {
+                        write_handle_words_through(addr, n, data);
+                    }
+                }
                 break;
             }
             case Op::PushConstants: {
@@ -6563,6 +6691,17 @@ struct ReplayGauges {
 };
 ReplayGauges g_replay_gauges;
 }  // namespace
+
+// Test/diagnostic probe: the handle-word counters and whether the last handle-word write invalidated descriptors. Render thread only
+// (tests call it through run_on_render_thread). reset() clears only the counters and kDesc, so the next recorded UpdateUniformBuffer's
+// contribution is visible on its own.
+HandleWordProbe handle_word_probe() {
+    return {g_rs.handle_word_updates, g_rs.handle_word_rebinds, (g_dirty & kDesc) != 0};
+}
+void handle_word_probe_reset() {
+    g_rs.handle_word_updates = g_rs.handle_word_rebinds = 0;
+    g_dirty &= ~static_cast<uint32_t>(kDesc);
+}
 
 // Public wrapper for build_set (callable from other translation units like nvn_render_prep.cpp)
 // The internal implementation is in the anonymous namespace above; this wrapper provides external linkage.

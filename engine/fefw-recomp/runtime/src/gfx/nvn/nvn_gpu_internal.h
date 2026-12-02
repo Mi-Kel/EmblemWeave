@@ -62,6 +62,14 @@ void run_on_render_thread(const std::function<void()>& fn);
 // Test and one-shot hook: runs fn(Frame&) on the render thread with a fresh command buffer, submits it and waits for the GPU.
 // Returns the serial of the submission.
 uint64_t run_frame_sync(const std::function<void(struct Frame&)>& fn);
+// Test/diagnostic hook (render thread only): HandleInUniform write/rebind counters, and whether kDesc is dirty. reset() clears the
+// counters and kDesc before one recorded command is submitted.
+struct HandleWordProbe {
+    uint64_t updates = 0, rebinds = 0;
+    bool desc_dirty = false;
+};
+HandleWordProbe handle_word_probe();
+void handle_word_probe_reset();
 // Brings the Vulkan layer up on a device without touching the NVN entry points (tests of nvn_gpu_*.cpp).
 bool init_for_test(gfx::Device& dev, gfx::Renderer* renderer = nullptr);
 void shutdown_for_test();

@@ -132,6 +132,11 @@ Block& pool_fs_block() {
                                                        "texTextureCube[c0:1073741824x65536]=s2b642");
     return b;
 }
+// A single sampled image whose handle is c[3] word 0 (HandleInUniform), in the uniform block bound at fragment slot 0.
+Block& handle_uniform_fs_block() {
+    static Block b = make_block(7, 1, spv(kSpvHandleInUniformFs), "cb3=s0b22 texTexture2D[c3:0]=s2b640");
+    return b;
+}
 // storage buffer 0 after the 0x10-byte header and 28 push words: byte 0x80, word 0x20
 Block& push_cs_block() {
     static Block b = make_block(4, 5, spv(kSpvPushCs), "cb0=s0b1 sb[c0+0x20]=s1b0", 28, 1);
@@ -158,7 +163,8 @@ bool cache_ready() {
     fs::remove_all(dir.parent_path(), ec);
     fs::create_directories(dir, ec);
     std::string tsv = "hash\tstage\tstatus\tresources\n";
-    for (Block* b : {&vs_block(), &push_fs_block(), &pool_fs_block(), &push_cs_block(), &imgtex_cs_block(), &storeimg_cs_block()}) {
+    for (Block* b : {&vs_block(), &push_fs_block(), &pool_fs_block(), &handle_uniform_fs_block(), &push_cs_block(), &imgtex_cs_block(),
+                     &storeimg_cs_block()}) {
         const std::string h = shader_hash(b->code.data(), static_cast<uint32_t>(b->code.size()));
         std::ofstream(dir / (h + ".spv"), std::ios::binary).write(reinterpret_cast<const char*>(b->spirv.data()), static_cast<std::streamsize>(b->spirv.size() * 4));
         tsv += h + "\t-\tok\t" + b->resources + "\n";
@@ -826,4 +832,78 @@ NXTEST(float16_scene_promotes_at_the_first_store) {
     const std::string cmd = std::string("\"\"") + exe + "\" --child float16_scene_store_child\"";
     const int rc = std::system(cmd.c_str());
     CHECK_MSG(rc == 0, "child returned " + std::to_string(rc));
+}
+
+// The test shader's sampled image is a HandleInUniform binding: the runtime resolves its handle from c[3] word 0.
+NXTEST(handle_in_uniform_is_a_uniform_word) {
+    const Block& blk = handle_uniform_fs_block();
+    ShaderInfo info;
+    std::string err;
+    REQUIRE_WHY(make_shader_info(blk.code.data(), blk.control.data(), blk.spirv, &blk.resources, info, &err), err.c_str());
+    const DescriptorBinding* t = by_name(info.refl, "fp_t_cb3_0");
+    const DescriptorBinding* c = by_name(info.refl, "fp_c3");
+    REQUIRE(t && c);
+    CHECK_EQ(static_cast<int>(t->nvn.source), static_cast<int>(NvnSource::HandleInUniform));
+    CHECK_EQ(t->nvn.bank, 3);
+    CHECK_EQ(t->nvn.word, 0);
+    CHECK_EQ(static_cast<int>(c->nvn.source), static_cast<int>(NvnSource::UniformBlock));
+    CHECK(tokens(describe_like_harness(info.refl)) == tokens(blk.resources));
+}
+
+// UpdateUniformBuffer writes the HandleInUniform word through to guest memory and invalidates descriptors: the update counter and
+// kDesc prove the trigger, and the next draw samples the new texture. (The Dagsion route only exercises same-address rebinds.)
+NXTEST(update_uniform_handle_word_counts_and_rebuilds) {
+    REQUIRE(cache_ready());
+    App app;
+    App::Opts o;
+    o.width = kW;
+    o.height = kH;
+    REQUIRE_WHY(app.init(o), app.error.c_str());
+    App::ShaderBlob vs = blob(vs_block(), "vertex"), fs = blob(handle_uniform_fs_block(), "fragment");
+    auto prog = app.make_program({&vs, &fs});
+    REQUIRE(prog != nullptr);
+    auto red = app.make_texture_2d(NVN_FORMAT_RGBA8, 4, 4, 0, 1, false);
+    auto green = app.make_texture_2d(NVN_FORMAT_RGBA8, 4, 4, 0, 1, false);
+    REQUIRE(red && green);
+    fill(*red, 255, 0, 0);
+    fill(*green, 0, 255, 0);
+    auto& api = app.api;
+    api.nvnTexturePoolRegisterTexture(app.tex_pool.get(), 5, red->obj.get(), nullptr);
+    api.nvnTexturePoolRegisterTexture(app.tex_pool.get(), 9, green->obj.get(), nullptr);
+    const int smp = app.make_nearest_sampler();
+    const App::Buf ub = app.make_buffer(256);
+    std::memset(ub.ptr, 0, 256);
+    uint32_t* word = reinterpret_cast<uint32_t*>(ub.ptr);
+    word[0] = static_cast<uint32_t>(app.texture_handle(5, smp));
+    auto rt = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH, 0, 1, false);
+    REQUIRE(rt != nullptr);
+    const App::Buf out = app.make_buffer(static_cast<size_t>(kW) * kH * 4);
+    auto draw = [&]() {
+        return render(app, prog.get(), *rt, out, [&](NVNcommandBuffer* c) {
+            api.nvnCommandBufferSetTexturePool(c, app.tex_pool.get());
+            api.nvnCommandBufferSetSamplerPool(c, app.smp_pool.get());
+            api.nvnCommandBufferBindUniformBuffer(c, NVN_SHADER_STAGE_FRAGMENT, 0, ub.address, 256);
+        });
+    };
+    CHECK(all_pixels(draw(), 255, 0, 0, 255, 1, "initial handle: red"));
+
+    // The update-only submission must see the program and block bound by the draw above (replay state persists across submissions).
+    gpu::run_on_render_thread([] { gpu::handle_word_probe_reset(); });
+    const uint32_t green_handle = static_cast<uint32_t>(app.texture_handle(9, smp));
+    auto cb = app.make_cmdbuf();
+    REQUIRE(cb != nullptr);
+    api.nvnCommandBufferBeginRecording(cb->obj.get());
+    api.nvnCommandBufferUpdateUniformBuffer(cb->obj.get(), ub.address, 256, 0, 4, &green_handle);
+    app.end_and_submit(*cb);
+    app.finish();
+    gpu::HandleWordProbe probe;
+    gpu::run_on_render_thread([&] { probe = gpu::handle_word_probe(); });
+    std::printf("    after UpdateUniformBuffer: updates %llu, rebinds %llu, kDesc %d, guest word 0x%08x\n",
+                static_cast<unsigned long long>(probe.updates), static_cast<unsigned long long>(probe.rebinds), probe.desc_dirty ? 1 : 0, *word);
+    CHECK_EQ(probe.updates, 1ull);
+    CHECK_EQ(probe.rebinds, 0ull);
+    CHECK(probe.desc_dirty);
+    CHECK_EQ(*word, green_handle);
+    CHECK(all_pixels(draw(), 0, 255, 0, 255, 1, "updated handle: green"));
+    CHECK_EQ(app.validation().errors, 0ull);
 }

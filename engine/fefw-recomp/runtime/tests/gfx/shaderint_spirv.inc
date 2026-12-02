@@ -568,3 +568,76 @@ static const uint32_t kSpvStoreImageCs[] = {
     0x00060041, 0x0000000e, 0x0000002b, 0x00000002, 0x00000011, 0x00000014, 0x0003003e, 0x0000002b,
     0x00000027, 0x00040063, 0x0000001d, 0x00000016, 0x0000001b, 0x000100fd, 0x00010038,
 };
+
+/*
+; A fragment shader whose single sampled image is named fp_t_cb3_0: the
+; translator's HandleInUniform convention (uniform block c[3], word 0).
+; fp_c3 is the uniform block the game updates through UpdateUniformBuffer.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %out0 %fp_t %fp_c3
+               OpExecutionMode %main OriginUpperLeft
+               OpName %fp_t "fp_t_cb3_0"
+               OpName %fp_c3 "fp_c3"
+               OpDecorate %out0 Location 0
+               OpDecorate %blk Block
+               OpMemberDecorate %blk 0 Offset 0
+               OpDecorate %fp_c3 DescriptorSet 0
+               OpDecorate %fp_c3 Binding 22
+               OpDecorate %fp_t DescriptorSet 2
+               OpDecorate %fp_t Binding 640
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+    %v2float = OpTypeVector %float 2
+    %v4float = OpTypeVector %float 4
+        %blk = OpTypeStruct %uint
+      %u_blk = OpTypePointer Uniform %blk
+     %u_uint = OpTypePointer Uniform %uint
+        %img = OpTypeImage %float 2D 0 0 0 1 Unknown
+         %si = OpTypeSampledImage %img
+      %uc_si = OpTypePointer UniformConstant %si
+    %out_v4 = OpTypePointer Output %v4float
+      %fp_c3 = OpVariable %u_blk Uniform
+       %fp_t = OpVariable %uc_si UniformConstant
+       %out0 = OpVariable %out_v4 Output
+      %int_0 = OpConstant %int 0
+    %float_0 = OpConstant %float 0
+  %float_0_5 = OpConstant %float 0.5
+         %uv = OpConstantComposite %v2float %float_0_5 %float_0_5
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %hp = OpAccessChain %u_uint %fp_c3 %int_0
+          %h = OpLoad %uint %hp
+         %t = OpLoad %si %fp_t
+          %c = OpImageSampleExplicitLod %v4float %t %uv Lod %float_0
+               OpStore %out0 %c
+               OpReturn
+               OpFunctionEnd
+*/
+static const uint32_t kSpvHandleInUniformFs[] = {
+    0x07230203, 0x00010600, 0x00070000, 0x0000001c, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
+    0x00000000, 0x00000001, 0x0008000f, 0x00000004, 0x00000001, 0x6e69616d, 0x00000000, 0x00000002,
+    0x00000003, 0x00000004, 0x00030010, 0x00000001, 0x00000007, 0x00050005, 0x00000003, 0x745f7066,
+    0x3362635f, 0x0000305f, 0x00040005, 0x00000004, 0x635f7066, 0x00000033, 0x00040047, 0x00000002,
+    0x0000001e, 0x00000000, 0x00030047, 0x00000005, 0x00000002, 0x00050048, 0x00000005, 0x00000000,
+    0x00000023, 0x00000000, 0x00040047, 0x00000004, 0x00000022, 0x00000000, 0x00040047, 0x00000004,
+    0x00000021, 0x00000016, 0x00040047, 0x00000003, 0x00000022, 0x00000002, 0x00040047, 0x00000003,
+    0x00000021, 0x00000280, 0x00020013, 0x00000006, 0x00030021, 0x00000007, 0x00000006, 0x00040015,
+    0x00000008, 0x00000020, 0x00000001, 0x00040015, 0x00000009, 0x00000020, 0x00000000, 0x00030016,
+    0x0000000a, 0x00000020, 0x00040017, 0x0000000b, 0x0000000a, 0x00000002, 0x00040017, 0x0000000c,
+    0x0000000a, 0x00000004, 0x0003001e, 0x00000005, 0x00000009, 0x00040020, 0x0000000d, 0x00000002,
+    0x00000005, 0x00040020, 0x0000000e, 0x00000002, 0x00000009, 0x00090019, 0x0000000f, 0x0000000a,
+    0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b, 0x00000010,
+    0x0000000f, 0x00040020, 0x00000011, 0x00000000, 0x00000010, 0x00040020, 0x00000012, 0x00000003,
+    0x0000000c, 0x0004003b, 0x0000000d, 0x00000004, 0x00000002, 0x0004003b, 0x00000011, 0x00000003,
+    0x00000000, 0x0004003b, 0x00000012, 0x00000002, 0x00000003, 0x0004002b, 0x00000008, 0x00000013,
+    0x00000000, 0x0004002b, 0x0000000a, 0x00000014, 0x00000000, 0x0004002b, 0x0000000a, 0x00000015,
+    0x3f000000, 0x0005002c, 0x0000000b, 0x00000016, 0x00000015, 0x00000015, 0x00050036, 0x00000006,
+    0x00000001, 0x00000000, 0x00000007, 0x000200f8, 0x00000017, 0x00050041, 0x0000000e, 0x00000018,
+    0x00000004, 0x00000013, 0x0004003d, 0x00000009, 0x00000019, 0x00000018, 0x0004003d, 0x00000010,
+    0x0000001a, 0x00000003, 0x00070058, 0x0000000c, 0x0000001b, 0x0000001a, 0x00000016, 0x00000002,
+    0x00000014, 0x0003003e, 0x00000002, 0x0000001b, 0x000100fd, 0x00010038,
+};

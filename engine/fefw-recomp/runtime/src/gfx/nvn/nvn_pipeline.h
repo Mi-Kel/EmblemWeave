@@ -51,7 +51,17 @@ struct ProgLayout {
     // Set 0 (the uniform buffers) is a push descriptor set ([nvn] push_uniforms): the replay pushes its buffers with each draw that changes
     // them (vkCmdPushDescriptorSetKHR) instead of finding or making a descriptor set for them. Every binding of it is a buffer.
     bool push_set0 = false;
-    // Set 0 is pushed and nothing outside it depends on the uniform buffers (no texture handle read from a uniform block): a draw whose
+    // Outside-set-0 sources that can read set 0's uniform banks. Unknown is deliberately not a bit: any unclassified outside-set-0 source
+    // is a hard rejection, because it may read set 0 without saying so.
+    enum : uint32_t {
+        kUboSourceHandleInUniform = 1u << 0,
+        kUboSourceUniformBlock = 1u << 1,
+        kUboSourceUniformAsStorage = 1u << 2,
+        kUboSourcePushConstants = 1u << 3,
+    };
+    uint32_t ubo_source_mask = 0;      // OR of the named bits above over this layout's outside-set-0 descriptors
+    bool ubo_unknown_source = false;   // an outside-set-0 source the translator did not classify: hard rejection
+    // Set 0 is pushed, no descriptor outside it depends on the uniform banks, and none there has an unclassified NvnSource: a draw whose
     // only change is a uniform buffer binding pushes set 0 again and keeps the other sets it has bound ([nvn] ubo_only_rebind).
     bool ubo_only = false;
     // A per-program invariant of the replay: a storage buffer the program's shaders write (one that [nvn] gfx_ssbo_readonly proves read-only

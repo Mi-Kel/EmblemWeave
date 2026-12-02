@@ -718,6 +718,19 @@ bool push_uniforms_on() {
     return on;
 }
 
+// The named mask bit for an outside-set-0 source that reads set 0's uniform banks. Unknown returns no bit: it is rejected outright
+// below, so a new NvnSource is a deliberate decision here rather than silently fitting the fast path.
+uint32_t uniform_source_bit(NvnSource s) {
+    switch (s) {
+        case NvnSource::HandleInUniform: return ProgLayout::kUboSourceHandleInUniform;
+        case NvnSource::UniformBlock: return ProgLayout::kUboSourceUniformBlock;
+        case NvnSource::UniformAsStorage: return ProgLayout::kUboSourceUniformAsStorage;
+        case NvnSource::PushConstants: return ProgLayout::kUboSourcePushConstants;
+        case NvnSource::Unknown: return 0;   // hard rejection at the call site
+        default: return 0;
+    }
+}
+
 const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     LayoutKey key;
     for (int i = 0; i < 6; ++i) key.s[i] = stages[i];
@@ -749,6 +762,22 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
             } else {
                 pl.bindings[f->second].stages |= stage_bit(s->stage);   // shared binding (the support buffer)
             }
+        }
+    }
+    // Build the outside-set-0 dependency mask. The uniform-only rebind must not rely on the stage that first declared a (set, binding):
+    // ask every stage that shares it, so a second stage's uniform read (or unidentified source) is seen even when the representative's source
+    // is safe. Unknown gets no mask bit: it rejects the fast path outright.
+    const DescriptorBinding* outside0_blocker = nullptr;
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.set == 0) continue;
+        for (int st = 0; st < 6; ++st) {
+            const DescriptorBinding* b = stages[st] ? stages[st]->refl.find(d.set, d.binding) : nullptr;
+            if (!b || !b->used) continue;
+            const bool unknown = b->nvn.source == NvnSource::Unknown;
+            const uint32_t bit = uniform_source_bit(b->nvn.source);
+            if (unknown) pl.ubo_unknown_source = true;
+            else pl.ubo_source_mask |= bit;
+            if (!outside0_blocker && (unknown || bit)) outside0_blocker = b;
         }
     }
     std::stable_sort(pl.bindings.begin(), pl.bindings.end(), [](const BindingDesc& a, const BindingDesc& b) { return a.set < b.set; });
@@ -793,16 +822,16 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                         lbs[0].size(), push_descriptor_max());
         }
         if (ok) sig.append("push0", 5);
-        // a uniform buffer rebind changes nothing outside set 0 unless another set reads a uniform block (a texture handle in one)
-        bool ubo_only = ok;
-        for (const BindingDesc& d : pl.bindings) {
-            if (d.set == 0) continue;
-            const NvnSource src = d.shader->refl.bindings[d.index].nvn.source;
-            if (src == NvnSource::HandleInUniform || src == NvnSource::UniformBlock || src == NvnSource::UniformAsStorage ||
-                src == NvnSource::PushConstants)
-                ubo_only = false;
+        // A uniform buffer rebind changes nothing outside set 0 unless a descriptor there reads the uniform banks or has no identified
+        // source. The mask records which named sources are present; Unknown is a hard rejection, not a bit.
+        pl.ubo_only = ok && !pl.ubo_unknown_source && pl.ubo_source_mask == 0;
+        if (ok && outside0_blocker) {
+            static int logged = 0;
+            if (logged++ < 4)
+                NXLOG_I(kTag, "a program's set %u binding %u (%s) takes no part in a uniform-only rebind: its draws push every set (outside0 mask 0x%x%s)",
+                        outside0_blocker->set, outside0_blocker->binding, source_name(outside0_blocker->nvn.source), pl.ubo_source_mask,
+                        pl.ubo_unknown_source ? ", unknown source" : "");
         }
-        pl.ubo_only = ubo_only;
     }
     // the pool arrays: the shared layout of kPoolSet (pool_set_layout), whatever arrays the program's stages use
     for (const BindingDesc& d : pl.bindings) pl.has_set[kPoolSet] |= d.set == kPoolSet;

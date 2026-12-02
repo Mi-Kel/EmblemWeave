@@ -2001,7 +2001,6 @@ impl<'a> Program<'a> {
                 None => return Ok(Some(Transfer { from: state.pc, to: state.pc })),
             };
             let here = state.pc;
-            state.pc = here;
             state.step(op)?;
             let next = if state.pc == here { here + 4 } else { state.pc };
             if !self.index.contains_key(&next) {

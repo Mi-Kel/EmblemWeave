@@ -372,6 +372,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .unwrap_or_else(|| "not found".into()),
         );
         ui.label(crate::i18n::text("The engine folder holds the built game and its build cache. Keeping one anywhere on disk is what spares a full rebuild when a new launcher version arrives: point the new copy here instead of unzipping a whole engine beside it.").size(12.5).color(p.muted));
+        let engine_path_id = egui::Id::new("setup-engine-path");
+        let mut typed = ui.ctx().data(|d| d.get_temp::<String>(engine_path_id)).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut typed).hint_text("…/engine/fefw-recomp").desired_width(360.0));
+            if widgets::button(ui, &p, "Use this path", true).clicked() {
+                let text = typed.trim().to_string();
+                if text.is_empty() {
+                    app.notify("Paste the engine folder path first.", Tone::Warn);
+                } else {
+                    match crate::engine::remember_root(std::path::Path::new(&text)) {
+                        Ok(root) => app.notify(format!("Using the engine in {}", root.display()), Tone::Ok),
+                        Err(e) => app.notify(e, Tone::Bad),
+                    }
+                }
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(engine_path_id, typed));
         ui.horizontal(|ui| {
             if widgets::button(ui, &p, "Use another engine folder…", true)
                 .on_hover_text(crate::i18n::tr("Choose the checkout (…\\engine\\fefw-recomp) or a folder that holds it, such as an older EmblemWeave copy"))
@@ -382,11 +399,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         Ok(root) => app.notify(format!("Using the engine in {}", root.display()), Tone::Ok),
                         Err(e) => app.notify(e, Tone::Bad),
                     }
+                } else {
+                    app.notify("The folder picker did not open. Paste the path above instead.", Tone::Warn);
                 }
             }
             if let Some(root) = &current {
                 if widgets::button(ui, &p, "Open folder", true).clicked() {
-                    let _ = std::process::Command::new("explorer").arg(root).spawn();
+                    #[cfg(target_os = "linux")]
+                    let opener = "xdg-open";
+                    #[cfg(not(target_os = "linux"))]
+                    let opener = "explorer";
+                    let _ = std::process::Command::new(opener).arg(root).spawn();
                 }
             }
         });

@@ -165,20 +165,72 @@ pub mod process {
 }
 
 /// The game's memory, read from outside the process, is the Win32 API's job: ReadProcessMemory,
-/// WriteProcessMemory and the snapshot that lists processes have no equivalent here. A build for another
-/// platform still compiles the launcher and its Cheats page, which then finds no game and writes nothing.
-/// The page's promises (codes, tables) are documented as Windows-only in docs/PLATFORMS.md.
+/// WriteProcessMemory and VirtualQueryEx have no equivalent here, so the Cheats page finds no game
+/// and writes nothing. The page's promises (codes, tables) are documented as Windows-only in
+/// docs/PLATFORMS.md.
+///
+/// The *process list* does have one on Linux: `/proc`. That is enough for `platform::game_running`,
+/// which the launcher uses to avoid editing saves or mods while the game holds them open.
 #[cfg(not(windows))]
 pub mod process {
     use super::Memory;
+    use std::path::Path;
 
     pub struct Process {
         pub pid: u32,
     }
 
-    /// No process list on this platform, so no game is found.
-    pub fn find(_exe: &str) -> Option<u32> {
-        None
+    /// The game's process, from `/proc`. Under Proton the game is a Wine process: its `comm` is the
+    /// Windows executable's name, and a wrapper such as `proton waitforexitandrun` names the same
+    /// file in its arguments, so both are checked. A platform without `/proc` returns nothing, which
+    /// is the previous answer rather than a wrong one.
+    pub fn find(exe: &str) -> Option<u32> {
+        find_in(Path::new("/proc"), exe)
+    }
+
+    /// The testable form: `root` holds the same `<pid>/comm` and `<pid>/cmdline` layout as `/proc`.
+    /// Processes are visited in pid order, so the answer is stable.
+    pub(crate) fn find_in(root: &Path, exe: &str) -> Option<u32> {
+        let mut pids: Vec<u32> = std::fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().and_then(|name| name.parse().ok()))
+            .collect();
+        pids.sort_unstable();
+        pids.into_iter().find(|pid| {
+            let dir = root.join(pid.to_string());
+            let comm = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
+            if names_exe(comm.trim(), exe) {
+                return true;
+            }
+            // A wrapper keeps the game's path in its arguments. Only processes whose own name is a
+            // wrapper are read this way: reading every `/proc/<pid>/cmdline` each frame would cost
+            // more than the answer is worth, and no other process names the game.
+            let comm = comm.trim().to_ascii_lowercase();
+            let is_wrapper = comm.contains("wine") || comm.contains("proton") || comm.starts_with("python") || comm == "sh";
+            if !is_wrapper {
+                return false;
+            }
+            let cmdline = std::fs::read(dir.join("cmdline")).unwrap_or_default();
+            // Naming the game is not enough: the process must also be a compatibility runner. Otherwise an
+            // unrelated script that happens to mention fefw.exe would count as a running game.
+            let text = String::from_utf8_lossy(&cmdline).to_ascii_lowercase();
+            if !text.contains("proton") && !text.contains("wine") && !text.contains("umu-run") {
+                return false;
+            }
+            cmdline.split(|b| *b == 0).any(|arg| names_exe(&String::from_utf8_lossy(arg), exe))
+        })
+    }
+
+    /// Whether a process name or argument is the executable: the whole name, or its last path
+    /// component (`Z:\game\fefw.exe`, `/games/fefw.exe`). Windows names are case-insensitive, and
+    /// Proton preserves the spelling, so the comparison ignores ASCII case.
+    fn names_exe(name: &str, exe: &str) -> bool {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case(exe) {
+            return true;
+        }
+        name.rsplit(['/', '\\']).next().is_some_and(|base| base.eq_ignore_ascii_case(exe))
     }
 
     /// No process list on this platform.
@@ -208,6 +260,65 @@ pub mod process {
         }
         fn available(&self) -> bool {
             false
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn proc_root(tag: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("emblemweave-proc-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn pid(dir: &Path, pid: u32, comm: &str, cmdline: &[&str]) {
+            let slot = dir.join(pid.to_string());
+            std::fs::create_dir_all(&slot).unwrap();
+            std::fs::write(slot.join("comm"), format!("{comm}\n")).unwrap();
+            let mut line = Vec::new();
+            for arg in cmdline {
+                line.extend_from_slice(arg.as_bytes());
+                line.push(0);
+            }
+            std::fs::write(slot.join("cmdline"), line).unwrap();
+        }
+
+        #[test]
+        fn the_games_own_process_name_is_found() {
+            let root = proc_root("comm");
+            pid(&root, 42, "fefw.exe", &["Z:\\game\\fefw.exe"]);
+            assert_eq!(find_in(&root, "fefw.exe"), Some(42));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn a_proton_wrapper_that_names_the_game_is_found() {
+            let root = proc_root("proton");
+            pid(&root, 7, "python3", &["python3", "/home/x/.steam/proton", "waitforexitandrun", "Z:\\game\\fefw.exe"]);
+            assert_eq!(find_in(&root, "fefw.exe"), Some(7));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn the_launcher_and_unrelated_processes_are_not_the_game() {
+            let root = proc_root("other");
+            pid(&root, 3, "EmblemWeave", &["/opt/EmblemWeave"]);
+            pid(&root, 4, "bash", &["bash", "-lc", "echo fefw.exe"]);
+            // A script that mentions the game is not the game unless it is a compatibility runner.
+            pid(&root, 5, "python3", &["python3", "tools/check.py", "/games/fefw.exe"]);
+            std::fs::create_dir_all(root.join("not-a-pid")).unwrap();
+            assert_eq!(find_in(&root, "fefw.exe"), None);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn a_windows_path_is_compared_by_its_file_name() {
+            assert!(names_exe("Z:\\game\\fefw.exe", "fefw.exe"));
+            assert!(names_exe("/games/FEFW.EXE", "fefw.exe"));
+            assert!(!names_exe("fefw.exe.old", "fefw.exe"));
         }
     }
 }

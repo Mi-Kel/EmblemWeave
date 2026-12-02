@@ -189,6 +189,28 @@ fn steam_proton() -> Option<Vec<String>> {
     Some(runner)
 }
 
+/// Whether a compatibility runner (Steam's Proton, `umu-run` or Wine) is present.
+///
+/// Finding Proton reads Steam's library folders, so the answer is remembered until
+/// [`refresh_runtime`] is asked to look again. Setup asks on every frame while its guide is open.
+pub fn runtime_available() -> bool {
+    let mut cache = RUNTIME_RUNNER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = *cache {
+        return found;
+    }
+    let setting = std::env::var("EMBLEMWEAVE_LINUX_RUNNER").unwrap_or_default();
+    let found = runner(&setting).is_ok();
+    *cache = Some(found);
+    found
+}
+
+/// Look for a compatibility runner again, after the player says they installed one.
+pub fn refresh_runtime() {
+    *RUNTIME_RUNNER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+static RUNTIME_RUNNER: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
 /// The command words that start `fefw.exe` on this machine. An explicit setting
 /// wins; otherwise Steam's Proton, then `umu-run`, then `wine`.
 pub fn runner(setting: &str) -> Result<Vec<String>, String> {

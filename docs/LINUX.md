@@ -1,8 +1,9 @@
 # Linux, SteamOS and the Steam Deck
 
-**Status: native launcher, experimental; no native engine.** EmblemWeave builds and runs as a native Linux
-launcher and starts the Windows engine through Proton, `umu-run` or Wine. The engine is not ported, Steam Deck
-hardware has not been tested by the project, and the Linux archive is labelled experimental wherever it is offered.
+**Status: native launcher and native runtime library, experimental; no native game executable.** EmblemWeave
+builds and runs as a native Linux launcher and starts the Windows engine through Proton, `umu-run` or Wine. The
+runtime library builds and tests natively, but the graphics shell and the lifted game executable do not. Steam
+Deck hardware has not been tested by the project, and every Linux archive is labelled experimental.
 This page separates what has been built and run from what is still planned.
 
 > **The native Linux launcher is on `main`.** `apps/emblemweave/src/linux.rs` starts the existing Windows engine
@@ -13,9 +14,9 @@ This page separates what has been built and run from what is still planned.
 > [LINUX_COMPATIBILITY_AUDIT.md](LINUX_COMPATIBILITY_AUDIT.md),
 > [LINUX_ARCHITECTURE.md](LINUX_ARCHITECTURE.md) and [LINUX_IMPLEMENTATION_PLAN.md](LINUX_IMPLEMENTATION_PLAN.md).
 > Build commands are in
-> [LINUX_BUILD.md](LINUX_BUILD.md). As of that work, the POSIX platform layer builds and passes its self-test on
-> Linux, and the launcher links and opens a window under WSLg on X11 and Wayland; the engine still does not build
-> there and no gameplay has been tested.
+> [LINUX_BUILD.md](LINUX_BUILD.md). The POSIX platform layer builds and passes its self-test, the launcher's full
+> test suite runs on Linux, and the runtime library and its unit tests build with clang. The game executable does
+> not build, and no gameplay has been tested.
 
 ## What already works on Linux
 
@@ -46,6 +47,19 @@ can be repeated.
    Vulkan side is ordinary Vulkan 1.3 with no Windows-specific extensions in the required set (`VK_KHR_swapchain`
    and `VK_EXT_full_screen_exclusive`; the latter is optional and Windows-only by nature, so a port must treat it
    as absent rather than required).
+6. **The runtime library builds natively.** `cmake -S engine/fefw-recomp/runtime -B build -G Ninja
+   -DNXRT_PLATFORM_ONLY=OFF` configures with the POSIX platform layer and an explicit list of Windows-only
+   sources; `cmake --build build` builds 215 targets, including `libnxrt.a`, the game-core library and
+   `nxrt_tests`, with clang 21. `ctest` passes 51 of 55 groups. The four failures (`svc_audren_gen`,
+   `svc_audren_srva`, `svc_misc`, `svc_time`) are real port work, not build noise. The graphics shell and the
+   lifted game executable are not part of this build.
+
+6. **The runtime library builds natively.** `cmake -S engine/fefw-recomp/runtime -B build -G Ninja
+   -DNXRT_PLATFORM_ONLY=OFF` configures with the POSIX platform layer and an explicit list of Windows-only
+   sources; `cmake --build build` builds 215 targets, including `libnxrt.a`, the game-core library and
+   `nxrt_tests`, with clang 21. `ctest` passes all 55 groups, including a build with debug assertions enabled (no
+   `NDEBUG`), so the ported `NXAUDREN_ASSERT` checks are live. The graphics shell and the lifted game executable are
+   not part of this build.
 
 One path is deliberately absent from that list: pressing **Play** and getting the game up through Proton. It needs
 Steam, a Proton prefix and a GPU driver, none of which the machine that built this port has. The test for it is
@@ -55,12 +69,13 @@ stays unproven. [PROTON_VALIDATION.md](PROTON_VALIDATION.md) is the checklist.
 
 ## What blocks it
 
-1. **The engine's Win32 layer.** 69 files under `runtime/src` include `<windows.h>`. The heaviest use is the
-   platform layer the lifted code calls into: guest memory (`VirtualAlloc`, `VirtualProtect`), threads
-   (`CreateThread`, `SetThreadPriority`), files (`CreateFileW`, `ReadFile`, memory-mapped images), the clock
-   (`QueryPerformanceCounter`, 28 uses), exception handling for the lifted code (`AddVectoredExceptionHandler`,
-   `RaiseException`, SEH unwinding through `_except_handler`), and process/thread naming. This is the port: an
-   interface with a Windows implementation (today's code) and a Linux one, not a `#ifdef` in 69 files.
+
+1. **The remaining Win32-only runtime sources.** The platform layer itself is native POSIX (memory, threads,
+   synchronisation, clocks, files, page protection). `CMakeLists.txt` names the 20 sources still built only on
+   Windows: the Win32 diagnostics (crash handler, watchdog, symbols, sampler, stack walk, memguard, registry,
+   ftrace, cpu/gauge), the Media Foundation and FFmpeg movies, the album, audio-device and XAudio2 sinks, the mod
+   DLL loader and the test tools. Each needs a POSIX implementation, not an `#ifdef`. The graphics shell is
+   separate and is not built on Linux at all.
 2. **The lifted libraries are MSVC objects.** `recomp/scripts/build_game.cmd` produces `fefw_*.lib` with the same
    `clang-cl` that builds the runtime, and the game exe links them. A Linux build needs those libraries built by
    clang for ELF, which means the recompiler's generated C++ compiled a second time with a Linux target and an
@@ -204,17 +219,22 @@ Each phase ends with something that was built and run, not something that was de
    * `src/diag/memguard_posix.cpp`: absent, because Linux has no per-process commit figure to compare with the limit.
    * `src/media/movie_absent_posix.cpp`: FFmpeg answers unavailable, `install_movie_hle()` false, the NVN fence reports
      `serial_done()` true (nothing to wait for), and the dav1d thread hook is a null pointer.
-   * `src/services/services_posix.cpp`: mod file edits, the screenshot app and the XAudio2 sink are absent. logfault is not a
-     fallback: `src/services/logfault.cpp` builds on every platform now (module path through `platform::module_path`, exit
+   * `src/services/services_posix.cpp`: mod file edits and the XAudio2 sink are absent. `src/services/album.cpp` (the
+     `caps:su` screenshot app) builds everywhere: WIC encodes the PNG on Windows and an internal stored-deflate encoder does
+     it elsewhere. logfault is not a fallback: `src/services/logfault.cpp` builds on every platform now (module path through `platform::module_path`, exit
      through `platform::process_exit`), and the POSIX diagnostics supply the thread dump and the file ring its fatal report
      prints.
    * `src/core/tt_posix.cpp`: test tooling disabled (`init()` false, host clock, OS entropy).
    * `src/core/extras_posix.cpp`: the HDR luminance note is a no-op (no swapchain).
 
-   `ctest` on that build: 55 entries, 53 pass. The two failing groups and their cause: `svc_misc` (1 of 15) saves a
-   screenshot, which is the absent album service; `svc_time` (1 of 30) cannot map a guest shared-memory block at
-   `0x6000050000` (`MapSharedMemory` returns `0xD401`, and `release_fixed` then fails). `tests/lift` is off on non-Windows:
-   its guest ELFs are built by `tests/tools/guest_build.py`, which drives the Windows LLVM install.
+   `ctest` on that build: 55 entries, all pass. The four groups that used to fail were fixed, not skipped. `svc_audren_gen`
+   and `svc_audren_srva` tripped ported C# `Debug.Assert`s that a build without `NDEBUG` keeps: `BehaviourInfo::AppendError`
+   asserted the inverted `ErrorCode == Success`, which no caller can satisfy, and the generator test built a circular-buffer
+   sink without attaching it to a memory pool, so its buffer address was zero. `svc_misc` needed a portable `caps:su`
+   (WIC on Windows, an internal stored-deflate PNG writer elsewhere), and `svc_time`'s remap case exposed `alias_free`
+   passing a zero length to `munmap`: the host view stayed mapped, and the next `MapSharedMemory` at that address returned
+   `0xD401`. `tests/lift` is off on non-Windows: its guest ELFs are built by `tests/tools/guest_build.py`, which drives
+   the Windows LLVM install.
 
    The host time-zone rule comes from the host's zoneinfo database on Linux (`$TZ`, else what `/etc/localtime` points at):
    `localtime_r` is sampled every six hours over 1970..2038, each change of offset, DST flag or abbreviation is narrowed to

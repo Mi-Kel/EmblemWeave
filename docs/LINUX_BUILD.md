@@ -1,8 +1,8 @@
 # Building and running the Linux prototype
 
-This page is command-first: what to install, how to build and test the platform layer, how to type-check the launcher,
-and how the optional Proton path is launched. It describes the isolated `linux/compat-prototype` branch, not a
-supported release.
+This page is command-first: what to install, how to build and test the platform layer and the runtime, how to build
+and test the launcher, and how the optional Proton path is launched. It describes the code on `main`. No native game
+executable exists yet; [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md) is the evidence log.
 
 ## 1. Host requirements
 

@@ -12,11 +12,18 @@ use std::time::Duration;
 /// The one-line answer about game data used by the header and status strip.
 pub fn data_state(app: &App) -> (&'static str, Tone) {
     let busy = app.running(crate::jobs::JobKind::Detect).is_some();
-    match (app.game.exefs.is_some(), app.game.romfs.is_some(), busy) {
-        (true, true, _) => ("Ready", Tone::Ok),
-        (_, _, true) => ("Checking", Tone::Accent),
-        (true, false, _) => ("Incomplete", Tone::Warn),
-        _ => ("Not set", Tone::Warn),
+    if busy {
+        ("Checking", Tone::Accent)
+    } else if app.game.files_readable() {
+        match app.game.worst() {
+            crate::gamedata::Severity::Ok | crate::gamedata::Severity::Info => ("Ready", Tone::Ok),
+            crate::gamedata::Severity::Warn => ("Needs attention", Tone::Warn),
+            crate::gamedata::Severity::Error => ("Incomplete", Tone::Bad),
+        }
+    } else if app.game.exefs.is_some() || app.game.romfs.is_some() {
+        ("Incomplete", Tone::Warn)
+    } else {
+        ("Not set", Tone::Warn)
     }
 }
 

@@ -927,6 +927,12 @@ fn exe_is_startable(exe: &Path) -> bool {
     ok
 }
 
+/// A built engine plus a way to run it on this host. On Linux the Windows
+/// executable needs Proton, umu-run or Wine; a built engine alone cannot play.
+pub fn can_play() -> bool {
+    ready() && (crate::platform::build_supported() || crate::platform::compat_runner_available())
+}
+
 pub fn ready() -> bool {
     match (root(), run_dir()) {
         #[cfg(target_os = "linux")]
@@ -10825,6 +10831,9 @@ exit /b 0
         image[0] = b'X';
         let exe = write_exe(dir.path(), &image);
         let problem = launch_problem(&exe).expect("a damaged image is refused");
+        // The recovery depends on the host: Windows can link the image again, while a Linux
+        // install carries a prebuilt one and must replace it. Both messages must name it.
+        let recovery = if cfg!(target_os = "linux") { "rebuild" } else { "Build the game" };
         assert!(
             problem.contains("cannot start"),
             "{problem}"

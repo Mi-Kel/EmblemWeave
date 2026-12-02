@@ -16,7 +16,7 @@ compilation and unit tests; it is not a runtime verification.
 | Area | Status | Evidence |
 |---|---|---|
 | Native Linux launcher build | Release verified | `cargo build -p emblemweave --release --locked --target x86_64-unknown-linux-gnu` on Ubuntu 26.04, rustc 1.100.1: 29 MB `ELF 64-bit LSB pie`, links only `libc`/`libm`/`libgcc_s` |
-| Linux launcher tests | Release verified | `cargo test -p emblemweave --locked --target x86_64-unknown-linux-gnu`: 605 passed, 0 failed, 10 ignored |
+| Linux launcher tests | Release verified | `cargo test -p emblemweave --locked --target x86_64-unknown-linux-gnu` (2026-11-30): 658 passed, 0 failed, 12 ignored |
 | Proton discovery and launch | Implemented | `apps/emblemweave/src/linux.rs`: Steam libraries, Proton Experimental/newest, Steam Linux Runtime entry point, `STEAM_COMPAT_*` |
 | umu-run / Wine fallback | Implemented | same module; `GAMEID=0` for umu-run |
 | Linux run configuration | Implemented | `ensure_run_config` / `rewrite_ini_paths`; host paths written as `Z:` for the Windows runtime |
@@ -25,9 +25,52 @@ compilation and unit tests; it is not a runtime verification.
 | Linux `.tar.gz` packaging | Release verified | 213 files in 29 folders, 110 MB, `verify_archive.py` clean, `sha256sum -c` OK, two runs gave one digest; an engine-backed archive carries the required `tools/proton_validation.sh` |
 | Linux launcher on a desktop | Runtime verified (WSLg) | 1440x900 window, `WM_DELETE_WINDOW` close exits 0, `data/config.json` with 24 keys |
 | Linux CI job | Builds and packages | `.github/workflows/linux.yml` builds the release ELF, packages it and uploads the archive; `release.yml` adds it to the release assets and `SHA256SUMS` |
-| Native Linux engine (Milestone B) | Not implemented | POSIX platform layer exists and self-tests; full `nxrt`/graphics/lifted code still Windows-only |
+| Native Linux engine (Milestone B) | Partial | POSIX platform layer builds and self-tests; the runtime and game-core libraries build with clang 21 (215 targets) and 51/55 CTest groups pass. No graphics shell and no game executable |
 | Linux desktop gameplay | Not verified | No Steam installation with Proton and a game dump was used; WSLg has no GPU and no Proton |
 | Steam Deck gameplay | Not verified | No Deck hardware was available |
+
+## 2026-11-30 — setup no longer dead-ends, and the native runtime links
+
+* **The Linux first-run guide no longer stops on a screen it cannot complete.** It used to force the Windows
+  "Install the build tools" step whenever the dependency report had blocking rows — which on Linux is every row,
+  because the detectors are Windows tools — so `Continue` could never enable. The guide now skips that screen on a
+  host that cannot build (`platform::build_supported()`), carries a stored Windows step to the engine screen, and
+  explains that the engine is built on Windows and pointed at here. The Overview setup list shows the compatibility
+  runner instead of a "Build tools" row that could never be true. `guide_step`/`screen_number` are pure functions
+  with unit tests; one of them also pins that a built, validated install is never sent back by a stale tools report.
+* **The launcher knows when the game is running on Linux.** `cheats::process::find` reads `/proc`: the game's
+  `comm`, or a Wine/Proton wrapper whose arguments name `fefw.exe`. The answer is cached for 500 ms because several
+  pages ask every frame. This restores the "close the game first" guard on the Saves and Mods pages, and the
+  running state on Overview. Tests use a fake `/proc` tree and cover the Proton wrapper, the launcher itself and
+  non-numeric entries. Memory reading is still Windows-only, as documented.
+* **Free space is real on Unix.** `storage_manager` returned `u64::MAX` for every Unix path, silently disabling
+  every low-space check. It now uses `statvfs` (through `libc`) and resolves a not-yet-created folder to its
+  nearest existing parent. The `ew-storage` console prints free and total space from the same function. Tests cover
+  both.
+* **`crash_set_memory_hint` exists on POSIX.** `mem/memory.cpp` calls it on every platform, but only the Win32
+  diagnostic source defined it, so `nxrt_tests` failed to link on Linux. `diag/diag_posix.cpp` now keeps a memory
+  hint in its own buffer and writes it into the signal-handler report before the setup hint. With that, the full
+  runtime — not just the platform layer — links.
+* **One launcher test assumed Windows wording.** `a_damaged_executable_is_refused_before_launch` required "Build the
+  game" in a message that says "rebuild it" on Linux, where the launcher cannot build. It now expects each host's
+  actual recovery action.
+
+Evidence (Ubuntu 26.04 under WSL2, clang 21.1.8, rustc 1.100.1):
+
+```
+cargo test -p emblemweave --locked                    658 passed, 0 failed, 12 ignored
+cmake -S engine/fefw-recomp/runtime -B build -G Ninja \
+      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+      -DNXRT_PLATFORM_ONLY=OFF                        configured
+cmake --build build -j                                215 targets, exit 0
+ctest                                                 51/55 groups passed
+python3 tools/package_linux.py --version 0.1.43 \
+      --launcher target/release/EmblemWeave \
+      --out-dir dist                                 200 files, 14 folders, verify ok
+```
+
+The archive is launcher-only: CI cannot build a playable engine (it is compiled from the player's own dump), so
+`--engine` is how an engine-backed archive is made on a machine that has one.
 
 ## Milestone A — native launcher with Proton compatibility
 
@@ -163,18 +206,31 @@ The host-call move has started and the runtime library now compiles on Linux.
 
 Measured on Ubuntu 26.04, clang 21, Release: `ninja nxrt` links `libnxrt.a`; all 64 test sources compile; `nxrt_tests` links
 with no undefined symbols, through one `*_posix.cpp` per Windows-only area (ftrace, gauge/hitch, diag/crash/watchdog/symbols,
-memguard, the FFmpeg movie backend, modapi/screenshot/XAudio2, test tooling, the HDR note); each states what works and what is
+memguard, the FFmpeg movie backend, modapi/XAudio2, test tooling, the HDR note); each states what works and what is
 absent. logfault is a real implementation on both platforms now (`platform::module_path` / `platform::process_exit`), so `lm`,
-`fatal:u` and `fatal:p` are served on Linux too. `ctest`: 55 entries, 53 pass, 2 fail (`svc_misc`, `svc_time`);
-`tests/lift` is off on non-Windows because its guest ELFs need the Windows LLVM toolchain.
+`fatal:u` and `fatal:p` are served on Linux too. `ctest`: 55 entries, all pass (a build without `NDEBUG`, so the ported
+debug assertions are live); `tests/lift` is off on non-Windows because its guest ELFs need the Windows LLVM toolchain.
 
-The two failures are one `svc_misc` case that saves a screenshot (album) and one `svc_time` case that maps a guest
-shared-memory block at `0x6000050000` (`MapSharedMemory` returns `0xD401`, `release_fixed` fails). `svc_timezone` now builds
-the host rule from the host zoneinfo database, sharing the table-packing and validity code with the Windows branch, and the
-two host-clock cases pass because the test client copies a service's buffer writes back when the call returns instead of
-waiting for the request object to die. Resolving the two remaining cases is the next step; the runtime and its test binary
-build, link and run on Linux. `loader` used to fail one page-protection case because the test-side `VirtualQuery` shim named
-protections in Windows `PAGE_*` values while the `PAGE_*` macros here are `PROT_*`; the loader itself applied the right flags.
+The four groups that used to fail are now fixed rather than excluded:
+
+* `svc_audren_gen` and `svc_audren_srva`: two ported C# `Debug.Assert`s that a non-NDEBUG build enforces.
+  `BehaviourInfo::AppendError` asserted `ErrorCode == Success`, which every call site contradicts (each one only appends a
+  non-success code), and the generator's circular-buffer case created a sink that had never run `Update`, so its
+  `AddressInfo` was empty and the command asserted a zero buffer address. The assert now checks the intended non-success
+  invariant, and the test attaches the sink to a mapped `MemoryPoolInfo` first.
+* `svc_misc`: `caps:su` was Windows-only because `album.cpp` used WIC and `_WIN32` path/clock calls. `album.cpp` now builds
+  everywhere: `platform::module_path` and `localtime_r` replace the Win32 calls, WIC still encodes on Windows, and other
+  platforms use a small PNG encoder (8-bit truecolor, stored deflate) with no extra dependency. The test also checks the PNG
+  signature and IHDR size now.
+* `svc_time`: `alias_free` called `platform::release_fixed(base, 0)`. `VirtualFree` ignores the length, but `munmap` rejects
+  zero with `EINVAL`, so the view stayed mapped; the test's next map at the same address then failed with `0xD401`. The alias
+  reservation now records its full length and passes it to `release_fixed`.
+
+`svc_timezone` builds the host rule from the host zoneinfo database, sharing the table-packing and validity code with the
+Windows branch, and the two host-clock cases pass because the test client copies a service's buffer writes back when the
+call returns instead of waiting for the request object to die. `loader` used to fail one page-protection case because the
+test-side `VirtualQuery` shim named protections in Windows `PAGE_*` values while the `PAGE_*` macros here are `PROT_*`; the
+loader itself applied the right flags.
 
 The lifted libraries are still MSVC objects, and audio is still XAudio2, so this is a compile milestone, not a playable one.
 

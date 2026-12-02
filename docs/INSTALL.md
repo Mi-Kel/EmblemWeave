@@ -18,7 +18,7 @@ rather than implying it was tried.
 
 | Setup type | Status | Evidence and limits |
 | --- | --- | --- |
-| Standard Windows release zip (portable, `portable.txt` beside the exe) | Supported | 0.1.43 Windows release; portable marker and data-folder tests. Settings, saves, builds, mods and logs stay in `data` beside the executable |
+| Standard Windows release zip (portable, `portable.txt` beside the exe) | Supported | 0.1.45 Windows release; portable marker and data-folder tests. Settings, saves, builds, mods and logs stay in `data` beside the executable |
 | Windows profile install (`%APPDATA%\EmblemWeave`) | Supported | `platform::data_root` tests. Used by a copy made before portable-by-default, or one whose marker was removed |
 | Custom folder, secondary drive, or a path containing `&` | Supported | The launcher writes no fixed paths, and an end-to-end CMake/Ninja build from a path containing `&` is a test (`engine::tests::a_cmake_ninja_build_runs_from_a_folder_cmd_would_split`) |
 | Reusing an existing engine build from **Engine folder** | Supported | `engine::remember_in` tests. A fresh copy offers a discovered build on Overview instead of compiling |

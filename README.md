@@ -49,15 +49,15 @@ an in-game menu, and a recompilation pipeline you can watch run.
 You supply the game from your own legally obtained copy. EmblemWeave contains no
 game code, no assets and no keys, and it only ever reads your files.
 
-> **Current release: 0.1.44.** The 0.1.44 Windows package is the current public download.
-> The [0.1.44 changelog](docs/changelog/0.1.44.md) covers complete launcher localization,
-> live graphics validation, the live engine theme palette, safer NVN handle invalidation,
-> and the Issue #143 crash/reorder fixes. The launcher also builds and runs natively on
-> Linux and starts the Windows engine through Proton; that path remains **experimental**.
-> Read [docs/LINUX.md](docs/LINUX.md) before using it. Field limitations from 0.1.42 for
+> **Current release: 0.1.45.** The 0.1.45 Windows package is the current public download.
+> The [0.1.45 changelog](docs/changelog/0.1.45.md) covers the required ASTC transcoder,
+> the packaged clean-extraction configure check, and the full-engine ASTC release gate
+> added after 0.1.44. The launcher also builds and runs natively on Linux and starts the
+> Windows engine through Proton; that path remains **experimental**. Read
+> [docs/LINUX.md](docs/LINUX.md) before using it. Field limitations from 0.1.42 for
 > #37, #41, #75, #77, #78 and #79 remain documented in the changelog, and the #117 replay
-> chapter-select back-out is still untested. The 0.1.43 release material remains in
-> [docs/release/0.1.43](docs/release/0.1.43/README.md).
+> chapter-select back-out is still untested. The 0.1.44 release material remains in
+> [docs/changelog/0.1.44.md](docs/changelog/0.1.44.md).
 
 ## Documentation
 

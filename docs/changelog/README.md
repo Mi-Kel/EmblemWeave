@@ -3,12 +3,13 @@
 One file per release, newest first. Each file is what the release notes said, word for word, so the README can stay a
 description of the current state instead of a wall of history.
 
-**0.1.44** is the current public release (2026-12-02); **0.1.43** is superseded.
+**0.1.45** is the current public release (2026-12-02); **0.1.44** is superseded.
 The 0.1.43 material, including its issue map and publication checklist, remains in
 [release/0.1.43](../release/0.1.43/README.md).
 
 | Version | Date | In one line |
 | --- | --- | --- |
+| [0.1.45](0.1.45.md) | 2026-12-02 | Required ASTC transcoder for playable builds, packaged clean-extraction configure check, and a full-engine ASTC release gate. |
 | [0.1.44](0.1.44.md) | 2026-12-02 | Complete launcher localization, live graphics validation, safer NVN handle invalidation, and the Issue #143 crash/reorder fixes. |
 | [0.1.43](0.1.43.md) | 2026-11-28 | Windows SDK 10.0.19041 builds again, the Obelisk Chamber stall has a candidate fix, and the engine picks up the 0.2.12-0.2.13 performance and stability work. |
 | [0.1.42](0.1.42.md) | 2026-11-25 | Cinematic AV1+Opus infrastructure, Find Units optimization, title-return crash mitigation, HDR exit handling (original-state restoration outstanding), and save-directory reconciliation. Field verification remains listed in the release notes. |

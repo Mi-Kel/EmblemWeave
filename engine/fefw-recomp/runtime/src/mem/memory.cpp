@@ -834,19 +834,17 @@ bool heap_offset_of(uint64_t addr, uint64_t* offset) {
 std::string describe_page(uint64_t addr) {
     std::string out;
     char line[256];
-    bool heap_known = false, in_heap = false;
-    bool vm_known = false, in_vm = false;
+    bool heap_outside = false, vm_outside = false;
     {
         std::unique_lock lk(g_heap_mu, std::try_to_lock);
         if (!lk.owns_lock()) out += "  heap metadata: busy\n";
         else if (addr >= kHeapBase && addr - kHeapBase < g_heap_size) {
-            heap_known = in_heap = true;
             const uint64_t pg = (addr - kHeapBase) / kPage;
             std::snprintf(line, sizeof line, "  heap metadata: page=%llu committed=%d class=%u epoch=%llu (class: 0=reserved 1=noaccess 2=readonly 3=readwrite)\n",
                 (unsigned long long)pg, bit_test(pg), (unsigned)g_heap_cls[pg], (unsigned long long)g_heap_epoch.load());
             out += line;
         } else {
-            heap_known = true;
+            heap_outside = true;
             out += "  heap metadata: not applicable (address is outside the primary heap)\n";
         }
     }
@@ -854,22 +852,24 @@ std::string describe_page(uint64_t addr) {
         std::unique_lock lk(g_vm_mu, std::try_to_lock);
         if (!lk.owns_lock()) out += "  guest VM metadata: busy\n";
         else {
-            vm_known = true;
             auto it = g_vm.upper_bound(addr);
             if (it != g_vm.begin() && addr - std::prev(it)->second.addr < std::prev(it)->second.size) {
-                in_vm = true;
                 const auto& v = std::prev(it)->second;
                 std::snprintf(line, sizeof line, "  guest VM: base=0x%llx size=0x%llx state=0x%x perm=0x%x\n",
                     (unsigned long long)v.addr, (unsigned long long)v.size, v.state, v.perm);
                 out += line;
-            } else out += "  guest VM: free\n";
+            } else {
+                vm_outside = true;
+                out += "  guest VM: free\n";
+            }
         }
     }
-    // The first 64 KiB are below every guest mapping (the lowest is kAliasBase). A fault there is a null/near-null
-    // access, and the heap lines above describe where the address is, not a heap-metadata fault.
-    if (heap_known && vm_known && !in_heap && !in_vm && addr < kAllocGranularity) {
+    // The first 64 KiB are below the runtime's lowest guest mapping (kAliasBase). A fault there is consistent
+    // with a null pointer plus a small field offset; the heap lines above locate the address, they do not
+    // diagnose a heap fault.
+    if (heap_outside && vm_outside && addr < kAllocGranularity) {
         std::snprintf(line, sizeof line,
-            "  guest access: near-null address 0x%llx is unmapped and outside the heap and every guest mapping; the guest used a null or near-null pointer (not heap corruption)\n",
+            "  guest access: near-null address 0x%llx (first 64 KiB, below the runtime's lowest guest mapping; consistent with a null pointer plus a small field offset, not evidence of heap corruption)\n",
             (unsigned long long)addr);
         out += line;
     }

@@ -1970,11 +1970,15 @@ mod tests {
 
 #[cfg(test)]
 mod edits {
-    /// Edits a copy of the real Auto slot, when it is here: a mastery, an
-    /// item and gold survive a save and a reopen, with valid checksums.
+    use super::Ids;
+    use std::path::Path;
+
+    /// Edits a copy of the real Auto slot, when it is here: a class-history
+    /// entry, a mastery, an item, gold and karma, a named flag, a convoy row
+    /// and a support row survive a save and a reopen, with valid checksums.
     #[test]
     fn edits_survive_a_save() {
-        let romfs = std::path::Path::new("E:/FEFW/romfs");
+        let romfs = Path::new("E:/FEFW/romfs");
         let Some(save) = crate::config::Config::save_dir() else { return };
         let auto = crate::saves::account_dir(&save).join("000").join("Auto");
         if !auto.is_file() || !romfs.is_dir() {
@@ -1986,18 +1990,36 @@ mod edits {
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("Auto");
         std::fs::copy(&auto, &copy).unwrap();
-        let mut s = super::Slot::open(&copy).unwrap();
-        let original_gold = s.player().unwrap().gold;
-        let mut u = s.units(&ids).into_iter().find(|u| !u.masteries.is_empty() && u.items.len() >= 2).expect("a unit with masteries and two items");
+        round_trip(super::Slot::open(&copy).unwrap(), &ids, &copy);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same round trip on the synthetic fixture, so CI runs the flag,
+    /// convoy and support edits without the player's save or romfs.
+    #[test]
+    fn synthetic_edits_survive_a_save() {
+        let ids = synthetic_ids();
+        let dir = std::env::temp_dir().join(format!("ew-synthetic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Auto");
+        std::fs::write(&file, slot_bytes(&synthetic_payload())).unwrap();
+        round_trip(super::Slot::open(&file).unwrap(), &ids, &file);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Edit every layer, save, reopen and check each edit, then restore.
+    fn round_trip(mut s: super::Slot, ids: &Ids, copy: &Path) {
+        let original_gold = s.player().expect("a player record").gold;
+        let mut u = s
+            .units(ids)
+            .into_iter()
+            .find(|u| !u.masteries.is_empty() && u.items.len() >= 2)
+            .expect("a unit with masteries and two items");
         let other = u.items[1].1;
-        let class_edit = if let Some(&(at, old)) = u.classes.first() {
-            let new = ids.classes.keys().copied().find(|id| *id != old).unwrap_or(old);
-            u.classes[0].1 = new;
-            Some((at, new))
-        } else {
-            None
-        };
-        assert!(class_edit.is_some(), "the real Auto slot has a class-history entry");
+        let &(class_at, old_class) = u.classes.first().expect("a class-history entry");
+        let new_class = ids.classes.keys().copied().find(|id| *id != old_class).unwrap_or(old_class);
+        u.classes[0].1 = new_class;
         u.masteries[0].2 = 2560;
         u.items[0].1 = other;
         s.write_unit(&u).expect("the unit writes");
@@ -2005,17 +2027,21 @@ mod edits {
         pl.gold = 123_456;
         pl.karma = 1234;
         s.set_player(&pl);
-        // Change one existing flag in place, when the slot has one. The value
-        // stays within the entry's own width, so the list cannot move.
-        let flag_edit = s.flag_maps().into_iter().flat_map(|m| m.flags).next().map(|mut flag| {
-            flag.value = if flag.value == 1 { 0 } else { 1 };
-            s.set_flag_values(&[flag]).unwrap();
-            flag
-        });
-        // The real table is the full cross-product of the RID list. Change one
+        // Change one existing flag in place. The value stays within the entry's
+        // own width, so the list cannot move. The fixture is expected to have
+        // one, so a silently skipped branch fails here.
+        let mut flag = s
+            .flag_maps()
+            .into_iter()
+            .flat_map(|m| m.flags)
+            .next()
+            .expect("a named flag to rewrite");
+        flag.value = if flag.value == 1 { 0 } else { 1 };
+        s.set_flag_values(&[flag]).unwrap();
+        // The table is the full cross-product of the RID list. Change one
         // existing row's points; the table is dense, so no other byte moves.
-        assert!(ids.support_ids.len() >= 2, "Reliance.bin should provide the support names");
-        let mut support_table = s.support_points(&ids).expect("the real support table is locatable");
+        assert!(ids.support_ids.len() >= 2, "the fixture should provide support names");
+        let mut support_table = s.support_points(ids).expect("the support table is locatable");
         assert_eq!(
             support_table.points.len(),
             ids.support_ids.len() * (ids.support_ids.len() - 1) / 2
@@ -2024,74 +2050,183 @@ mod edits {
         row.points = super::SUPPORT_MAX_POINTS;
         let support_edit = (row.at, row.hash);
         s.set_support_points(&support_table).unwrap();
-        let mut convoy_before = s.convoy().map(|c| {
-            let quantities: Vec<u16> = c
-                .slots
-                .iter()
-                .map(|slot| {
-                    if slot.item_at == 0 {
-                        0
-                    } else {
-                        u16::from_le_bytes([s.payload[c.at + slot.qty_at], s.payload[c.at + slot.qty_at + 1]])
-                    }
-                })
-                .collect();
-            (c, quantities)
-        });
-        if let Some((c, quantities)) = convoy_before.as_mut() {
-            if let Some(index) = c.slots.iter().position(|slot| slot.item_at != 0) {
-                quantities[index] = quantities[index].saturating_add(1).max(1);
-                s.set_convoy_quantities(c, quantities.as_slice()).unwrap();
-            }
-        }
+        let convoy = s.convoy().expect("a convoy");
+        let mut quantities: Vec<u16> = convoy
+            .slots
+            .iter()
+            .map(|slot| {
+                if slot.item_at == 0 {
+                    0
+                } else {
+                    u16::from_le_bytes([s.payload[convoy.at + slot.qty_at], s.payload[convoy.at + slot.qty_at + 1]])
+                }
+            })
+            .collect();
+        let index = convoy
+            .slots
+            .iter()
+            .position(|slot| slot.item_at != 0)
+            .expect("a filled convoy row");
+        quantities[index] = quantities[index].saturating_add(1).max(1);
+        s.set_convoy_quantities(&convoy, quantities.as_slice()).unwrap();
         s.save().unwrap();
-        assert!(dir.join("Auto.orig").is_file());
-        let again = super::Slot::open(&copy).unwrap();
+        assert!(super::with_suffix(copy, ".orig").is_file());
+        let again = super::Slot::open(copy).unwrap();
         assert!(again.verify().is_empty(), "{:?}", again.verify());
         assert_eq!(again.player().unwrap().gold, 123_456);
         assert_eq!(again.player().unwrap().karma, 1234);
-        if let Some(flag) = flag_edit {
-            let after = again
-                .flag_maps()
-                .into_iter()
-                .flat_map(|m| m.flags)
-                .find(|f| f.value_at == flag.value_at)
-                .expect("the edited flag is still in its list");
-            assert_eq!(after.value, flag.value);
-        }
+        let flag_after = again
+            .flag_maps()
+            .into_iter()
+            .flat_map(|m| m.flags)
+            .find(|f| f.value_at == flag.value_at)
+            .expect("the edited flag is still in its list");
+        assert_eq!(flag_after.value, flag.value);
         let (at, hash) = support_edit;
-        let table = again.support_points(&ids).expect("the support table is still locatable");
+        let table = again.support_points(ids).expect("the support table is still locatable");
         let row = table.points.iter().find(|p| p.at == at).expect("the edited support row is still there");
         assert_eq!((row.hash, row.points), (hash, super::SUPPORT_MAX_POINTS));
-        let v = again.units(&ids).into_iter().find(|x| x.at == u.at).unwrap();
+        let v = again.units(ids).into_iter().find(|x| x.at == u.at).unwrap();
         assert_eq!(v.masteries[0].2, 2560);
         assert_eq!(v.items[0].1, other);
-
-        if let Some((at, new)) = class_edit {
-            assert_eq!(
-                u32::from_le_bytes(again.payload[at..at + 4].try_into().unwrap()),
-                new,
-                "the existing class-history entry keeps its slot"
-            );
+        assert_eq!(
+            u32::from_le_bytes(again.payload[class_at..class_at + 4].try_into().unwrap()),
+            new_class,
+            "the existing class-history entry keeps its slot"
+        );
+        let convoy_after = again.convoy().expect("the convoy is still there");
+        for (i, expected) in quantities.iter().enumerate() {
+            let slot = &convoy_after.slots[i];
+            let actual = if slot.item_at == 0 {
+                0
+            } else {
+                u16::from_le_bytes([
+                    again.payload[convoy_after.at + slot.qty_at],
+                    again.payload[convoy_after.at + slot.qty_at + 1],
+                ])
+            };
+            assert_eq!(actual, *expected);
         }
-        if let Some((_, quantities)) = convoy_before {
-            let after = again.convoy().unwrap();
-            for (i, expected) in quantities.iter().enumerate() {
-                let slot = &after.slots[i];
-                let actual = if slot.item_at == 0 {
-                    0
-                } else {
-                    u16::from_le_bytes([again.payload[after.at + slot.qty_at], again.payload[after.at + slot.qty_at + 1]])
-                };
-                assert_eq!(actual, *expected);
-            }
-        }
-        let mut restored = super::Slot::open(&copy).unwrap();
+        let mut restored = super::Slot::open(copy).unwrap();
         assert!(restored.has_original());
         restored.restore_original().unwrap();
         assert_eq!(restored.player().unwrap().gold, original_gold);
-        assert!(dir.join("Auto.pre-restore").is_file());
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(super::with_suffix(copy, ".pre-restore").is_file());
+    }
+
+    /// The ids the synthetic fixture stores: one person, two classes, two
+    /// items, and four support names whose pairs form the dense table.
+    fn synthetic_ids() -> Ids {
+        let mut ids = Ids::default();
+        ids.people.insert(super::id_hash("PID_Unit"), "Unit".into());
+        ids.classes.insert(super::id_hash("JID_Hero"), "Hero".into());
+        ids.classes.insert(super::id_hash("JID_Lord"), "Lord".into());
+        ids.items.insert(super::id_hash("IID_Sword"), "Sword".into());
+        ids.items.insert(super::id_hash("IID_Lance"), "Lance".into());
+        ids.support_ids = ["A", "B", "C", "D"].iter().map(|s| s.to_string()).collect();
+        ids.support_people = ids.support_ids.clone();
+        ids
+    }
+
+    /// The committed synthetic fixture: a payload with a `GameUserData` block
+    /// (player record, one named flag, the dense support table), a unit with
+    /// three masteries, a class-history entry and two items, and a
+    /// `Transporter` block with a convoy of sixteen rows, one of them filled.
+    fn synthetic_payload() -> Vec<u8> {
+        let mut p = vec![0u8; 0x500];
+        let person = super::id_hash("PID_Unit");
+        let hero = super::id_hash("JID_Hero");
+        let sword = super::id_hash("IID_Sword");
+        let lance = super::id_hash("IID_Lance");
+
+        // The block table: GameUserData at 0x100, Transporter at 0x400.
+        let table = 0x20usize;
+        p[..4].copy_from_slice(&((table + 32) as u32).to_le_bytes());
+        p[table..table + 4].copy_from_slice(&super::fnv1_32(b"GameUserData").to_le_bytes());
+        p[table + 4..table + 8].copy_from_slice(&((0x100usize + 32) as u32).to_le_bytes());
+        p[table + 8..table + 12].copy_from_slice(&super::fnv1_32(b"Transporter").to_le_bytes());
+        p[table + 12..table + 16].copy_from_slice(&((0x400usize + 32) as u32).to_le_bytes());
+
+        // GameUserData: end pointer, then the player record (marker 23 at +4).
+        let gud = 0x100usize;
+        p[gud..gud + 4].copy_from_slice(&((0x1A0usize + 32) as u32).to_le_bytes());
+        p[gud + 4] = 23;
+        p[gud + 10..gud + 14].copy_from_slice(&100u32.to_le_bytes());
+        p[gud + 14..gud + 18].copy_from_slice(&5u32.to_le_bytes());
+        p[gud + 19..gud + 23].copy_from_slice(&7u32.to_le_bytes());
+
+        // One named flag: [next pointer][0][u16 count], then [hash][value].
+        let flag = gud + 0x20;
+        let flag_next = flag + 7 + 5;
+        p[flag..flag + 4].copy_from_slice(&(((flag_next + 32) & 0x00FF_FFFF) as u32).to_le_bytes());
+        p[flag + 4] = 0;
+        p[flag + 5..flag + 7].copy_from_slice(&1u16.to_le_bytes());
+        p[flag + 7..flag + 11].copy_from_slice(&0xAAu32.to_le_bytes());
+        p[flag + 11] = 1;
+
+        // The dense support table: every pair of the four names, in order.
+        let names = ["A", "B", "C", "D"];
+        let mut at = gud + 0x40;
+        let mut points = 100u32;
+        for a in 0..names.len() {
+            for b in a + 1..names.len() {
+                p[at..at + 4].copy_from_slice(&super::support_pair_hash(names[a], names[b]).to_le_bytes());
+                p[at + 4..at + 8].copy_from_slice(&points.to_le_bytes());
+                at += 12;
+                points += 100;
+            }
+        }
+
+        // The unit: person and class, nine stats, level 5 / 20 HP, three
+        // masteries, one class-history entry, then two items.
+        let u = 0x200usize;
+        p[u..u + 4].copy_from_slice(&person.to_le_bytes());
+        p[u + 4..u + 8].copy_from_slice(&hero.to_le_bytes());
+        let stats = u + 16;
+        for i in 0..9 {
+            p[stats + 2 * i..stats + 2 * i + 2].copy_from_slice(&(10 + i as u16).to_le_bytes());
+        }
+        let level = stats + 18;
+        p[level] = 5;
+        p[level + 5..level + 9].copy_from_slice(&20u32.to_le_bytes());
+        let mastery = level + 9;
+        p[mastery] = 3;
+        for (i, value) in [100u16, 200, 300].into_iter().enumerate() {
+            p[mastery + 1 + 3 * i] = i as u8;
+            p[mastery + 2 + 3 * i..mastery + 4 + 3 * i].copy_from_slice(&value.to_le_bytes());
+        }
+        let classes = mastery + 1 + 3 * 3;
+        p[classes] = 1;
+        p[classes + 1..classes + 5].copy_from_slice(&hero.to_le_bytes());
+        let items = 0x250usize;
+        p[items..items + 4].copy_from_slice(&1u32.to_le_bytes());
+        p[items + 5] = 2;
+        p[items + 7] = 0x41;
+        p[items + 8..items + 12].copy_from_slice(&sword.to_le_bytes());
+        p[items + 12] = 0x41;
+        p[items + 13..items + 17].copy_from_slice(&lance.to_le_bytes());
+
+        // Transporter: marker 1, a count of sixteen rows, then one 0x41 item
+        // row followed by fifteen empty rows.
+        let t = 0x400usize;
+        let end = t + 7 + 7 + 15 * 2;
+        p[t..t + 4].copy_from_slice(&((end + 32) as u32).to_le_bytes());
+        p[t + 4] = 1;
+        p[t + 5..t + 7].copy_from_slice(&16u16.to_le_bytes());
+        p[t + 7..t + 9].copy_from_slice(&1u16.to_le_bytes());
+        p[t + 9] = 0x41;
+        p[t + 10..t + 14].copy_from_slice(&sword.to_le_bytes());
+        p
+    }
+
+    /// A slot file `Slot::open` reads back, with `payload` inside.
+    fn slot_bytes(payload: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0u8; 0x124];
+        raw[..4].copy_from_slice(&super::MAGIC.to_le_bytes());
+        let zstd_at = raw.len();
+        raw.extend(super::raw_zstd_frame(payload));
+        let slot = super::Slot { path: std::path::PathBuf::from("Auto"), raw, zstd_at, payload: payload.to_vec() };
+        slot.to_bytes()
     }
 }
 

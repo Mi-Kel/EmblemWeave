@@ -46,18 +46,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llvm23
-          key: llvm-23.1.5-win64
+          key: llvm-23.1.5-win64-v3
 
       - name: Install pinned LLVM 23.1.5
         shell: pwsh
         run: |
-          $expected = 'b2be33385ddc86e83511417a060de927ae8b09d1f3017cc3cdce5c73cd5029d7'
-          $archive = Join-Path $env:RUNNER_TEMP 'llvm23.tar.zst'
+          $expected = '62fdada7f6fa2b73856486dfbbdba3d2c1882991621615bcb55c60207611c6d4'
+          $archive = Join-Path $env:RUNNER_TEMP 'llvm23.tar.xz'
           $dest = Join-Path $env:RUNNER_TEMP 'llvm23'
           $bin = Join-Path $dest 'clang+llvm-23.1.5-x86_64-pc-windows-msvc\bin'
+          $marker = Join-Path $dest '.llvm-23.1.5-complete'
 
-          if (-not (Test-Path (Join-Path $bin 'clang-cl.exe'))) {
-            $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/clang%2Bllvm-23.1.5-x86_64-pc-windows-msvc.tar.zst'
+          if (-not (Test-Path $marker) -or -not (Test-Path (Join-Path $bin 'clang-cl.exe'))) {
+            $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/clang%2Bllvm-23.1.5-x86_64-pc-windows-msvc.tar.xz'
             & "$env:SystemRoot\System32\curl.exe" -L --fail --retry 3 --retry-delay 5 -o $archive $url
             if ($LASTEXITCODE -ne 0) { throw "downloading LLVM failed ($LASTEXITCODE)" }
 
@@ -66,10 +67,14 @@ jobs:
               throw "LLVM archive hash mismatch: expected $expected, got $actual"
             }
 
+            # Windows' tar on the 2022 image cannot decompress zstd, but it handles xz natively; the xz archive avoids
+            # depending on an external zstd decoder. The completion marker keeps a partial cache from being reused.
+            if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
             New-Item -ItemType Directory -Force -Path $dest | Out-Null
             & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $dest
             if ($LASTEXITCODE -ne 0) { throw "unpacking LLVM failed ($LASTEXITCODE)" }
             Remove-Item -LiteralPath $archive -Force
+            Set-Content -LiteralPath $marker -Value 'LLVM 23.1.5 extracted from the pinned archive' -Encoding ascii
           }
 
           if (-not (Test-Path (Join-Path $bin 'clang-cl.exe'))) { throw "clang-cl.exe not found in $bin" }

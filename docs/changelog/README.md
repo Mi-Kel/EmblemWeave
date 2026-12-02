@@ -3,12 +3,13 @@
 One file per release, newest first. Each file is what the release notes said, word for word, so the README can stay a
 description of the current state instead of a wall of history.
 
-**0.1.43** is the current public release (2026-11-28); **0.1.42** is superseded.
-The 0.1.43 material, including the issue map and publication checklist, is in
+**0.1.44** is the current public release (2026-12-02); **0.1.43** is superseded.
+The 0.1.43 material, including its issue map and publication checklist, remains in
 [release/0.1.43](../release/0.1.43/README.md).
 
 | Version | Date | In one line |
 | --- | --- | --- |
+| [0.1.44](0.1.44.md) | 2026-12-02 | Complete launcher localization, live graphics validation, the live engine theme palette, NVN handle invalidation, Issue #143 fixes, ultrawide fixes, and scene benchmark tooling. |
 | [0.1.43](0.1.43.md) | 2026-11-28 | Windows SDK 10.0.19041 builds again, the Obelisk Chamber stall has a candidate fix, and the engine picks up the 0.2.12-0.2.13 performance and stability work. |
 | [0.1.42](0.1.42.md) | 2026-11-25 | Cinematic AV1+Opus infrastructure, Find Units optimization, title-return crash mitigation, HDR exit handling (original-state restoration outstanding), and save-directory reconciliation. Field verification remains listed in the release notes. |
 | [0.1.41](0.1.41.md) | 2026-11-20 | A measured performance controller, a Performance page, a themed nine-tab F1 menu, 200% master volume, real Vulkan GPU selection, save portraits and party cheats, and no drag glide. |

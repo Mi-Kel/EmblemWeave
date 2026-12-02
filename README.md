@@ -49,19 +49,15 @@ an in-game menu, and a recompilation pipeline you can watch run.
 You supply the game from your own legally obtained copy. EmblemWeave contains no
 game code, no assets and no keys, and it only ever reads your files.
 
-> **Current release: 0.1.43.** The 0.1.43 package is the current public download. The
-> [0.1.43 changelog](docs/changelog/0.1.43.md) covers Windows SDK 10.0.19041 builds, the Obelisk
-> Chamber stall, and the 0.2.12-0.2.13 engine work. The launcher also builds and runs natively on
-> Linux and starts the Windows engine through Proton; that path is **experimental**. v0.1.43 ships
-> no Linux launcher archive (only the shader translator); the release workflow now builds a
-> launcher-only archive, which carries no engine because a playable engine is built from the
-> player's own dump on Windows. The runtime library builds natively on Linux, but the graphics
-> shell and the game executable do not, and Steam Deck has not been tested by the project. Read
-> [docs/LINUX.md](docs/LINUX.md) before using it. Field limitations from 0.1.42 for #37, #41,
-> #75, #77, #78 and #79 remain documented in the changelog, and the #117 replay chapter-select
-> back-out is still untested. The release material, including the
-> [issue map](docs/release/0.1.43/ISSUE_MAP.md) and [publication checklist](docs/release/0.1.43/PUBLICATION_CHECKLIST.md),
-> lives in [docs/release/0.1.43](docs/release/0.1.43/README.md).
+> **Current release: 0.1.44.** The 0.1.44 Windows package is the current public download.
+> The [0.1.44 changelog](docs/changelog/0.1.44.md) covers complete launcher localization,
+> live graphics validation, the live engine theme palette, safer NVN handle invalidation,
+> and the Issue #143 crash/reorder fixes. The launcher also builds and runs natively on
+> Linux and starts the Windows engine through Proton; that path remains **experimental**.
+> Read [docs/LINUX.md](docs/LINUX.md) before using it. Field limitations from 0.1.42 for
+> #37, #41, #75, #77, #78 and #79 remain documented in the changelog, and the #117 replay
+> chapter-select back-out is still untested. The 0.1.43 release material remains in
+> [docs/release/0.1.43](docs/release/0.1.43/README.md).
 
 ## Documentation
 

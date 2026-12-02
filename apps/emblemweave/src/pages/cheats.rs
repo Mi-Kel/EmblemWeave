@@ -216,9 +216,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
         ui.horizontal(|ui| {
             ui.label(crate::i18n::text("File name"));
-            ui.add(egui::TextEdit::singleline(&mut app.cheats_ui.new_name).hint_text("my-codes").desired_width(200.0));
+            ui.add(egui::TextEdit::singleline(&mut app.cheats_ui.new_name).hint_text(crate::i18n::tr("my-codes")).desired_width(200.0));
         });
-        ui.add(egui::TextEdit::multiline(&mut app.cheats_ui.new_codes).font(egui::TextStyle::Monospace).desired_rows(6).desired_width(f32::INFINITY).hint_text("[Max gold]\n04100000 01234567 0098967F"));
+        ui.add(egui::TextEdit::multiline(&mut app.cheats_ui.new_codes).font(egui::TextStyle::Monospace).desired_rows(6).desired_width(f32::INFINITY).hint_text(crate::i18n::tr("[Max gold]\n04100000 01234567 0098967F")));
         ui.horizontal(|ui| {
             let parsed = cheats::parse_codes(&app.cheats_ui.new_codes);
             let ok = matches!(&parsed, Ok(c) if !c.is_empty());
@@ -396,7 +396,7 @@ fn entry(ui: &mut egui::Ui, p: &crate::theme::Palette, t: &mut TableState, e: &E
                     let value = if g.read(a, &mut buf) { var.format(&buf, e.signed) } else { "??".into() };
                     ui.label(crate::i18n::text(&value).font(theme::mono(13.0)).color(p.ink)).on_hover_text(format!("{a:#x}"));
                     let text = t.edits.entry(e.id.clone()).or_default();
-                    let r = ui.add(egui::TextEdit::singleline(text).desired_width(90.0).hint_text("new value"));
+                    let r = ui.add(egui::TextEdit::singleline(text).desired_width(90.0).hint_text(crate::i18n::tr("new value")));
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         match var.encode(text) {
                             Some(b) => {
@@ -575,11 +575,11 @@ fn toolbox(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             ui.label(crate::i18n::text("Item pickup multiplier").font(theme::semibold(13.0)).color(p.ink))
-                .on_hover_text("Multiplies the quantity the game adds to an existing stack of 2 or more. New rows and one-slot gear are left alone");
+                .on_hover_text(crate::i18n::tr("Multiplies the quantity the game adds to an existing stack of 2 or more. New rows and one-slot gear are left alone"));
             let mut factor = app.cheats_ui.item_factor.max(2);
             if ui
                 .add(egui::DragValue::new(&mut factor).range(2..=9).speed(0.2))
-                .on_hover_text("How many copies a gain becomes (2-9)")
+                .on_hover_text(crate::i18n::tr("How many copies a gain becomes (2-9)"))
                 .changed()
             {
                 app.cheats_ui.item_factor = factor;
@@ -635,7 +635,7 @@ fn toolbox(app: &mut App, ui: &mut egui::Ui) {
             ui.label(crate::i18n::text("Max action points (hold the free-time clock)")
                 .font(theme::semibold(13.0))
                 .color(p.ink))
-                .on_hover_text("Freezes the in-game date and time at the save's current value, so the clock never crosses the six-hour boundaries that spend free-time turns");
+                .on_hover_text(crate::i18n::tr("Freezes the in-game date and time at the save's current value, so the clock never crosses the six-hour boundaries that spend free-time turns"));
         });
         if !app.cheats_ui.clock_status.is_empty() {
             ui.label(crate::i18n::text(&app.cheats_ui.clock_status).size(11.5).color(p.muted));

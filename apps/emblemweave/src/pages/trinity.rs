@@ -399,15 +399,15 @@ fn update_controls(
                 widgets::button(ui, p, &label, can_install)
             };
             let response = if newer_installed {
-                response.on_disabled_hover_text(
+                response.on_disabled_hover_text(crate::i18n::tr(
                     "The installed copy is newer; EmblemWeave will not downgrade it",
-                )
+                ))
             } else {
                 if running {
                     response
-                        .on_disabled_hover_text("Close the game first: it keeps Trinity's DLL open")
+                        .on_disabled_hover_text(crate::i18n::tr("Close the game first: it keeps Trinity's DLL open"))
                 } else if target.is_none() || removed.is_none() {
-                    response.on_disabled_hover_text("The game's mods folder is not available")
+                    response.on_disabled_hover_text(crate::i18n::tr("The game's mods folder is not available"))
                 } else {
                     response
                 }

@@ -2159,7 +2159,7 @@ fn create_dialog(
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut d.name)
-                        .hint_text("Run A, before the choice")
+                        .hint_text(crate::i18n::tr("Run A, before the choice"))
                         .desired_width(260.0),
                 );
             });
@@ -2378,7 +2378,7 @@ fn rename_dialog(
         |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut d.name)
-                    .hint_text("New name")
+                    .hint_text(crate::i18n::tr("New name"))
                     .desired_width(360.0),
             );
             if let Some(e) = &d.error {
@@ -3447,7 +3447,7 @@ fn class_picker(
             let mut filter: String = ui.data_mut(|d| d.get_temp(filter_id).unwrap_or_default());
             ui.add(
                 egui::TextEdit::singleline(&mut filter)
-                    .hint_text("search")
+                    .hint_text(crate::i18n::tr("search"))
                     .desired_width(170.0),
             );
             ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
@@ -3518,7 +3518,7 @@ fn item_picker(
             let mut filter: String = ui.data_mut(|d| d.get_temp(filter_id).unwrap_or_default());
             ui.add(
                 egui::TextEdit::singleline(&mut filter)
-                    .hint_text("search")
+                    .hint_text(crate::i18n::tr("search"))
                     .desired_width(240.0),
             );
             ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));

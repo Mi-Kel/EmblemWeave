@@ -381,7 +381,7 @@ fn controls(ui: &mut egui::Ui, p: &Palette, install: &Install, state: &mut Ui, a
             act.open = true;
         }
         if widgets::button(ui, p, "Software rendering", can_open && !busy)
-            .on_hover_text("Starts ReWeaver with --software, its documented fallback for graphics driver crashes")
+            .on_hover_text(crate::i18n::tr("Starts ReWeaver with --software, its documented fallback for graphics driver crashes"))
             .clicked()
         {
             act.software = true;
@@ -419,7 +419,7 @@ fn controls(ui: &mut egui::Ui, p: &Palette, install: &Install, state: &mut Ui, a
                         act.install = true;
                     }
                 } else if running {
-                    button.on_hover_text("Close ReWeaver first");
+                    button.on_hover_text(crate::i18n::tr("Close ReWeaver first"));
                 }
             }
         }

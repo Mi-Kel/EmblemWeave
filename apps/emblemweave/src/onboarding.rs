@@ -232,7 +232,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.add_space(4.0);
                     ui.label(crate::i18n::text("Or paste the engine folder path:").size(11.0).color(p.body));
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut engine_path).hint_text("…/engine/fefw-recomp").desired_width(380.0).font(theme::mono(11.5)));
+                        ui.add(egui::TextEdit::singleline(&mut engine_path).hint_text(crate::i18n::tr("…/engine/fefw-recomp")).desired_width(380.0).font(theme::mono(11.5)));
                         if widgets::button(ui, &p, "Use this path", true).clicked() {
                             action.set(Some(Action::UseEnginePath));
                         }

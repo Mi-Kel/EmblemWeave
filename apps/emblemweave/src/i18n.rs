@@ -261,6 +261,16 @@ pub fn text(text: impl AsRef<str>) -> RichText {
     RichText::new(tr(text.as_ref()))
 }
 
+/// Translate a template and then fill its named `{placeholders}`. Translators
+/// can reorder the placeholders because substitution happens after lookup.
+pub fn tr_args(template: &str, args: &[(&str, String)]) -> String {
+    let mut out = tr(template);
+    for (name, value) in args {
+        out = out.replace(&format!("{{{name}}}"), value);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +324,17 @@ mod tests {
         assert_eq!(tr("BUILD"), "Compilation");
         assert_eq!(tr("SETTINGS"), "Paramètres");
         set_language(Language::English);
+    }
+
+    #[test]
+    fn named_placeholders_are_filled_after_translation() {
+        let _guard = LANGUAGE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        set_language(Language::English);
+        let text = tr_args(
+            "{gpu} has {vram} of reported video memory.",
+            &[("gpu", "Test GPU".into()), ("vram", "8 GB".into())],
+        );
+        assert_eq!(text, "Test GPU has 8 GB of reported video memory.");
     }
 
     #[test]

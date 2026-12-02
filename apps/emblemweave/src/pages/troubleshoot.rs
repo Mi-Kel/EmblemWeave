@@ -249,32 +249,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
         ui.label(
-            egui::RichText::new(
+            crate::i18n::text(
                 "Copy or save this before opening an issue. It includes the detected Vulkan adapters and driver versions, system memory, the complete launcher graphics configuration, the Safe Graphics recovery snapshot, ReShade state and the shader/pipeline cache files. It is generated locally and is never uploaded automatically. The Windows profile path is replaced with %USERPROFILE%.",
             )
             .size(12.5)
             .color(p.body),
         );
-        match profiles {
+        match profiles.as_deref() {
             None => {
                 ui.label(
-                    egui::RichText::new("Reading the Vulkan GPU profile in the background. Copy and Save become available when the scan finishes.")
+                    crate::i18n::text("Reading the Vulkan GPU profile in the background. Copy and Save become available when the scan finishes.")
                         .size(11.5)
                         .color(p.muted),
                 );
             }
             Some([]) => {
                 ui.label(
-                    egui::RichText::new("No Vulkan 1.3 adapter is available. Diagnostics will report the GPU as unknown rather than guess.")
+                    crate::i18n::text("No Vulkan 1.3 adapter is available. Diagnostics will report the GPU as unknown rather than guess.")
                         .size(11.5)
                         .color(p.warn),
                 );
             }
             Some(ready) => {
                 ui.label(
-                    egui::RichText::new(format!("GPU profile ready: {} Vulkan adapter(s) detected.", ready.len()))
-                        .size(11.5)
-                        .color(p.ok),
+                    egui::RichText::new(crate::i18n::tr_args(
+                        "GPU profile ready: {count} Vulkan adapter(s) detected.",
+                        &[("count", ready.len().to_string())],
+                    ))
+                    .size(11.5)
+                    .color(p.ok),
                 );
             }
         }
@@ -282,18 +285,39 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let ready = profiles.is_some();
         ui.horizontal_wrapped(|ui| {
             if widgets::button(ui, &p, "Copy graphics diagnostics", ready).clicked() {
-                let text = crate::crash_report::graphics_diagnostics(&app.config, profiles.unwrap_or_default());
+                let text = crate::crash_report::graphics_diagnostics(
+                    &app.config,
+                    profiles.as_deref().unwrap_or_default(),
+                );
                 ui.ctx().copy_text(text);
-                app.notify("Graphics diagnostics copied to the clipboard", Tone::Ok);
+                app.notify(crate::i18n::tr("Graphics diagnostics copied to the clipboard"), Tone::Ok);
             }
             if widgets::button(ui, &p, "Save graphics diagnostics", ready).clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name("emblemweave-graphics-diagnostics.txt")
                     .save_file()
                 {
-                    match std::fs::write(&path, crate::crash_report::graphics_diagnostics(&app.config, profiles.unwrap_or_default())) {
-                        Ok(()) => app.notify(format!("Graphics diagnostics written to {}", path.display()), Tone::Ok),
-                        Err(e) => app.notify(format!("Could not write the diagnostics: {e}"), Tone::Bad),
+                    match std::fs::write(
+                        &path,
+                        crate::crash_report::graphics_diagnostics(
+                            &app.config,
+                            profiles.as_deref().unwrap_or_default(),
+                        ),
+                    ) {
+                        Ok(()) => app.notify(
+                            crate::i18n::tr_args(
+                                "Graphics diagnostics written to {path}",
+                                &[("path", path.display().to_string())],
+                            ),
+                            Tone::Ok,
+                        ),
+                        Err(e) => app.notify(
+                            crate::i18n::tr_args(
+                                "Could not write the diagnostics: {error}",
+                                &[("error", e.to_string())],
+                            ),
+                            Tone::Bad,
+                        ),
                     }
                 }
             }
@@ -301,20 +325,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if let Some(dir) = crate::engine::run_dir() {
                     let _ = std::process::Command::new("explorer").arg(dir).spawn();
                 } else {
-                    app.notify("The run folder is not available yet. Build or start the game once.", Tone::Warn);
+                    app.notify(
+                        crate::i18n::tr("The run folder is not available yet. Build or start the game once."),
+                        Tone::Warn,
+                    );
                 }
             }
         });
         if let Some(latest) = crate::crash_report::latest() {
             ui.add_space(theme::SPACE_XS);
             ui.label(
-                egui::RichText::new(format!("Latest automatic crash report: {}", latest.display()))
-                    .font(theme::mono(11.0))
-                    .color(p.muted),
+                crate::i18n::text(crate::i18n::tr_args(
+                    "Latest automatic crash report: {path}",
+                    &[("path", latest.display().to_string())],
+                ))
+                .font(theme::mono(11.0))
+                .color(p.muted),
             );
         } else {
             ui.add_space(theme::SPACE_XS);
-            ui.label(egui::RichText::new("No automatic crash report has been written yet.").size(11.5).color(p.muted));
+            ui.label(crate::i18n::text("No automatic crash report has been written yet.").size(11.5).color(p.muted));
         }
     });
 
@@ -334,7 +364,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .clicked()
             {
                 app.config.graphics.present_guard = "Always on".into();
-                app.note("Safe present mode is on: the next start avoids the immediate present path", Tone::Ok);
+                app.note(
+                    crate::i18n::tr("Safe present mode is on: the next start avoids the immediate present path"),
+                    Tone::Ok,
+                );
             }
             if widgets::button(ui, &p, "Open Graphics", true).clicked() {
                 app.open(Page::Graphics);

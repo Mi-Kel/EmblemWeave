@@ -375,7 +375,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let engine_path_id = egui::Id::new("setup-engine-path");
         let mut typed = ui.ctx().data(|d| d.get_temp::<String>(engine_path_id)).unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut typed).hint_text("…/engine/fefw-recomp").desired_width(360.0));
+            ui.add(egui::TextEdit::singleline(&mut typed).hint_text(crate::i18n::tr("…/engine/fefw-recomp")).desired_width(360.0));
             if widgets::button(ui, &p, "Use this path", true).clicked() {
                 let text = typed.trim().to_string();
                 if text.is_empty() {

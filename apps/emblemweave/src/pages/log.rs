@@ -197,7 +197,7 @@ fn view(app: &mut App, ui: &mut egui::Ui, in_window: bool) {
         ui.checkbox(&mut s.show_warn, crate::i18n::text(format!("Warnings ({warns})")).color(p.warn));
         ui.checkbox(&mut s.show_error, crate::i18n::text(format!("Errors ({errors})")).color(p.bad));
         ui.separator();
-        ui.add(egui::TextEdit::singleline(&mut s.search).hint_text("search").desired_width(180.0));
+        ui.add(egui::TextEdit::singleline(&mut s.search).hint_text(crate::i18n::tr("search")).desired_width(180.0));
         ui.checkbox(&mut s.follow, crate::i18n::text("Follow"));
     });
     ui.horizontal(|ui| {

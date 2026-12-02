@@ -313,7 +313,7 @@ fn benchmark_tab(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
                 begin = Some(Mode::Quick);
             }
             if widgets::button(ui, p, "Extended benchmark · 15 min", ready && !session_running)
-                .on_hover_text("A longer observation window; you will be asked to confirm before the game starts")
+                .on_hover_text(crate::i18n::tr("A longer observation window; you will be asked to confirm before the game starts"))
                 .clicked()
             {
                 app.lab.confirm_extended = true;
@@ -572,7 +572,7 @@ fn recommend_tab(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
             ui.label(crate::i18n::text(format!("• {reason}")).size(11.5).color(p.body));
         }
         ui.label(
-            egui::RichText::new("Advisory only: a passing assessment does not guarantee that every scene, shader or future driver state is stable. The engine still validates the configuration at launch and keeps a rollback snapshot.")
+            crate::i18n::text("Advisory only: a passing assessment does not guarantee that every scene, shader or future driver state is stable. The engine still validates the configuration at launch and keeps a rollback snapshot.")
                 .size(11.0)
                 .color(p.muted),
         );
@@ -614,7 +614,7 @@ fn recommend_tab(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
                     app.lab.confirm_apply = true;
                 }
                 if widgets::button(ui, p, "Restore previous settings", true)
-                    .on_hover_text("Restores graphics and performance values saved before the last approved Lab change")
+                    .on_hover_text(crate::i18n::tr("Restores graphics and performance values saved before the last approved Lab change"))
                     .clicked()
                 {
                     app.lab.confirm_restore = true;
@@ -748,7 +748,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         "Performance Lab",
         "Measure this PC and the real engine, understand the memory budget, and approve changes only when the evidence supports them.",
     );
-    app.lab.refresh_profile(&app.config, false);
+    if app.lab.refresh_profile(&app.config, false) {
+        // The first Vulkan scan runs on a worker. Keep the page repainting while
+        // it is pending; refresh_profile will pick the adapters up on the next
+        // frame after the scan lands.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
     ui.horizontal(|ui| {
         tab_button(app, ui, labb::Tab::Profile, "System Profile");
         tab_button(app, ui, labb::Tab::Benchmark, "Benchmark");

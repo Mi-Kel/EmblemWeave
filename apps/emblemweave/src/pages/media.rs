@@ -118,6 +118,14 @@ fn standard_graphics(app: &mut App, ui: &mut egui::Ui) {
         "Graphics",
         "A few practical presets, with the display and picture controls most players need.",
     );
+    // Show graphics configuration validation warnings in real-time
+    let (gfx_warnings, gfx_errors) = crate::engine::validate_graphics_config(&app.config.graphics);
+    for w in &gfx_warnings {
+        widgets::pending_note(ui, &p, w);
+    }
+    for e in &gfx_errors {
+        widgets::status_line(ui, &p, Tone::Bad, "Graphics configuration error", e);
+    }
     widgets::pending_note(
         ui,
         &p,
@@ -315,6 +323,14 @@ fn advanced_graphics(app: &mut App, ui: &mut egui::Ui) {
     let p = app.config.theme.palette();
     let sdk = crate::engine::sdk();
     widgets::page_header(ui, &p, "Graphics", "Display and rendering options for the game's integrated engine, plus the optional ReShade layer.");
+    // Show graphics configuration validation warnings in real-time
+    let (gfx_warnings, gfx_errors) = crate::engine::validate_graphics_config(&app.config.graphics);
+    for w in &gfx_warnings {
+        widgets::pending_note(ui, &p, w);
+    }
+    for e in &gfx_errors {
+        widgets::status_line(ui, &p, Tone::Bad, "Graphics configuration error", e);
+    }
     widgets::pending_note(
         ui,
         &p,

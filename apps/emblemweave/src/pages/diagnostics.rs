@@ -224,7 +224,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if widgets::button(ui, &p, "Export report…", true).clicked() {
                 export(app);
             }
-            ui.add(egui::TextEdit::singleline(&mut app.diag_filter).hint_text("🔍 Filter").desired_width(220.0));
+            ui.add(egui::TextEdit::singleline(&mut app.diag_filter).hint_text(crate::i18n::tr("🔍 Filter")).desired_width(220.0));
         });
     });
     ui.add_space(theme::SPACE_M);

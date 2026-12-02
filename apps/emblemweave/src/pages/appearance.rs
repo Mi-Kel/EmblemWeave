@@ -142,7 +142,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(s) = chosen {
         app.config.theme = s;
-        app.note(format!("Theme set to {}", s.label()), Tone::Neutral);
+        app.note(
+            crate::i18n::tr("Theme set to {}").replace("{}", s.label()),
+            Tone::Neutral,
+        );
     }
 }
 

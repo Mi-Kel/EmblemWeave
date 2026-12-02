@@ -6245,49 +6245,63 @@ pub fn validate_graphics_config(graphics: &crate::config::Graphics) -> (Vec<Stri
     // page could. These are errors rather than warnings because they have no
     // meaningful runtime fallback.
     if !graphics.render_scale.is_finite() || !(0.5..=2.0).contains(&graphics.render_scale) {
-        errors.push(format!("Render scale {:.2}× is outside 0.50..2.00", graphics.render_scale));
+        errors.push(crate::i18n::tr_args(
+            "Render scale {scale}× is outside 0.50..2.00",
+            &[("scale", format!("{:.2}", graphics.render_scale))],
+        ));
     }
     if !(25..=100).contains(&graphics.scene_scale) {
-        errors.push(format!("Scene scale {}% is outside 25..100", graphics.scene_scale));
+        errors.push(crate::i18n::tr_args(
+            "Scene scale {percent}% is outside 25..100",
+            &[("percent", graphics.scene_scale.to_string())],
+        ));
     }
     if !(24..=360).contains(&graphics.frame_limit) {
-        errors.push(format!("Frame limit {} is outside 24..360", graphics.frame_limit));
+        errors.push(crate::i18n::tr_args(
+            "Frame limit {limit} is outside 24..360",
+            &[("limit", graphics.frame_limit.to_string())],
+        ));
     }
     if graphics.compile_threads > 8 {
-        errors.push(format!("Compile thread count {} is outside 0..8", graphics.compile_threads));
+        errors.push(crate::i18n::tr_args(
+            "Compile thread count {count} is outside 0..8",
+            &[("count", graphics.compile_threads.to_string())],
+        ));
     }
     if graphics.resolution.trim().is_empty() || graphics.display_mode.trim().is_empty() {
-        errors.push("Resolution and display mode must not be empty".into());
+        errors.push(crate::i18n::tr(
+            "Resolution and display mode must not be empty",
+        ));
     }
 
     // Validate upscaler selection
     match graphics.upscaling.as_str() {
         "FSR 4.1.2" => {
             if !sdk.fsr4() {
-                warnings.push(
-                    "FSR 4.1.2 selected but FidelityFX SDK 2.4 loader pair not found; the engine will fall back to FSR 3.1 or FSR 1.0".into()
-                );
+                warnings.push(crate::i18n::tr(
+                    "FSR 4.1.2 selected but FidelityFX SDK 2.4 loader pair not found; the engine will fall back to FSR 3.1 or FSR 1.0",
+                ));
             }
         }
         "FSR 3.1" => {
             if sdk.fsr3.is_none() {
-                warnings.push(
-                    "FSR 3.1 selected but FidelityFX DLLs not found; the engine will fall back to FSR 1.0".into()
-                );
+                warnings.push(crate::i18n::tr(
+                    "FSR 3.1 selected but FidelityFX DLLs not found; the engine will fall back to FSR 1.0",
+                ));
             }
         }
         "DLSS" | "DLAA" => {
             if sdk.dlss.is_none() {
-                warnings.push(
-                    "DLSS/DLAA selected but NVIDIA Streamline DLLs not found; the engine will use its own upscaler".into()
-                );
+                warnings.push(crate::i18n::tr(
+                    "DLSS/DLAA selected but NVIDIA Streamline DLLs not found; the engine will use its own upscaler",
+                ));
             }
         }
         "XeSS" => {
             if sdk.xess.is_none() {
-                warnings.push(
-                    "XeSS selected but libxess.dll not found; the engine will use its own upscaler".into()
-                );
+                warnings.push(crate::i18n::tr(
+                    "XeSS selected but libxess.dll not found; the engine will use its own upscaler",
+                ));
             }
         }
         "NVIDIA Image Scaling" => {
@@ -6297,7 +6311,10 @@ pub fn validate_graphics_config(graphics: &crate::config::Graphics) -> (Vec<Stri
             // Always available
         }
         _ => {
-            warnings.push(format!("Unknown upscaler '{}'; will use Off", graphics.upscaling));
+            warnings.push(crate::i18n::tr_args(
+                "Unknown upscaler '{name}'; will use Off",
+                &[("name", graphics.upscaling.clone())],
+            ));
         }
     }
 
@@ -6305,31 +6322,34 @@ pub fn validate_graphics_config(graphics: &crate::config::Graphics) -> (Vec<Stri
     match graphics.frame_gen.as_str() {
         "FSR 3 Frame Generation" => {
             if !sdk.fsr_framegen() {
-                warnings.push(
-                    "FSR 3 Frame Generation selected but amd_fidelityfx_vk.dll (FidelityFX SDK v1.1.4) not found; frame generation will be disabled".into()
-                );
+                warnings.push(crate::i18n::tr(
+                    "FSR 3 Frame Generation selected but amd_fidelityfx_vk.dll (FidelityFX SDK v1.1.4) not found; frame generation will be disabled",
+                ));
             }
             if graphics.vsync {
-                warnings.push(
-                    "FSR 3 Frame Generation requires VSync off; the engine will ignore VSync when frame generation is active".into()
-                );
+                warnings.push(crate::i18n::tr(
+                    "FSR 3 Frame Generation requires VSync off; the engine will ignore VSync when frame generation is active",
+                ));
             }
         }
         "DLSS Frame Generation" => {
             if !sdk.dlss_framegen() {
-                warnings.push(
-                    "DLSS Frame Generation selected but Streamline frame generation DLLs not found; frame generation will be disabled".into()
-                );
+                warnings.push(crate::i18n::tr(
+                    "DLSS Frame Generation selected but Streamline frame generation DLLs not found; frame generation will be disabled",
+                ));
             }
             if graphics.vsync {
-                warnings.push(
-                    "DLSS Frame Generation requires VSync off; the engine will ignore VSync when frame generation is active".into()
-                );
+                warnings.push(crate::i18n::tr(
+                    "DLSS Frame Generation requires VSync off; the engine will ignore VSync when frame generation is active",
+                ));
             }
         }
         "Off" => {}
         _ => {
-            warnings.push(format!("Unknown frame generation mode '{}'; will use Off", graphics.frame_gen));
+            warnings.push(crate::i18n::tr_args(
+                "Unknown frame generation mode '{mode}'; will use Off",
+                &[("mode", graphics.frame_gen.clone())],
+            ));
         }
     }
 
@@ -6341,9 +6361,9 @@ pub fn validate_graphics_config(graphics: &crate::config::Graphics) -> (Vec<Stri
     {
         // It's a specific device name - check if it exists
         if !devices.iter().any(|d| d.name.eq_ignore_ascii_case(&graphics.gpu)) {
-            warnings.push(format!(
-                "Selected GPU '{}' not detected; the engine will use its default GPU",
-                graphics.gpu
+            warnings.push(crate::i18n::tr_args(
+                "Selected GPU '{gpu}' not detected; the engine will use its default GPU",
+                &[("gpu", graphics.gpu.clone())],
             ));
         }
     }
@@ -6351,16 +6371,16 @@ pub fn validate_graphics_config(graphics: &crate::config::Graphics) -> (Vec<Stri
     // Validate video decoder
     if graphics.video_decoder == "FFmpeg (libavcodec)" {
         if sdk.ffmpeg.is_none() {
-            warnings.push(
-                "FFmpeg video decoder selected but runtime not installed; the engine will use dav1d (CPU)".into()
-            );
+            warnings.push(crate::i18n::tr(
+                "FFmpeg video decoder selected but runtime not installed; the engine will use dav1d (CPU)",
+            ));
         } else if graphics.video_hwaccel {
             // Check if the selected GPU supports AV1 decode
             if let Some(device) = video_hw::selected_device(&graphics.gpu, devices) {
                 if !device.av1_decode {
-                    warnings.push(format!(
-                        "GPU '{}' does not report AV1 hardware decode; D3D11VA will fall back to dav1d",
-                        device.name
+                    warnings.push(crate::i18n::tr_args(
+                        "GPU '{gpu}' does not report AV1 hardware decode; D3D11VA will fall back to dav1d",
+                        &[("gpu", device.name.clone())],
                     ));
                 }
             }
@@ -6369,38 +6389,44 @@ pub fn validate_graphics_config(graphics: &crate::config::Graphics) -> (Vec<Stri
 
     // Validate render scale
     if graphics.render_scale > 2.0 {
-        warnings.push(format!(
-            "Render scale {:.2}× is very high and may exhaust VRAM; consider 2.0× or lower",
-            graphics.render_scale
+        warnings.push(crate::i18n::tr_args(
+            "Render scale {scale}× is very high and may exhaust VRAM; consider 2.0× or lower",
+            &[("scale", format!("{:.2}", graphics.render_scale))],
         ));
     }
     if graphics.render_scale < 0.5 {
-        warnings.push(format!(
-            "Render scale {:.2}× is very low and may produce poor image quality",
-            graphics.render_scale
+        warnings.push(crate::i18n::tr_args(
+            "Render scale {scale}× is very low and may produce poor image quality",
+            &[("scale", format!("{:.2}", graphics.render_scale))],
         ));
     }
 
     // Validate scene scale
     if graphics.scene_scale < 50 {
-        warnings.push(format!(
-            "Scene scale {}% is very low and may produce significant blur; consider 50% or higher",
-            graphics.scene_scale
+        warnings.push(crate::i18n::tr_args(
+            "Scene scale {percent}% is very low and may produce significant blur; consider 50% or higher",
+            &[("percent", graphics.scene_scale.to_string())],
         ));
     }
 
     // Check for incompatible combinations
     if graphics.frame_gen != "Off" && graphics.upscaling == "Off" {
-        warnings.push("Frame generation requires an upscaler to be selected; frame generation will be disabled".into());
+        warnings.push(crate::i18n::tr(
+            "Frame generation requires an upscaler to be selected; frame generation will be disabled",
+        ));
     }
 
     // ReShade warning
     if graphics.re_shade {
         let reshade_status = reshade_status();
         if !reshade_status.installed {
-            warnings.push("ReShade is enabled in EmblemWeave but not installed on this system; it will be silently ignored".into());
+            warnings.push(crate::i18n::tr(
+                "ReShade is enabled in EmblemWeave but not installed on this system; it will be silently ignored",
+            ));
         } else if !reshade_status.enabled {
-            warnings.push("ReShade is enabled but this build's fefw.exe is not registered in ReShadeApps.ini; run ReShade setup for this executable".into());
+            warnings.push(crate::i18n::tr(
+                "ReShade is enabled but this build's fefw.exe is not registered in ReShadeApps.ini; run ReShade setup for this executable",
+            ));
         }
     }
 

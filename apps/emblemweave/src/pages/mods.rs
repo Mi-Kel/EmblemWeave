@@ -735,7 +735,7 @@ fn settings_button(ui: &mut egui::Ui, p: &theme::Palette, m: &Mod, files: &[Stri
         return;
     }
     let id = ui.make_persistent_id(("mod-settings", &m.path));
-    let b = widgets::button(ui, p, "Settings", true).on_hover_text("This mod's settings files");
+    let b = widgets::button(ui, p, "Settings", true).on_hover_text(crate::i18n::tr("This mod's settings files"));
     if b.clicked() {
         ui.memory_mut(|mem| mem.toggle_popup(id));
     }
@@ -1762,7 +1762,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         ui.label(RichText::new("Updating…").size(12.5).color(p.muted));
                     } else if let Some((_, g, f)) = update {
                         if widgets::button(ui, &p, "Skip", true)
-                            .on_hover_text("Don't offer this upload again; a newer one will still be offered")
+                            .on_hover_text(crate::i18n::tr("Don't offer this upload again; a newer one will still be offered"))
                             .clicked()
                         {
                             skip = Some((m.clone(), f.date));
@@ -1879,7 +1879,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         delete = Some(i);
                     }
                     if widgets::button(ui, &p, "Update", true)
-                        .on_hover_text("Save the mods that are on now into this profile")
+                        .on_hover_text(crate::i18n::tr("Save the mods that are on now into this profile"))
                         .clicked()
                     {
                         overwrite = Some(i);
@@ -1896,7 +1896,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.add_space(theme::SPACE_S);
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut app.mods_ui.profile_name).hint_text("Profile name").desired_width(220.0));
+            ui.add(egui::TextEdit::singleline(&mut app.mods_ui.profile_name).hint_text(crate::i18n::tr("Profile name")).desired_width(220.0));
             let named = !app.mods_ui.profile_name.trim().is_empty();
             if widgets::button(ui, &p, "Save the mods that are on", named).clicked() {
                 let name = app.mods_ui.profile_name.trim().to_string();
@@ -2005,7 +2005,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             // While a question is open, keys go to the dialog, not to this field behind it.
-            ui.add_enabled(!app.mods_ui.asking(), egui::TextEdit::singleline(&mut app.mods_ui.link).hint_text("https://gamebanana.com/mods/…").desired_width(320.0));
+            ui.add_enabled(!app.mods_ui.asking(), egui::TextEdit::singleline(&mut app.mods_ui.link).hint_text(crate::i18n::tr("https://gamebanana.com/mods/…")).desired_width(320.0));
             let id = mods::gb_id(&app.mods_ui.link);
             if widgets::button(ui, &p, "Install from GameBanana", id.is_some_and(|i| !app.mods_ui.working_on(i))).clicked() {
                 let id = id.unwrap();
@@ -2090,7 +2090,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     } else if row == Row::Another {
                         // Its page has several current files: the file picker asks, marking the installed ones.
                         if widgets::button(ui, &p, row.label(), true)
-                            .on_hover_text("Choose more files of this mod's page; the ones you have are marked (installed)")
+                            .on_hover_text(crate::i18n::tr("Choose more files of this mod's page; the ones you have are marked (installed)"))
                             .clicked()
                         {
                             another = Some(m.id);
@@ -2103,7 +2103,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         // meant for another row must not install a second copy.
                         ui.horizontal(|ui| {
                             if widgets::primary_button(ui, &p, "Install a second copy?", true)
-                                .on_hover_text("Installs another copy or another file of this mod beside the one you have. A copy of a mod that is on comes in switched off.")
+                                .on_hover_text(crate::i18n::tr("Installs another copy or another file of this mod beside the one you have. A copy of a mod that is on comes in switched off."))
                                 .clicked()
                             {
                                 fetch = Some(m.id);
@@ -2114,7 +2114,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             }
                         });
                     } else if widgets::button(ui, &p, row.label(), true)
-                        .on_hover_text("Installs another copy or another file of this mod beside the one you have; asks first")
+                        .on_hover_text(crate::i18n::tr("Installs another copy or another file of this mod beside the one you have; asks first"))
                         .clicked()
                     {
                         again = Some(Again { id: m.id, started: STARTED.load(std::sync::atomic::Ordering::Relaxed) });

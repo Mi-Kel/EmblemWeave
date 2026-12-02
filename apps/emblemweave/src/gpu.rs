@@ -79,7 +79,7 @@ pub fn profiles() -> Vec<Profile> {
     platform::profiles()
 }
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Cached GPU device list with background scanning, similar to the Mods page pattern.
@@ -100,7 +100,7 @@ static GPU_CACHE: Mutex<GpuCache> = Mutex::new(GpuCache {
 
 /// Cached GPU profiles (detailed info for the Lab) with background scanning.
 struct GpuProfileCache {
-    profiles: Option<Vec<Profile>>,
+    profiles: Option<Arc<[Profile]>>,
     scan_started: bool,
     last_scan: Option<Instant>,
 }
@@ -144,11 +144,12 @@ pub fn cached() -> Option<&'static [Device]> {
 /// immediately; it never loads the Vulkan loader or an ICD on the calling
 /// thread. On the UI thread that load has crashed AMD's OpenGL driver at the
 /// next `wglMakeCurrent` on a hybrid laptop when NVIDIA's ICD was present.
-/// Later calls return the cached result; a refresh runs on a worker after
-/// `GPU_SCAN_TTL`.
-pub fn cached_profiles() -> Option<&'static [Profile]> {
+/// Later calls return an owned snapshot of the cached result; a refresh runs on
+/// a worker after `GPU_SCAN_TTL`. The snapshot keeps its profiles alive even if
+/// a rescan replaces the cache.
+pub fn cached_profiles() -> Option<Arc<[Profile]>> {
     let mut cache = GPU_PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    // Check TTL and trigger background rescan BEFORE borrowing profiles
+    // Check TTL and trigger background rescan BEFORE cloning the snapshot.
     let should_rescan = cache.profiles.is_some()
         && cache.last_scan.is_some_and(|last| last.elapsed() >= GPU_SCAN_TTL)
         && !cache.scan_started;
@@ -156,7 +157,7 @@ pub fn cached_profiles() -> Option<&'static [Profile]> {
         start_background_profile_scan(&mut cache);
     }
     if let Some(profiles) = cache.profiles.as_ref() {
-        return Some(unsafe { std::mem::transmute::<&[Profile], &'static [Profile]>(profiles.as_slice()) });
+        return Some(Arc::clone(profiles));
     }
     if !cache.scan_started {
         start_background_profile_scan(&mut cache);
@@ -178,7 +179,7 @@ fn start_background_scan(cache: &mut GpuCache) {
 fn start_background_profile_scan(cache: &mut GpuProfileCache) {
     cache.scan_started = true;
     std::thread::spawn(|| {
-        let profiles = profiles();
+        let profiles: Arc<[Profile]> = profiles().into();
         let mut guard = GPU_PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         guard.profiles = Some(profiles);
         guard.scan_started = false;
@@ -572,5 +573,55 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod profile_cache_tests {
+    use super::{cached_profiles, Device, Profile, GPU_PROFILE_CACHE};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn profile(name: &str) -> Profile {
+        Profile {
+            device: Device {
+                name: name.into(),
+                kind: "Discrete",
+                vram_mb: 8192,
+                av1_decode: true,
+            },
+            vendor: "Test".into(),
+            vendor_id: 0x1234,
+            device_id: 0x5678,
+            api_version: "Vulkan 1.3.0".into(),
+            driver: "test-driver".into(),
+            extensions: Vec::new(),
+            heaps: Vec::new(),
+        }
+    }
+
+    fn store(profiles: Vec<Profile>) {
+        let mut cache = GPU_PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.profiles = Some(Arc::from(profiles));
+        cache.scan_started = false;
+        cache.last_scan = Some(Instant::now());
+    }
+
+    #[test]
+    fn a_cached_profile_snapshot_survives_a_rescan() {
+        store(vec![profile("Old Adapter")]);
+        let snapshot = cached_profiles().expect("profiles were just cached");
+
+        // A background scan replaces the cache entry. The caller's snapshot
+        // must keep the old profiles alive instead of borrowing the cache.
+        store(vec![profile("New Adapter")]);
+
+        assert_eq!(snapshot[0].device.name, "Old Adapter");
+        assert_eq!(
+            cached_profiles().expect("the replacement was cached")[0]
+                .device
+                .name,
+            "New Adapter"
+        );
     }
 }

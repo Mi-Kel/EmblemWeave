@@ -1157,21 +1157,21 @@ fn parse_scans(script: &str) -> (Vec<AobScan>, bool) {
 }
 
 fn parse_entry(n: roxmltree::Node) -> Entry {
-    let text = |tag: &str| n.children().find(|c| c.has_tag_name(tag)).and_then(|c| c.text()).unwrap_or("").to_string();
-    let vt = text("VariableType");
-    let (scans, unsupported) = if vt == "Auto Assembler Script" { parse_scans(&text("AssemblerScript")) } else { (Vec::new(), false) };
+    let xml_text = |tag: &str| n.children().find(|c| c.has_tag_name(tag)).and_then(|c| c.text()).unwrap_or("").to_string();
+    let vt = xml_text("VariableType");
+    let (scans, unsupported) = if vt == "Auto Assembler Script" { parse_scans(&xml_text("AssemblerScript")) } else { (Vec::new(), false) };
     let children = n
         .children()
         .find(|c| c.has_tag_name("CheatEntries"))
         .map(|c| c.children().filter(|e| e.has_tag_name("CheatEntry")).map(parse_entry).collect())
         .unwrap_or_default();
     Entry {
-        id: text("ID"),
-        description: text("Description").trim().trim_matches('"').to_string(),
+        id: xml_text("ID"),
+        description: xml_text("Description").trim().trim_matches('"').to_string(),
         var: VarType::parse(&vt),
-        address: text("Address").trim().to_string(),
-        signed: text("ShowAsSigned").trim() == "1",
-        group: text("GroupHeader").trim() == "1",
+        address: xml_text("Address").trim().to_string(),
+        signed: xml_text("ShowAsSigned").trim() == "1",
+        group: xml_text("GroupHeader").trim() == "1",
         scans,
         unsupported_script: unsupported,
         children,

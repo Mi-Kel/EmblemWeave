@@ -8,6 +8,7 @@
 //! does not expose is reported as unavailable.
 
 use crate::config::{Config, Graphics, Performance};
+use crate::i18n;
 use crate::memory;
 use crate::performance::RuntimeStatus;
 use serde::{Deserialize, Serialize};
@@ -445,7 +446,9 @@ fn pressure_for(config: &Config, gpus: &[crate::gpu::Profile], active: Option<us
 
 pub fn probe(config: &Config) -> SystemProfile {
     let memory = memory::snapshot();
-    let gpus = crate::gpu::cached_profiles().unwrap_or(&[]).to_vec();
+    let gpus = crate::gpu::cached_profiles()
+        .map(|profiles| profiles.to_vec())
+        .unwrap_or_default();
     let active_gpu = active_profile(config, &gpus);
     let (pressure, gpu_budget) = pressure_for(config, &gpus, active_gpu, &memory);
     let storage = crate::engine::run_dir().as_deref().and_then(storage_facts);
@@ -660,17 +663,17 @@ pub fn assess(
     let Some(profile) = profile else {
         return CompatibilityAssessment {
             level: Compatibility::Incomplete,
-            summary: "The system profile has not been read yet, so no hardware claim can be made.".into(),
-            reasons: vec!["Open the System Profile tab or refresh the Lab and try again.".into()],
+            summary: i18n::tr("The system profile has not been read yet, so no hardware claim can be made."),
+            reasons: vec![i18n::tr("Open the System Profile tab or refresh the Lab and try again.")],
         };
     };
     let Some(active) = profile.active() else {
         return CompatibilityAssessment {
             level: Compatibility::Incomplete,
-            summary: "The active rendering GPU could not be identified.".into(),
-            reasons: vec![
-                "The launcher will not guess a GPU model. Use Troubleshooter → Copy graphics diagnostics to include the raw device list in a report.".into(),
-            ],
+            summary: i18n::tr("The active rendering GPU could not be identified."),
+            reasons: vec![i18n::tr(
+                "The launcher will not guess a GPU model. Use Troubleshooter → Copy graphics diagnostics to include the raw device list in a report.",
+            )],
         };
     };
 
@@ -680,7 +683,7 @@ pub fn assess(
         reasons.extend(errors.iter().cloned());
         return CompatibilityAssessment {
             level: Compatibility::Unsupported,
-            summary: "The selected configuration contains values the engine cannot apply safely.".into(),
+            summary: i18n::tr("The selected configuration contains values the engine cannot apply safely."),
             reasons,
         };
     }
@@ -695,20 +698,20 @@ pub fn assess(
     let vram = active.device.vram_mb;
     if active.device.kind == "Integrated" || vram <= 4 * 1024 {
         limited = true;
-        reasons.push(format!(
-            "{} is a {} adapter with {} of reported video memory; expensive upscaling, frame generation or high render scales leave little headroom.",
-            active.device.name,
-            if active.device.kind.is_empty() { "graphics" } else { active.device.kind },
-            if vram == 0 { "unknown".into() } else { memory::gb(vram) }
+        let kind = i18n::tr(if active.device.kind.is_empty() { "graphics" } else { active.device.kind });
+        let vram = if vram == 0 { i18n::tr("unknown") } else { memory::gb(vram) };
+        reasons.push(i18n::tr_args(
+            "The {gpu} is a {kind} adapter with {vram} of reported video memory; expensive upscaling, frame generation or high render scales leave little headroom.",
+            &[("gpu", active.device.name.clone()), ("kind", kind), ("vram", vram)],
         ));
     }
 
     let pressure = profile.pressure.overall();
     if pressure >= Level::High {
         limited = true;
-        reasons.push(format!(
-            "The launcher observed {} memory pressure while building this profile.",
-            pressure.label()
+        reasons.push(i18n::tr_args(
+            "The launcher observed {level} memory pressure while building this profile.",
+            &[("level", i18n::tr(pressure.label()))],
         ));
     }
 
@@ -716,33 +719,40 @@ pub fn assess(
         if s.samples > 0 {
             if s.avg_fps > 0.0 && (s.avg_fps < 30.0 || (s.low1_fps > 0.0 && s.low1_fps < 25.0)) {
                 below = true;
-                reasons.push(format!(
-                    "The measured run averaged {:.1} fps with a 1% low of {:.1} fps.",
-                    s.avg_fps, s.low1_fps
+                reasons.push(i18n::tr_args(
+                    "The measured run averaged {average} fps with a 1% low of {low} fps.",
+                    &[("average", format!("{:.1}", s.avg_fps)), ("low", format!("{:.1}", s.low1_fps))],
                 ));
             } else if s.avg_fps > 0.0 && (s.avg_fps < 45.0 || (s.low1_fps > 0.0 && s.low1_fps < 30.0)) {
                 limited = true;
-                reasons.push(format!(
-                    "The measured run averaged {:.1} fps with a 1% low of {:.1} fps; frame delivery is not comfortably above 30 fps.",
-                    s.avg_fps, s.low1_fps
+                reasons.push(i18n::tr_args(
+                    "The measured run averaged {average} fps with a 1% low of {low} fps; frame delivery is not comfortably above 30 fps.",
+                    &[("average", format!("{:.1}", s.avg_fps)), ("low", format!("{:.1}", s.low1_fps))],
                 ));
             }
             if s.max_shader_backlog >= 4 {
                 limited = true;
-                reasons.push(format!(
-                    "Up to {} shader compilations were waiting during the run, which can cause first-use hitches.",
-                    s.max_shader_backlog
+                reasons.push(i18n::tr_args(
+                    "Up to {count} shader compilations were waiting during the run, which can cause first-use hitches.",
+                    &[("count", s.max_shader_backlog.to_string())],
                 ));
             }
             if let Some(pct) = s.gpu_peak_pct().filter(|p| *p >= Thresholds::from(&config.lab).gpu_high) {
                 limited = true;
-                reasons.push(format!("Video memory reached {pct}% of the driver's budget during the run."));
+                reasons.push(i18n::tr_args(
+                    "Video memory reached {percent}% of the driver's budget during the run.",
+                    &[("percent", pct.to_string())],
+                ));
             }
         } else {
-            reasons.push("No measured run is available; this classification uses hardware and configuration evidence only.".into());
+            reasons.push(i18n::tr(
+                "No measured run is available; this classification uses hardware and configuration evidence only.",
+            ));
         }
     } else {
-        reasons.push("No measured run is available; this classification uses hardware and configuration evidence only.".into());
+        reasons.push(i18n::tr(
+            "No measured run is available; this classification uses hardware and configuration evidence only.",
+        ));
     }
 
     let level = if below {
@@ -753,23 +763,29 @@ pub fn assess(
         Compatibility::Recommended
     };
     let summary = match level {
-        Compatibility::Recommended => format!(
-            "{} appears suitable for the selected settings based on the available capability evidence.",
-            active.device.name
+        Compatibility::Recommended => i18n::tr_args(
+            "{gpu} appears suitable for the selected settings based on the available capability evidence.",
+            &[("gpu", active.device.name.clone())],
         ),
-        Compatibility::Limited => format!(
-            "{} can run the game, but the evidence suggests reducing one or more graphics options.",
-            active.device.name
+        Compatibility::Limited => i18n::tr_args(
+            "{gpu} can run the game, but the evidence suggests reducing one or more graphics options.",
+            &[("gpu", active.device.name.clone())],
         ),
-        Compatibility::BelowRecommended => format!(
-            "{} may struggle with the current configuration; the measured frame delivery is below a comfortable target.",
-            active.device.name
+        Compatibility::BelowRecommended => i18n::tr_args(
+            "{gpu} may struggle with the current configuration; the measured frame delivery is below a comfortable target.",
+            &[("gpu", active.device.name.clone())],
         ),
-        Compatibility::Unsupported => "The selected configuration requests values the engine cannot apply safely.".into(),
-        Compatibility::Incomplete => "The available evidence is not sufficient for a hardware classification.".into(),
+        Compatibility::Unsupported => i18n::tr(
+            "The selected configuration requests values the engine cannot apply safely.",
+        ),
+        Compatibility::Incomplete => i18n::tr(
+            "The available evidence is not sufficient for a hardware classification.",
+        ),
     };
     if reasons.is_empty() {
-        reasons.push("No capability warnings, pressure indicators or adverse frame-time evidence were found.".into());
+        reasons.push(i18n::tr(
+            "No capability warnings, pressure indicators or adverse frame-time evidence were found.",
+        ));
     }
     CompatibilityAssessment { level, summary, reasons }
 }
@@ -1672,17 +1688,25 @@ impl Ui {
         ui
     }
 
-    pub fn refresh_profile(&mut self, config: &Config, force: bool) {
+    /// Returns true while the first GPU scan is still pending for a profile
+    /// that has no adapters yet. The page keeps repainting while this is true,
+    /// so it can pick the profile up as soon as the worker finishes instead of
+    /// waiting for the five-second refresh or the next user interaction.
+    pub fn refresh_profile(&mut self, config: &Config, force: bool) -> bool {
         // The Vulkan scan runs on a worker. While the profile is still waiting
         // for it, pick the result up as soon as it lands instead of making the
         // first view sit empty for the whole five-second refresh interval.
         let awaiting_gpus = self.profile.as_ref().is_some_and(|p| p.gpus.is_empty());
-        let scan_ready = awaiting_gpus && crate::gpu::cached_profiles().is_some();
+        let scan = awaiting_gpus.then(crate::gpu::cached_profiles);
+        let scan_ready = scan.as_ref().is_some_and(Option::is_some);
         if force || scan_ready || self.profile_at.elapsed().as_secs() >= 5 {
             self.profile = Some(probe(config));
             self.profile_at = Instant::now();
             self.profile_refreshed = unix_ms();
         }
+        !scan_ready
+            && self.profile.as_ref().is_some_and(|p| p.gpus.is_empty())
+            && scan.is_none_or(|cached| cached.is_none())
     }
 
     pub fn notify(&mut self, text: impl Into<String>, ok: bool) {

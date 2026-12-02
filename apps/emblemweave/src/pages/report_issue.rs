@@ -127,7 +127,7 @@ pub fn workspace(app: &App, ui: &mut egui::Ui, p: &Palette, state: &mut State) {
     ui.add_space(theme::SPACE_L);
     ui.label(RichText::new("2 · Title").font(theme::semibold(13.0)).color(p.ink));
     let title = egui::TextEdit::singleline(&mut state.draft.title)
-        .hint_text("Say what failed, not just \"help\" — for example: Game closes when chapter 2 loads")
+        .hint_text(crate::i18n::tr("Say what failed, not just \"help\" — for example: Game closes when chapter 2 loads"))
         .desired_width(f32::INFINITY)
         .char_limit(160);
     if ui.add(title).changed() {
@@ -498,7 +498,7 @@ fn environment(ui: &mut egui::Ui, p: &Palette, state: &mut State) {
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft.started)
-                            .hint_text("After updating, after changing a setting, always, not sure…")
+                            .hint_text(crate::i18n::tr("After updating, after changing a setting, always, not sure…"))
                             .desired_width(f32::INFINITY),
                     )
                     .changed()
@@ -558,7 +558,7 @@ fn markdown_editor(app: &App, ui: &mut egui::Ui, p: &Palette, state: &mut State)
         .id(editor_id)
         .desired_rows(9)
         .desired_width(f32::INFINITY)
-        .hint_text("Markdown is supported. Toolbar buttons format the selection; every new line is kept.");
+        .hint_text(crate::i18n::tr("Markdown is supported. Toolbar buttons format the selection; every new line is kept."));
     if ui.add(edit).changed() {
         state.changed();
     }
@@ -661,13 +661,13 @@ fn attachments(app: &App, ui: &mut egui::Ui, p: &Palette, state: &mut State) {
                         if a.path.is_file() {
                             name.on_hover_text(a.path.display().to_string());
                         } else {
-                            name.on_hover_text("This file has moved or was deleted. Remove it or choose it again.");
+                            name.on_hover_text(crate::i18n::tr("This file has moved or was deleted. Remove it or choose it again."));
                         }
                         ui.label(RichText::new(crate::fmt_size(a.size)).font(theme::mono(10.5)).color(p.muted));
                         if a.is_warning_name() {
-                            widgets::pill(ui, p, "review", Tone::Warn).on_hover_text(
+                            widgets::pill(ui, p, "review", Tone::Warn).on_hover_text(crate::i18n::tr(
                                 "The filename suggests credentials or a token. Remove it unless the file is safe to publish.",
-                            );
+                            ));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if widgets::button(ui, p, "Remove", true).clicked() {

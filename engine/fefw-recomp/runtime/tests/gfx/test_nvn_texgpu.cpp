@@ -113,19 +113,6 @@ void fill_random(std::vector<uint8_t>& v, uint32_t seed) {
     for (uint8_t& b : v) b = static_cast<uint8_t>(rng());
 }
 
-namespace astctest {
-
-// The ASTC -> BC7 tests need a CPU transcoder in this build; the off build (nvn_a2b_off.cpp) has none.
-bool transcoder_or_skip() {
-    if (a2b_bc7_encoder(nullptr) == A2B_ENCODER_NONE) {
-        nxtest::skip("this build has no ASTC to BC7 transcoder");
-        return false;
-    }
-    return true;
-}
-
-}  // namespace astctest
-
 // Writes the linear image into the tiled storage (what the game does with its memory).
 void tile_into_storage(Tex& x) { tegra::tile(x.L.desc, x.L.layout, x.lin.data(), x.mem.data()); }
 

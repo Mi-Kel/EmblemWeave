@@ -1752,7 +1752,7 @@ fn build_dir(root: &Path) -> Result<BuildDir, String> {
         });
     }
     #[cfg(windows)]
-    if let Some(link) = junction_view(root) {
+    if let Some(link) = (!launcher_build()).then(|| junction_view(root)).flatten() {
         return Ok(BuildDir {
             path: link.clone(),
             link: Some(link),
@@ -1796,6 +1796,32 @@ fn build_dir_forced(root: &Path) -> Result<BuildDir, String> {
         "Windows refused a path in the build as too long, and a short temporary name for {} could not be made (the user's build folder or the temporary folder is unavailable, or creating the junction was refused). Move EmblemWeave to a shorter path, for example C:\\EmblemWeave, then press Build the game again.",
         root.display()
     ))
+}
+
+/// Whether RecompLauncher started this copy (`RECOMPLAUNCHER_DATA` is set).
+///
+/// Under the launcher every build stays in the data root, with no junction, external build folder or short-path retry
+/// in `%LOCALAPPDATA%\\EmblemWeaveBuild` or the temporary folder: the launcher moves, backs up and uninstalls only
+/// `{data}`, so a build tree outside it would be left behind. A path that is too long fails instead, and the last line
+/// says so; the launcher then tells the player to use a library folder with a shorter path or turn on long paths.
+fn launcher_build() -> bool {
+    crate::platform::launcher_data_from(&|k| std::env::var(k).ok()).is_some()
+}
+
+/// The final line a failed build prints under RecompLauncher when Windows refused a path as too long, or the failure
+/// looks like it. The launcher looks for "The filename or extension is too long" or "PathTooLongException" there.
+fn launcher_path_too_long_line(failure: &str, build_folder: &Path) -> Option<String> {
+    let lower = failure.to_lowercase();
+    // A deep checkout can also fail as a missing file or folder instead of with Windows' own message.
+    let looks_long = needs_short_view(build_folder)
+        && (lower.contains("no such file or directory")
+            || lower.contains("cannot find the path specified"));
+    (path_too_long(failure) || looks_long).then(|| {
+        format!(
+            "PathTooLongException: The filename or extension is too long. The build folder's path is too long: {}",
+            build_folder.display()
+        )
+    })
 }
 
 /// FNV-1a over the real path: stable across runs, and only a naming hint, never a security decision.
@@ -2065,6 +2091,12 @@ enum ShortRoot {
 }
 
 fn short_root_for(root: &Path) -> Result<(ShortRoot, Option<String>), String> {
+    if launcher_build() {
+        return Err(format!(
+            "Windows refused a path in the build as too long; under RecompLauncher the build stays in {}",
+            root.display()
+        ));
+    }
     match build_dir_forced(root) {
         Ok(view) => Ok((ShortRoot::Junction(view), None)),
         Err(junction) => match external_build_root(root) {
@@ -2899,9 +2931,10 @@ fn build_with_repairs(
     let mut options = BuildOptions::new(jobs);
     let mut repair = BuildRepair::None;
     // A build already running through a junction cannot be shortened again; a
-    // second path retry would use the same folder and fail the same way.
+    // second path retry would use the same folder and fail the same way. Under
+    // RecompLauncher there is no short-path retry at all (see `launcher_build`).
     let mut history = RecoveryHistory {
-        short_path: short_view_in_use,
+        short_path: short_view_in_use || launcher_build(),
         ..RecoveryHistory::default()
     };
     let mut first_failure: Option<String> = None;
@@ -3872,6 +3905,26 @@ pub(crate) fn patch_lifted_exefs(
 
 /// The build job's work: every step in order.
 pub fn build(
+    ctx: &Ctx,
+    exefs: PathBuf,
+    romfs: PathBuf,
+    dlc: Option<PathBuf>,
+) -> Result<JobResult, String> {
+    build_steps(ctx, exefs, romfs, dlc).map_err(|e| {
+        let line = (cfg!(windows) && launcher_build())
+            .then(root)
+            .flatten()
+            .and_then(|r| launcher_path_too_long_line(&e, &r));
+        let Some(line) = line else { return e };
+        // The last line RecompLauncher reads: in the log, on stderr and at the end of the message.
+        ctx.log(line.clone());
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+        format!("{e}\n\n{line}")
+    })
+}
+
+fn build_steps(
     ctx: &Ctx,
     exefs: PathBuf,
     romfs: PathBuf,
@@ -8703,6 +8756,21 @@ mod tests {
             super::last_build_target(&lines).as_deref(),
             Some("[340/620] Building C object _deps/sdl3-build/CMakeFiles/SDL3-static.dir/src/render/vulkan/SDL_render_vulkan.c.obj")
         );
+    }
+
+    #[test]
+    fn a_too_long_path_under_the_launcher_ends_with_the_launchers_words() {
+        let short = Path::new(r"C:\Games\EmblemWeave");
+        let line = super::launcher_path_too_long_line("ninja: path too long", short).unwrap();
+        assert!(line.contains("PathTooLongException"), "{line}");
+        assert!(line.contains("The filename or extension is too long"), "{line}");
+        assert!(line.ends_with(r"C:\Games\EmblemWeave"), "{line}");
+        // A missing file counts only when the build folder is deep enough to hit the limit.
+        let deep = PathBuf::from(format!(r"C:\{}\EmblemWeave", "a".repeat(140)));
+        let missing = "fatal error: cannot open: No such file or directory";
+        assert!(super::launcher_path_too_long_line(missing, &deep).is_some());
+        assert!(super::launcher_path_too_long_line(missing, short).is_none());
+        assert!(super::launcher_path_too_long_line("error C2065: undeclared identifier", &deep).is_none());
     }
 
     #[test]

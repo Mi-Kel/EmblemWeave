@@ -51,6 +51,9 @@ required to play.
 | Game dump | The folder chosen on Game Setup; never copied into the release | Same |
 | Fetched tools/third-party sources | `engine\fefw-recomp\tools\` | Same |
 
+When RecompLauncher starts EmblemWeave it sets `RECOMPLAUNCHER_DATA` to the game's `recompdata` folder, and
+settings, saves, mods and logs go there instead, whether or not `portable.txt` is present.
+
 **About > Storage** shows the folder in use. Do not move `data/` while the launcher is running.
 
 ## What must never be deleted during an update

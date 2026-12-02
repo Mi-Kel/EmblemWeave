@@ -22,10 +22,12 @@ built alongside it:
 ### The engine build without the extra flags
 
 A normal checkout keeps the lifted libraries in
-`engine/fefw-recomp/work/build/fefw`, which is already the engine's default, so
-the game build is one command:
+`engine/fefw-recomp/work/build/fefw`, which is already the engine's default.
+Fetch the pinned texture decoder sources before building the game manually.
+The launcher fetches them during setup.
 
 ```powershell
+pwsh -NoProfile -File engine/fefw-recomp/tools/textures/scripts/fetch_third_party.ps1
 pwsh -NoProfile -File engine/fefw-recomp/game-build/scripts/build_fefw.ps1
 ```
 

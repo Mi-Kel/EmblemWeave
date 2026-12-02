@@ -1970,8 +1970,9 @@ mod tests {
 
 #[cfg(test)]
 mod edits {
-    /// Edits a copy of the real Auto slot, when it is here: a mastery, an
-    /// item and gold survive a save and a reopen, with valid checksums.
+    /// Edits a copy of the real Auto slot, when it is here: a class-history
+    /// entry, a mastery, an item, gold and karma, a named flag, a convoy row
+    /// and a support row survive a save and a reopen, with valid checksums.
     #[test]
     fn edits_survive_a_save() {
         let romfs = std::path::Path::new("E:/FEFW/romfs");
@@ -1990,14 +1991,12 @@ mod edits {
         let original_gold = s.player().unwrap().gold;
         let mut u = s.units(&ids).into_iter().find(|u| !u.masteries.is_empty() && u.items.len() >= 2).expect("a unit with masteries and two items");
         let other = u.items[1].1;
-        let class_edit = if let Some(&(at, old)) = u.classes.first() {
-            let new = ids.classes.keys().copied().find(|id| *id != old).unwrap_or(old);
-            u.classes[0].1 = new;
-            Some((at, new))
-        } else {
-            None
-        };
-        assert!(class_edit.is_some(), "the real Auto slot has a class-history entry");
+        let &(class_at, old_class) = u
+            .classes
+            .first()
+            .expect("the real Auto slot has a class-history entry");
+        let new_class = ids.classes.keys().copied().find(|id| *id != old_class).unwrap_or(old_class);
+        u.classes[0].1 = new_class;
         u.masteries[0].2 = 2560;
         u.items[0].1 = other;
         s.write_unit(&u).expect("the unit writes");
@@ -2005,15 +2004,17 @@ mod edits {
         pl.gold = 123_456;
         pl.karma = 1234;
         s.set_player(&pl);
-        // Change one existing flag in place. The value stays within the
-        // entry's own width, so the list cannot move. The real slot is expected
-        // to have one, so a silently skipped branch fails here.
-        let flag_edit = s.flag_maps().into_iter().flat_map(|m| m.flags).next().map(|mut flag| {
-            flag.value = if flag.value == 1 { 0 } else { 1 };
-            s.set_flag_values(&[flag]).unwrap();
-            flag
-        });
-        assert!(flag_edit.is_some(), "the real Auto slot has a named flag to rewrite");
+        // Change one existing flag in place. The value stays within the entry's
+        // own width, so the list cannot move. The real slot is expected to have
+        // one, so a silently skipped branch fails here.
+        let mut flag = s
+            .flag_maps()
+            .into_iter()
+            .flat_map(|m| m.flags)
+            .next()
+            .expect("the real Auto slot has a named flag to rewrite");
+        flag.value = if flag.value == 1 { 0 } else { 1 };
+        s.set_flag_values(&[flag]).unwrap();
         // The real table is the full cross-product of the RID list. Change one
         // existing row's points; the table is dense, so no other byte moves.
         assert!(ids.support_ids.len() >= 2, "Reliance.bin should provide the support names");
@@ -2026,42 +2027,38 @@ mod edits {
         row.points = super::SUPPORT_MAX_POINTS;
         let support_edit = (row.at, row.hash);
         s.set_support_points(&support_table).unwrap();
-        let mut convoy_before = s.convoy().map(|c| {
-            let quantities: Vec<u16> = c
-                .slots
-                .iter()
-                .map(|slot| {
-                    if slot.item_at == 0 {
-                        0
-                    } else {
-                        u16::from_le_bytes([s.payload[c.at + slot.qty_at], s.payload[c.at + slot.qty_at + 1]])
-                    }
-                })
-                .collect();
-            (c, quantities)
-        });
-        let (c, quantities) = convoy_before.as_mut().expect("the real Auto slot has a convoy");
-        let index = c
+        let convoy = s.convoy().expect("the real Auto slot has a convoy");
+        let mut quantities: Vec<u16> = convoy
+            .slots
+            .iter()
+            .map(|slot| {
+                if slot.item_at == 0 {
+                    0
+                } else {
+                    u16::from_le_bytes([s.payload[convoy.at + slot.qty_at], s.payload[convoy.at + slot.qty_at + 1]])
+                }
+            })
+            .collect();
+        let index = convoy
             .slots
             .iter()
             .position(|slot| slot.item_at != 0)
             .expect("the real convoy has a filled row");
         quantities[index] = quantities[index].saturating_add(1).max(1);
-        s.set_convoy_quantities(c, quantities.as_slice()).unwrap();
+        s.set_convoy_quantities(&convoy, quantities.as_slice()).unwrap();
         s.save().unwrap();
         assert!(dir.join("Auto.orig").is_file());
         let again = super::Slot::open(&copy).unwrap();
         assert!(again.verify().is_empty(), "{:?}", again.verify());
         assert_eq!(again.player().unwrap().gold, 123_456);
         assert_eq!(again.player().unwrap().karma, 1234);
-        let flag = flag_edit.expect("the real Auto slot has a named flag to rewrite");
-        let after = again
+        let flag_after = again
             .flag_maps()
             .into_iter()
             .flat_map(|m| m.flags)
             .find(|f| f.value_at == flag.value_at)
             .expect("the edited flag is still in its list");
-        assert_eq!(after.value, flag.value);
+        assert_eq!(flag_after.value, flag.value);
         let (at, hash) = support_edit;
         let table = again.support_points(&ids).expect("the support table is still locatable");
         let row = table.points.iter().find(|p| p.at == at).expect("the edited support row is still there");
@@ -2070,21 +2067,21 @@ mod edits {
         assert_eq!(v.masteries[0].2, 2560);
         assert_eq!(v.items[0].1, other);
 
-        if let Some((at, new)) = class_edit {
-            assert_eq!(
-                u32::from_le_bytes(again.payload[at..at + 4].try_into().unwrap()),
-                new,
-                "the existing class-history entry keeps its slot"
-            );
-        }
-        let (_, quantities) = convoy_before.expect("the real Auto slot has a convoy");
-        let after = again.convoy().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(again.payload[class_at..class_at + 4].try_into().unwrap()),
+            new_class,
+            "the existing class-history entry keeps its slot"
+        );
+        let convoy_after = again.convoy().expect("the real Auto slot still has a convoy");
         for (i, expected) in quantities.iter().enumerate() {
-            let slot = &after.slots[i];
+            let slot = &convoy_after.slots[i];
             let actual = if slot.item_at == 0 {
                 0
             } else {
-                u16::from_le_bytes([again.payload[after.at + slot.qty_at], again.payload[after.at + slot.qty_at + 1]])
+                u16::from_le_bytes([
+                    again.payload[convoy_after.at + slot.qty_at],
+                    again.payload[convoy_after.at + slot.qty_at + 1],
+                ])
             };
             assert_eq!(actual, *expected);
         }

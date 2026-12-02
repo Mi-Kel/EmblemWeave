@@ -160,12 +160,17 @@ fn steam_proton() -> Option<Vec<String>> {
     let (root, libs) = steam_libraries()?;
     let pdir = pick_proton(&libs)?;
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?
-        .join("EmblemWeave")
-        .join("proton");
+    // Under RecompLauncher the prefix lives in its data folder, so it moves and uninstalls with the game.
+    let data = if crate::platform::launcher_data_from(&|k| std::env::var(k).ok()).is_some() {
+        crate::platform::data_root()?.join("proton")
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?
+            .join("EmblemWeave")
+            .join("proton")
+    };
     std::fs::create_dir_all(&data).ok()?;
     let mut runner = vec![
         format!("STEAM_COMPAT_DATA_PATH={}", s(&data)),

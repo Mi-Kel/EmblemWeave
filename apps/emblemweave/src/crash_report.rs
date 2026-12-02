@@ -817,26 +817,31 @@ pub fn report_for(inc: &Incident, verdict: &Verdict) -> Report {
     r.engine_root = inc.root.map(|p| p.display().to_string());
 
     let g = &inc.config.graphics;
-    r.graphics = vec![
-        format!("launcher setting: resolution {} · display mode {} · vsync {}", g.resolution, g.display_mode, if g.vsync { "on" } else { "off" }),
-        format!(
-            "launcher setting: frame limit {} · render scale {:.2} · upscaling {} · sharpening {} · quality {}",
-            if g.frame_limit == 0 { "unlimited".to_string() } else { g.frame_limit.to_string() },
-            g.render_scale,
-            g.upscaling,
-            g.sharpening,
-            g.quality
-        ),
-        format!(
-            "launcher setting: GPU {} · present guard {} · shader precompile {} · compile threads {} ({})",
-            g.gpu,
-            g.present_guard,
-            bool_yes(g.shader_precompile),
-            g.compile_threads,
-            g.compile_priority
-        ),
-        format!("launcher setting: ReShade {}", if g.re_shade { "on" } else { "off" }),
-    ];
+    r.graphics = g
+        .report_lines()
+        .into_iter()
+        .map(|line| format!("launcher setting: {line}"))
+        .collect();
+    r.graphics.push(format!(
+        "launcher recovery: consecutive graphics launch failures {} · last working graphics {}",
+        inc.config.graphics_failure_count,
+        if inc.config.last_working_graphics.is_some() { "recorded" } else { "not recorded" }
+    ));
+    if let Some(previous) = &inc.config.safe_mode_previous {
+        r.graphics.push("safe graphics recovery snapshot:".into());
+        r.graphics.extend(previous.report_lines().into_iter().map(|line| format!("  {line}")));
+    }
+    if let Some(working) = &inc.config.last_working_graphics {
+        r.graphics.push("last graphics configuration that presented a frame:".into());
+        r.graphics.extend(working.report_lines().into_iter().map(|line| format!("  {line}")));
+    }
+    let memory = crate::memory::snapshot();
+    r.graphics.push(format!(
+        "system memory: installed {} · available {} · commit free {}",
+        memory.installed_mb.or(memory.total_mb).map(crate::memory::gb).unwrap_or_else(|| "unknown".into()),
+        memory.available_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into()),
+        memory.commit_free_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into())
+    ));
 
     let game_log = inc.run_dir.join("fefw.log");
     let head = read_head(&game_log, 1024 * 1024);
@@ -1013,6 +1018,135 @@ pub fn latest() -> Option<PathBuf> {
     reports().into_iter().next()
 }
 
+/// A self-contained graphics snapshot for the Troubleshooter clipboard. It is
+/// deliberately local: nothing here is uploaded until the player chooses to
+/// paste it into an issue. `redact` removes the Windows profile path.
+pub fn graphics_diagnostics(config: &Config) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "EmblemWeave {} graphics diagnostics\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str(&format!(
+        "generated: unix {} · os: {} · architecture: {}\n",
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+
+    out.push_str("\n[Vulkan devices]\n");
+    match crate::gpu::cached_profiles() {
+        Some(profiles) if !profiles.is_empty() => {
+            for (i, profile) in profiles.iter().enumerate() {
+                out.push_str(&format!(
+                    "{}: {} · vendor {} (0x{:04x}) · device 0x{:04x} · {} · {} · API {} · driver {}\n",
+                    i,
+                    profile.device.name,
+                    if profile.vendor.is_empty() { "unknown" } else { profile.vendor.as_str() },
+                    profile.vendor_id,
+                    profile.device_id,
+                    profile.device.kind,
+                    if profile.device.vram_mb == 0 {
+                        "video memory unknown".into()
+                    } else {
+                        format!("{} reported video memory", crate::memory::gb(profile.device.vram_mb))
+                    },
+                    profile.api_version,
+                    profile.driver
+                ));
+                for heap in &profile.heaps {
+                    out.push_str(&format!(
+                        "    heap: {} · {}{}{}\n",
+                        crate::memory::gb(heap.size_mb),
+                        if heap.device_local { "device-local" } else { "host-visible" },
+                        heap.budget_mb
+                            .map(|b| format!(" · budget {}", crate::memory::gb(b)))
+                            .unwrap_or_default(),
+                        heap.usage_mb
+                            .map(|u| format!(" · used {}", crate::memory::gb(u)))
+                            .unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        _ => out.push_str("(no Vulkan device was identified; this is reported as unknown, not guessed)\n"),
+    }
+
+    let memory = crate::memory::snapshot();
+    out.push_str("\n[System memory]\n");
+    out.push_str(&format!(
+        "installed {} · total usable {} · available {} · commit free {} of {}\n",
+        memory.installed_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into()),
+        memory.total_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into()),
+        memory.available_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into()),
+        memory.commit_free_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into()),
+        memory.commit_limit_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into())
+    ));
+    if let Some(gpu) = &memory.gpu {
+        out.push_str(&format!(
+            "engine-log GPU: {} · heap {} · budget {} · used {}\n",
+            gpu.name,
+            gpu.heap_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into()),
+            gpu.budget_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into()),
+            gpu.used_mb.map(crate::memory::gb).unwrap_or_else(|| "unknown".into())
+        ));
+    }
+
+    out.push_str("\n[Active launcher graphics configuration]\n");
+    for line in config.graphics.report_lines() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "consecutive graphics launch failures: {} · last working graphics: {}\n",
+        config.graphics_failure_count,
+        if config.last_working_graphics.is_some() { "recorded" } else { "not recorded" }
+    ));
+    if let Some(previous) = &config.safe_mode_previous {
+        out.push_str("[Recovery snapshot before Safe Graphics]\n");
+        for line in previous.report_lines() {
+            out.push_str("  ");
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    let reshade = crate::engine::reshade_status();
+    out.push_str(&format!(
+        "\n[ReShade]\ninstalled {} · enabled for this executable {} · ReShade.ini present {} · log present {}\n",
+        bool_yes(reshade.installed),
+        bool_yes(reshade.enabled),
+        bool_yes(reshade.configured),
+        bool_yes(reshade.logged)
+    ));
+
+    out.push_str("\n[Run folder and derived caches]\n");
+    match crate::engine::run_dir() {
+        Some(dir) => out.push_str(&format!("run folder: {}\n", dir.display())),
+        None => out.push_str("run folder: not created yet\n"),
+    }
+    let caches = crate::engine::graphics_cache_files();
+    if caches.is_empty() {
+        out.push_str("no graphics cache paths were available\n");
+    } else {
+        for path in caches {
+            let state = match std::fs::metadata(&path) {
+                Ok(meta) => format!("{} bytes", meta.len()),
+                Err(_) => "absent".into(),
+            };
+            out.push_str(&format!("{}: {}\n", path.display(), state));
+        }
+    }
+    if let Some(latest) = latest() {
+        out.push_str(&format!("latest automatic crash report: {}\n", latest.display()));
+    }
+
+    redact(&out)
+}
+
 pub fn read(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     if meta.len() > 8 * 1024 * 1024 {
@@ -1098,6 +1232,8 @@ pub struct Notice {
     pub report: Option<PathBuf>,
     pub error: Option<String>,
     pub fallback: String,
+    /// The phase where the crash/failure occurred, for graphics failure tracking.
+    pub phase: Phase,
 }
 
 impl Notice {
@@ -1109,6 +1245,7 @@ impl Notice {
             report: Some(path),
             error: None,
             fallback,
+            phase: verdict.phase,
         }
     }
 
@@ -1120,6 +1257,7 @@ impl Notice {
             report: None,
             error: Some(error),
             fallback,
+            phase: verdict.phase,
         }
     }
 }
@@ -1851,6 +1989,26 @@ mod tests {
         let out = redact("clone https://github.com/x/y with ghp_abcdefghijklmnopqrstuvwxyz012345 now");
         assert!(!out.contains("ghp_abcdefghijklmnopqrstuvwxyz012345"), "{out}");
         assert!(out.contains("<redacted-token>"), "{out}");
+    }
+
+    #[test]
+    fn graphics_diagnostics_contains_full_configuration_and_recovery_state() {
+        let mut config = Config::default();
+        config.graphics.render_scale = 0.75;
+        config.graphics.upscaling = "FSR 3.1".into();
+        config.graphics_failure_count = 3;
+        let mut failed = config.graphics.clone();
+        failed.render_scale = 1.5;
+        config.safe_mode_previous = Some(failed);
+
+        let text = graphics_diagnostics(&config);
+        assert!(text.contains("[Vulkan devices]"), "{text}");
+        assert!(text.contains("picture: render scale 0.75×"), "{text}");
+        assert!(text.contains("consecutive graphics launch failures: 3"), "{text}");
+        assert!(text.contains("[Recovery snapshot before Safe Graphics]"), "{text}");
+        assert!(text.contains("render scale 1.50×"), "{text}");
+        assert!(text.contains("[ReShade]"), "{text}");
+        assert!(text.contains("[Run folder and derived caches]"), "{text}");
     }
 
     #[test]

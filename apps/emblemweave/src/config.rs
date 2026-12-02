@@ -163,6 +163,226 @@ impl Default for Graphics {
     }
 }
 
+/// Validate and clamp every graphics setting so an invalid config.json (or a
+/// hand-edited one) cannot reach the engine. This mirrors the normalization
+/// that Performance and Audio already perform.
+impl Graphics {
+    pub fn normalize(&mut self) {
+        // Resolution: known values or "Native display"
+        const RESOLUTIONS: &[&str] = &[
+            "Native display",
+            "1280 × 720",
+            "1920 × 1080",
+            "2560 × 1440",
+            "3840 × 2160",
+        ];
+        if !RESOLUTIONS.iter().any(|r| r.eq_ignore_ascii_case(&self.resolution)) {
+            self.resolution = "Native display".into();
+        } else {
+            let i = RESOLUTIONS.iter().position(|r| r.eq_ignore_ascii_case(&self.resolution)).unwrap_or(0);
+            self.resolution = RESOLUTIONS[i].into();
+        }
+
+        // Display mode
+        const DISPLAY_MODES: &[&str] = &["Windowed", "Borderless window", "Exclusive fullscreen"];
+        if !DISPLAY_MODES.iter().any(|m| m.eq_ignore_ascii_case(&self.display_mode)) {
+            self.display_mode = "Borderless window".into();
+        } else {
+            let i = DISPLAY_MODES.iter().position(|m| m.eq_ignore_ascii_case(&self.display_mode)).unwrap_or(1);
+            self.display_mode = DISPLAY_MODES[i].into();
+        }
+
+        // Frame limit: clamp to reasonable range
+        self.frame_limit = self.frame_limit.clamp(24, 360);
+
+        // Aspect ratio
+        const ASPECTS: &[&str] = &["16:9", "16:10", "21:9", "32:9"];
+        if !ASPECTS.iter().any(|a| a.eq_ignore_ascii_case(&self.aspect)) {
+            self.aspect = "16:9".into();
+        } else {
+            let i = ASPECTS.iter().position(|a| a.eq_ignore_ascii_case(&self.aspect)).unwrap_or(0);
+            self.aspect = ASPECTS[i].into();
+        }
+
+        // Render scale: the engine writes this through `display.render_scale`
+        // and clamps it to 0.5..2.0. Keep the stored value inside the same
+        // interval so the launcher can never report a scale the game will not use.
+        if !self.render_scale.is_finite() || self.render_scale < 0.5 || self.render_scale > 2.0 {
+            self.render_scale = 1.0;
+        }
+
+        // Upscaling
+        const UPSCALERS: &[&str] = &[
+            "Off",
+            "FSR 1.0",
+            "FSR 4.1.2",
+            "FSR 3.1",
+            "NVIDIA Image Scaling",
+            "MAKO (spatial)",
+            "DLSS",
+            "DLAA",
+            "XeSS",
+        ];
+        if !UPSCALERS.iter().any(|u| u.eq_ignore_ascii_case(&self.upscaling)) {
+            self.upscaling = "Off".into();
+        } else {
+            let i = UPSCALERS.iter().position(|u| u.eq_ignore_ascii_case(&self.upscaling)).unwrap_or(0);
+            self.upscaling = UPSCALERS[i].into();
+        }
+
+        // Sharpening
+        const SHARPENING: &[&str] = &["Off", "Low", "Default", "High"];
+        if !SHARPENING.iter().any(|s| s.eq_ignore_ascii_case(&self.sharpening)) {
+            self.sharpening = "Default".into();
+        } else {
+            let i = SHARPENING.iter().position(|s| s.eq_ignore_ascii_case(&self.sharpening)).unwrap_or(2);
+            self.sharpening = SHARPENING[i].into();
+        }
+
+        // Quality
+        const QUALITIES: &[&str] = &["Original", "Enhanced"];
+        if !QUALITIES.iter().any(|q| q.eq_ignore_ascii_case(&self.quality)) {
+            self.quality = "Original".into();
+        } else {
+            let i = QUALITIES.iter().position(|q| q.eq_ignore_ascii_case(&self.quality)).unwrap_or(0);
+            self.quality = QUALITIES[i].into();
+        }
+
+        // Upscale quality
+        const UPSCALE_QUALITIES: &[&str] = &["Native", "Quality", "Balanced", "Performance", "Ultra performance"];
+        if !UPSCALE_QUALITIES.iter().any(|q| q.eq_ignore_ascii_case(&self.upscale_quality)) {
+            self.upscale_quality = "Native".into();
+        } else {
+            let i = UPSCALE_QUALITIES.iter().position(|q| q.eq_ignore_ascii_case(&self.upscale_quality)).unwrap_or(0);
+            self.upscale_quality = UPSCALE_QUALITIES[i].into();
+        }
+
+        // Scene scale: clamp to 25-100%
+        self.scene_scale = self.scene_scale.clamp(25, 100);
+
+        // Frame generation
+        const FRAME_GEN: &[&str] = &["Off", "DLSS Frame Generation", "FSR 3 Frame Generation"];
+        if !FRAME_GEN.iter().any(|f| f.eq_ignore_ascii_case(&self.frame_gen)) {
+            self.frame_gen = "Off".into();
+        } else {
+            let i = FRAME_GEN.iter().position(|f| f.eq_ignore_ascii_case(&self.frame_gen)).unwrap_or(0);
+            self.frame_gen = FRAME_GEN[i].into();
+        }
+        // Frame generation needs a temporal upscaler to make the frames it
+        // interpolates. Do not hand the engine a combination it has to reject.
+        if self.frame_gen != "Off" && self.upscaling == "Off" {
+            self.frame_gen = "Off".into();
+        }
+
+        // DLSS upscaler replacement
+        const DLSS_UPSCALERS: &[&str] = &["Automatic", "TAAU", "DLSS", "FSR 4 / 3 (FidelityFX)", "XeSS", "Bilinear"];
+        if !DLSS_UPSCALERS.iter().any(|d| d.eq_ignore_ascii_case(&self.dlss_upscaler)) {
+            self.dlss_upscaler = "Automatic".into();
+        } else {
+            let i = DLSS_UPSCALERS.iter().position(|d| d.eq_ignore_ascii_case(&self.dlss_upscaler)).unwrap_or(0);
+            self.dlss_upscaler = DLSS_UPSCALERS[i].into();
+        }
+
+        // ASTC quality
+        const ASTC_QUALITIES: &[&str] = &["High", "Fast", "Uncompressed"];
+        if !ASTC_QUALITIES.iter().any(|a| a.eq_ignore_ascii_case(&self.astc_quality)) {
+            self.astc_quality = "High".into();
+        } else {
+            let i = ASTC_QUALITIES.iter().position(|a| a.eq_ignore_ascii_case(&self.astc_quality)).unwrap_or(0);
+            self.astc_quality = ASTC_QUALITIES[i].into();
+        }
+
+        // GPU selection - accept any string (device name or category), but normalize known categories
+        const GPU_CHOICES: &[&str] = &["Automatic", "Discrete", "Integrated"];
+        if GPU_CHOICES.iter().any(|g| g.eq_ignore_ascii_case(&self.gpu)) {
+            let i = GPU_CHOICES.iter().position(|g| g.eq_ignore_ascii_case(&self.gpu)).unwrap_or(0);
+            self.gpu = GPU_CHOICES[i].into();
+        }
+        // If it's a device name, leave it as-is (validated at apply time)
+
+        // Present guard
+        const PRESENT_GUARDS: &[&str] = &["Automatic", "Always on", "Off"];
+        if !PRESENT_GUARDS.iter().any(|p| p.eq_ignore_ascii_case(&self.present_guard)) {
+            self.present_guard = "Automatic".into();
+        } else {
+            let i = PRESENT_GUARDS.iter().position(|p| p.eq_ignore_ascii_case(&self.present_guard)).unwrap_or(0);
+            self.present_guard = PRESENT_GUARDS[i].into();
+        }
+
+        // Video decoder
+        const VIDEO_DECODERS: &[&str] = &["dav1d (CPU)", "FFmpeg (libavcodec)"];
+        if !VIDEO_DECODERS.iter().any(|v| v.eq_ignore_ascii_case(&self.video_decoder)) {
+            self.video_decoder = "dav1d (CPU)".into();
+        } else {
+            let i = VIDEO_DECODERS.iter().position(|v| v.eq_ignore_ascii_case(&self.video_decoder)).unwrap_or(0);
+            self.video_decoder = VIDEO_DECODERS[i].into();
+        }
+        if self.video_decoder == "dav1d (CPU)" {
+            self.video_hwaccel = false;
+        }
+
+        // Compile threads: clamp to 0-8 (0 = automatic)
+        self.compile_threads = self.compile_threads.min(8);
+
+        // Compile priority
+        const COMPILE_PRIORITIES: &[&str] = &["Below normal", "Normal", "Idle"];
+        if !COMPILE_PRIORITIES.iter().any(|c| c.eq_ignore_ascii_case(&self.compile_priority)) {
+            self.compile_priority = "Idle".into();
+        } else {
+            let i = COMPILE_PRIORITIES.iter().position(|c| c.eq_ignore_ascii_case(&self.compile_priority)).unwrap_or(2);
+            self.compile_priority = COMPILE_PRIORITIES[i].into();
+        }
+    }
+
+    /// A complete, human-readable snapshot for diagnostics. This deliberately
+    /// includes settings that are not written to the game's ini (the launcher
+    /// selection, ReShade and cache policy) because a report that omits them
+    /// cannot explain which configuration was active when a run failed.
+    pub fn report_lines(&self) -> Vec<String> {
+        vec![
+            format!(
+                "output: {} · display mode: {} · vsync: {} · frame limit: {} · aspect: {} · ultrawide: {}",
+                self.resolution,
+                self.display_mode,
+                if self.vsync { "on" } else { "off" },
+                self.frame_limit,
+                self.aspect,
+                if self.ultrawide { "on" } else { "off" }
+            ),
+            format!(
+                "picture: render scale {:.2}× · upscaling {} · upscaler quality {} · scene scale {}% · sharpening {} · quality {}",
+                self.render_scale,
+                self.upscaling,
+                self.upscale_quality,
+                self.scene_scale,
+                self.sharpening,
+                self.quality
+            ),
+            format!(
+                "frame generation: {} · DLSS replacement: {} · ReShade: {}",
+                self.frame_gen,
+                self.dlss_upscaler,
+                if self.re_shade { "on" } else { "off" }
+            ),
+            format!(
+                "textures and shaders: ASTC {} · precompile {} · compile threads {} ({}, eco {})",
+                self.astc_quality,
+                if self.shader_precompile { "on" } else { "off" },
+                self.compile_threads,
+                self.compile_priority,
+                if self.compile_eco { "on" } else { "off" }
+            ),
+            format!(
+                "device and video: GPU {} · present guard {} · movie decoder {} · D3D11VA {}",
+                self.gpu,
+                self.present_guard,
+                self.video_decoder,
+                if self.video_hwaccel { "on" } else { "off" }
+            ),
+        ]
+    }
+}
+
 /// The engine's optimization policy, written to `fefw.ini` before Play and
 /// edited live from the F1 menu. Defaults are the working systems' own defaults:
 /// adding this section to an older config changes nothing until a switch is
@@ -705,6 +925,19 @@ pub struct Config {
     /// Built engine checkouts (as `engine.txt` records them) whose reuse offer was declined. The offer for one folder does not
     /// hide an offer for another, and a declined one stays declined across restarts.
     pub reuse_dismissed: Vec<String>,
+    /// Number of consecutive graphics-related launch failures. Reset to 0 on successful launch (first frame presented).
+    /// Used to trigger automatic safe mode recovery offer.
+    #[serde(default)]
+    pub graphics_failure_count: u32,
+    /// The last graphics configuration that successfully launched (first frame presented).
+    /// Used for rollback when safe mode is triggered.
+    #[serde(default)]
+    pub last_working_graphics: Option<Graphics>,
+    /// The graphics settings that were active when Safe Graphics was applied.
+    /// Kept separately from `last_working_graphics`, which must only ever hold
+    /// a configuration that actually presented a frame.
+    #[serde(default)]
+    pub safe_mode_previous: Option<Graphics>,
 }
 
 /// Keep an existing user's full launcher after this field is introduced. A
@@ -750,6 +983,7 @@ impl Config {
                         apply_saved_mode(&text, &mut cfg);
                         cfg.audio.normalize();
                         cfg.performance.normalize();
+                        cfg.graphics.normalize();
                         // The DLSS replacement's FidelityFX entry was called "FSR 3" before it named the provider it runs.
                         if cfg.graphics.dlss_upscaler == "FSR 3" {
                             cfg.graphics.dlss_upscaler = "FSR 4 / 3 (FidelityFX)".into();
@@ -833,6 +1067,66 @@ impl Config {
                 .as_ref()
                 .is_some_and(|a| *a != self.graphics)
     }
+
+    /// Record a graphics-related launch failure. Returns true if the failure
+    /// count reaches the threshold for offering safe mode (3 consecutive failures).
+    pub fn record_graphics_failure(&mut self) -> bool {
+        self.graphics_failure_count = self.graphics_failure_count.saturating_add(1);
+        self.graphics_failure_count == 3
+    }
+
+    /// Record a successful graphics launch (first frame presented). Resets the
+    /// failure count and saves the current graphics as the last working config.
+    pub fn record_graphics_success(&mut self) {
+        self.graphics_failure_count = 0;
+        self.last_working_graphics = Some(self.graphics.clone());
+    }
+
+    /// Check if safe mode should be offered (3+ consecutive failures).
+    pub fn should_offer_safe_mode(&self) -> bool {
+        self.graphics_failure_count >= 3
+    }
+
+    /// Apply safe graphics configuration, preserving the current (failed) config
+    /// for potential restoration. Returns the number of cached files cleared.
+    pub fn apply_safe_graphics(&mut self) -> Result<usize, String> {
+        self.enter_safe_graphics();
+        crate::engine::reset_graphics_on_disk()
+    }
+
+    /// Change the in-memory settings without touching disk. Split out so the
+    /// rollback/state transitions can be tested without a real game folder.
+    fn enter_safe_graphics(&mut self) {
+        if self.safe_mode_previous.is_none() {
+            self.safe_mode_previous = Some(self.graphics.clone());
+        }
+        self.graphics = crate::config::safe_graphics();
+        self.audio = crate::config::Audio::default();
+        self.graphics_failure_count = 0;
+    }
+
+    /// Put back the settings that were active before Safe Graphics. The failed
+    /// configuration is retained only as the recovery snapshot; it is never
+    /// recorded as a working configuration.
+    pub fn restore_safe_mode_previous(&mut self) -> bool {
+        let Some(previous) = self.safe_mode_previous.take() else {
+            return false;
+        };
+        self.graphics = previous;
+        self.graphics_failure_count = 0;
+        true
+    }
+
+    /// Restore the last working graphics configuration.
+    pub fn restore_last_working_graphics(&mut self) -> bool {
+        if let Some(working) = self.last_working_graphics.clone() {
+            self.graphics = working;
+            self.graphics_failure_count = 0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -915,5 +1209,88 @@ mod tests {
         // Config from before this field existed should default to false
         let cfg: Config = serde_json::from_str(r#"{"theme":"emblem"}"#).unwrap();
         assert!(!cfg.show_debug_console);
+    }
+
+    #[test]
+    fn graphics_normalization_clamps_domains_and_impossible_combinations() {
+        let mut g = Graphics::default();
+        g.resolution = String::new();
+        g.display_mode = "borderless-ish".into();
+        g.vsync = true;
+        g.frame_limit = 1;
+        g.aspect = "wide".into();
+        g.render_scale = 99.0;
+        g.scene_scale = 0;
+        g.upscaling = "Off".into();
+        g.frame_gen = "FSR 3 Frame Generation".into();
+        g.upscale_quality = "Native".into();
+        g.sharpening = "extreme".into();
+        g.quality = "cinematic".into();
+        g.astc_quality = "lossless".into();
+        g.compile_threads = 500;
+        g.compile_priority = "instant".into();
+        g.present_guard = "maybe".into();
+        g.video_decoder = "dav1d (CPU)".into();
+        g.video_hwaccel = true;
+        g.normalize();
+
+        assert_eq!(g.resolution, "Native display");
+        assert_eq!(g.display_mode, "Borderless window");
+        assert_eq!(g.frame_limit, 24);
+        assert_eq!(g.aspect, "16:9");
+        assert_eq!(g.render_scale, 1.0);
+        assert_eq!(g.scene_scale, 25);
+        assert_eq!(g.frame_gen, "Off", "frame generation without an upscaler is not a valid request");
+        assert_eq!(g.upscale_quality, "Native");
+        assert_eq!(g.sharpening, "Default");
+        assert_eq!(g.quality, "Original");
+        assert_eq!(g.astc_quality, "High");
+        assert_eq!(g.compile_threads, 8);
+        assert_eq!(g.compile_priority, "Idle");
+        assert_eq!(g.present_guard, "Automatic");
+        assert!(!g.video_hwaccel, "the CPU decoder cannot use D3D11VA");
+    }
+
+    #[test]
+    fn safe_graphics_preserves_the_failed_config_and_never_calls_it_working() {
+        let mut c = Config::default();
+        let working = Graphics::default();
+        c.last_working_graphics = Some(working.clone());
+        c.graphics.render_scale = 1.75;
+        c.graphics.upscaling = "DLSS".into();
+        let failed = c.graphics.clone();
+
+        for _ in 0..3 {
+            c.record_graphics_failure();
+        }
+        assert!(c.should_offer_safe_mode());
+        c.enter_safe_graphics();
+
+        assert_eq!(c.graphics, safe_graphics());
+        assert_eq!(c.safe_mode_previous.as_ref(), Some(&failed));
+        assert_eq!(c.last_working_graphics.as_ref(), Some(&working));
+        assert_eq!(c.graphics_failure_count, 0);
+        assert!(!c.should_offer_safe_mode());
+
+        assert!(c.restore_safe_mode_previous());
+        assert_eq!(c.graphics, failed);
+        assert!(c.safe_mode_previous.is_none());
+        assert!(!c.restore_safe_mode_previous());
+    }
+
+    #[test]
+    fn the_failure_threshold_only_notifies_when_crossed() {
+        let mut c = Config::default();
+        assert!(!c.record_graphics_failure());
+        assert!(!c.record_graphics_failure());
+        assert!(c.record_graphics_failure());
+        assert!(!c.record_graphics_failure(), "the offer is not repeated for every later failure");
+        assert!(c.should_offer_safe_mode());
+
+        c.graphics.render_scale = 0.75;
+        c.record_graphics_success();
+        assert_eq!(c.graphics_failure_count, 0);
+        assert_eq!(c.last_working_graphics.as_ref(), Some(&c.graphics));
+        assert!(!c.should_offer_safe_mode());
     }
 }

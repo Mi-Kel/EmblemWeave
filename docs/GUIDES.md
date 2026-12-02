@@ -10,7 +10,7 @@ These are the task-first guides. The [Using EmblemWeave](USAGE.md) page remains 
 | [Using EmblemWeave](USAGE.md) | The rail, every page, the slot editor, display settings and upscaling. |
 | [Save recovery](SAVE_RECOVERY_GUIDE.md) | A save folder that is present but not read, profiles and stamped slots. |
 | [Troubleshooting](TROUBLESHOOTING.md) | When the build, the game or a setting stops working. |
-| [0.1.45 release notes](changelog/0.1.45.md) | What changed in 0.1.45 and which limitations remain open. |
+| [0.1.46 release notes](changelog/0.1.46.md) | What changed in 0.1.46 and which limitations remain open. |
 
 ## Two in-game menus
 
@@ -21,6 +21,6 @@ EmblemWeave has two overlays, and they do different jobs:
 
 The launcher and the F1 menu share the same `fefw.ini` and `controls.ini` keys. Change a setting in either place and the other reads it back where the engine supports it; see the [F1 menu guide](F1_MENU_GUIDE.md#how-f1-and-the-launcher-share-settings).
 
-## Release material for 0.1.45
+## Release material for 0.1.46
 
-**0.1.45 is the current public download.** The [0.1.45 notes](changelog/0.1.45.md) cover the required ASTC transcoder, packaged configure check and full-engine release gate. The earlier 0.1.43 notes and issue-to-commit evidence remain in [release/0.1.43](release/0.1.43/README.md), and the [0.1.44 notes](changelog/0.1.44.md) cover the preceding launcher and engine work. The guides do not claim that an open issue is fixed unless the evidence says so.
+**0.1.46 is the current public download.** The [0.1.46 notes](changelog/0.1.46.md) cover NASM detection for installs made before or after the launcher starts, the search-path diagnostic and the archive-only release-metadata note. The earlier 0.1.43 notes and issue-to-commit evidence remain in [release/0.1.43](release/0.1.43/README.md), and the [0.1.45 notes](changelog/0.1.45.md) cover the preceding ASTC and release-gate work. The guides do not claim that an open issue is fixed unless the evidence says so.

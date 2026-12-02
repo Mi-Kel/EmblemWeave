@@ -1950,10 +1950,14 @@ mod tests {
 
     #[test]
     fn compatibility_separates_unknown_unsupported_limited_and_measured_results() {
-        let config = Config::default();
+        // This fixture is about capability classification, not optional host tools. ReShade is
+        // enabled by default but absent on CI, and its warning would make the same hardware
+        // classify as Limited there and Recommended on a developer machine with ReShade installed.
+        let mut config = Config::default();
+        config.graphics.re_shade = false;
         assert_eq!(assess(&config, None, None).level, Compatibility::Incomplete);
 
-        let mut unsupported = Config::default();
+        let mut unsupported = config.clone();
         unsupported.graphics.render_scale = 9.0;
         assert_eq!(
             assess(&unsupported, Some(&assessment_profile("Discrete", 8192)), None).level,

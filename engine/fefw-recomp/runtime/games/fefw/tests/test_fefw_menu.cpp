@@ -99,7 +99,7 @@ NXTEST(l_and_r_walk_every_tab) {
         CHECK_MSG(tab != before, std::string("R did not leave the tab ") + before);
         CHECK_MSG(!active, std::string("a control is active on the tab ") + tab);
         // the cursor did arrive: on Audio it is on the volume slider, so right steps the volume
-        if (!active && tab.find("###tab3") != std::string::npos) {
+        if (!active && tab.find("Audio") != std::string::npos) {
             const double volume = host.settings_.audio.volume;
             press(hid::kBtnRight);
             std::printf("    right on %s: volume %.2f -> %.2f\n", tab.c_str(), volume, host.settings_.audio.volume);

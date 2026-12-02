@@ -569,6 +569,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;      // set_menu_pad feeds it
     ImGui::StyleColorsDark();
+    nxrt::ui_theme::load_from_config();
     nxrt::ui_theme::apply(ImGui::GetStyle());
     // UI font: XiØN's Sora ships next to the exe and is the default for Latin text. [gfx] ui_language packs still
     // choose a CJK-capable face, and [gfx] ui_font overrides both. ImGui 1.92's dynamic glyphs load only what the

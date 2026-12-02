@@ -1190,7 +1190,7 @@ mod tests {
         s.x[6] = b'Z' as u64;
         s.x[7] = 7;
         put(&mut s, 0x200, "ab");
-        s.v[0][0] = 3.14159f64.to_bits();
+        s.v[0][0] = std::f64::consts::PI.to_bits();
         s.v[1][0] = 1234.5f64.to_bits();
         s.v[2][0] = 0.0001f64.to_bits();
         s.v[3][0] = 1e20f64.to_bits();

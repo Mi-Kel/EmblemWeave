@@ -2829,27 +2829,28 @@ fn editor(
                         if let Some(pl) = ed.player {
                             ed.slot.set_player(&pl);
                         }
-                        for u in &ed.units {
-                            ed.slot.write_unit(u);
-                        }
-                        match ed.slot.save() {
-                            Ok(()) => {
-                                ed.original = (ed.player, ed.units.clone(), ed.name.clone());
-                                saved = true;
-                                (
-                                    format!(
-                                        "Saved {}; the original is kept as {}.orig",
-                                        ed.slot.path.display(),
-                                        ed.slot
-                                            .path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy()
-                                    ),
-                                    Tone::Ok,
-                                )
-                            }
-                            Err(e) => (format!("Could not save: {e}"), Tone::Bad),
+                        let written = ed.units.iter().try_for_each(|u| ed.slot.write_unit(u).map(|_| ()));
+                        match written {
+                            Err(e) => (format!("Could not write a unit: {e}"), Tone::Bad),
+                            Ok(()) => match ed.slot.save() {
+                                Ok(()) => {
+                                    ed.original = (ed.player, ed.units.clone(), ed.name.clone());
+                                    saved = true;
+                                    (
+                                        format!(
+                                            "Saved {}; the original is kept as {}.orig",
+                                            ed.slot.path.display(),
+                                            ed.slot
+                                                .path
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                        ),
+                                        Tone::Ok,
+                                    )
+                                }
+                                Err(e) => (format!("Could not save: {e}"), Tone::Bad),
+                            },
                         }
                     }
                 });

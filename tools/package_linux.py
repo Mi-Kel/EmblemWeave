@@ -139,7 +139,7 @@ def pack(stage: Path, version: str, out: Path) -> None:
             # The archive's modes must not depend on the filesystem that built
             # it: a Windows NTFS copy reports 0o666, and the launcher then
             # extracts without its executable bit.
-            if rel == "EmblemWeave":
+            if rel in ("EmblemWeave", "tools/proton_validation.sh"):
                 info.mode = 0o755
             if info.isfile():
                 with path.open("rb") as handle:

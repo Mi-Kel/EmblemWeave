@@ -162,6 +162,9 @@ pub fn portable_root(exe_dir: &std::path::Path) -> Option<std::path::PathBuf> {
 ///
 /// Returns the folder the profile holds, when it was adopted.
 pub fn adopt_portable_on_first_run() -> Option<std::path::PathBuf> {
+    if launcher_data_from(&|k| std::env::var(k).ok()).is_some() {
+        return None;
+    }
     let exe_dir = exe_dir()?;
     if portable_root(&exe_dir).is_some() {
         return None;
@@ -288,7 +291,17 @@ pub(crate) fn data_root_forgets() -> usize {
     DATA_ROOT_FORGETS.with(std::cell::Cell::get)
 }
 
+/// The folder RecompLauncher keeps this game's data in (`RECOMPLAUNCHER_DATA`, its `{data}`), when it started this
+/// copy. Saves, settings, logs and builds all go there, so the launcher moves, backs up and uninstalls them with the
+/// game. It wins over portable mode: beside the program is the launcher's install folder.
+pub fn launcher_data_from(env: &dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    env("RECOMPLAUNCHER_DATA").filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from)
+}
+
 fn resolve_data_root() -> Option<std::path::PathBuf> {
+    if let Some(dir) = launcher_data_from(&|k| std::env::var(k).ok()) {
+        return Some(dir);
+    }
     if let Some(dir) = exe_dir().and_then(|d| portable_root(&d)) {
         return Some(dir);
     }
@@ -883,6 +896,14 @@ mod tests {
             assert_eq!(home.unwrap(), std::path::PathBuf::from("/home/x/.config/EmblemWeave"));
         }
         assert!(data_root_from(&env_of(&[])).is_none());
+    }
+
+    #[test]
+    fn recomplauncher_data_is_the_data_folder_only_when_set() {
+        let set = launcher_data_from(&env_of(&[("RECOMPLAUNCHER_DATA", "/games/ew/recompdata")]));
+        assert_eq!(set, Some(std::path::PathBuf::from("/games/ew/recompdata")));
+        assert!(launcher_data_from(&env_of(&[("RECOMPLAUNCHER_DATA", "")])).is_none());
+        assert!(launcher_data_from(&env_of(&[("HOME", "/home/x")])).is_none());
     }
 
     #[test]

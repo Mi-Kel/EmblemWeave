@@ -198,6 +198,8 @@ python tools\verify_install.py --root . --manifest ..\release-manifest.json
 The last command checks an unpacked install against the manifest; user data and generated build output are ignored. The source for the tag is public, so the strongest
 check is to build the launcher yourself (`cargo build --release -p emblemweave`) and compare behaviour.
 
+**`release-manifest.json` and `SHA256SUMS` describe the published archive only.** A clean extraction of the zip matches them; a folder stops being that extraction once it is played, updated, hotfixed or used as a working tree, so do not expect `verify_install.py` to pass there and do not edit the sidecars to make it. `sha256sum -c SHA256SUMS` also needs the published archives beside it, so it cannot succeed inside an extracted folder.
+
 ## Rebuilding the package
 
 ```powershell

@@ -956,10 +956,26 @@ pub fn tool_path() -> String {
     crate::toolchain::tool_path()
 }
 
+/// The flag a tool uses to answer "what version are you?". NASM's canonical
+/// probe is `-v`; most other tools use `--version`.
+fn version_args(name: &str) -> &'static [&'static str] {
+    if name.eq_ignore_ascii_case("nasm") {
+        &["-v"]
+    } else {
+        &["--version"]
+    }
+}
+
 /// Whether `name` answers along the PATH every build step gets.
 pub fn which_tool(name: &str) -> bool {
+    which_tool_with_args(name, version_args(name))
+}
+
+/// Whether `name` both starts and exits successfully with `args`. A name found
+/// on PATH is not enough: the executable has to answer.
+pub fn which_tool_with_args(name: &str, args: &[&str]) -> bool {
     let mut cmd = Command::new(name);
-    cmd.arg("--version")
+    cmd.args(args)
         .env("PATH", tool_path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -968,6 +984,13 @@ pub fn which_tool(name: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Whether NASM is installed and answers. This goes through the dependency
+/// registry's lookup so the build's warning, the Requirements row and an
+/// explicit `NXRT_NASM` cannot disagree.
+pub fn which_nasm() -> bool {
+    crate::deps::nasm_available()
 }
 
 /// The PowerShell the engine's scripts run in: PowerShell 7 when it is installed, otherwise the Windows PowerShell that ships with
@@ -1056,9 +1079,7 @@ pub const VS_INSTALL: &str = r#"winget install --id Microsoft.VisualStudio.2022.
 
 /// Whether winget is there to run that line at all.
 pub fn have_winget() -> bool {
-    tool_path()
-        .split(';')
-        .any(|d| Path::new(d).join("winget.exe").is_file())
+    crate::toolchain::path_dirs(&tool_path()).into_iter().any(|d| d.join("winget.exe").is_file())
 }
 
 /// The runnable install lines for a list of registry names.
@@ -4223,7 +4244,7 @@ pub fn build(
     ctx.start(2);
     // NASM is a required build tool now (issue #101), so the requirements page stops a normal build before this point. Keep the
     // warning for a build started outside the launcher, where CMake still falls back to the C-only decoder.
-    if !which_tool("nasm") {
+    if !which_nasm() {
         ctx.log("NASM is not installed: the AV1 decoder is built in C only, so cutscene movies play slower");
         event_emitter.warning(Some("recompile"), "NASM not installed: AV1 decoder built in C only").ok();
     }
@@ -7677,6 +7698,20 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nasm_is_probed_with_its_documented_version_flag() {
+        assert_eq!(version_args("nasm"), &["-v"]);
+        assert_eq!(version_args("NASM"), &["-v"]);
+        assert_eq!(version_args("cmake"), &["--version"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tool_probe_requires_a_successful_exit() {
+        assert!(super::which_tool_with_args("cmd", &["/C", "exit 0"]));
+        assert!(!super::which_tool_with_args("cmd", &["/C", "exit 1"]));
+    }
 
     #[test]
     fn exefs_patches_land_on_the_lifted_copy_and_never_on_the_dump() {

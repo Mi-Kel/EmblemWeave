@@ -592,7 +592,7 @@ pub const PIPELINE_STAGES: [&str; 9] = [
 /// the clang that Visual Studio's C++ workload can install. LLVM is not usually on the PATH of the running process, which is why
 /// asking for a bare `clang` found nothing on a PC that had it (issue 10).
 fn cc_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = crate::engine::tool_path().split(';').filter(|d| !d.is_empty()).map(PathBuf::from).collect();
+    let mut dirs: Vec<PathBuf> = crate::toolchain::path_dirs(&crate::engine::tool_path());
     for root in crate::toolchain::program_files_roots() {
         dirs.push(root.join("LLVM").join("bin"));
         let Ok(editions) = std::fs::read_dir(root.join("Microsoft Visual Studio")) else { continue };

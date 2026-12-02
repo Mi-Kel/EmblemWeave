@@ -1031,13 +1031,9 @@ impl ToolchainManager {
     /// Look for `tool` only along `path`. Kept separate from [`Self::find_tool`] so the fall-through from a missing
     /// carried executable to an installed one can be tested without changing this process's environment.
     fn find_tool_in_path(&self, tool: &ToolSpec, path: &str) -> Option<PathBuf> {
-        for dir in path.split(';') {
-            let dir = dir.trim().trim_matches('"');
-            if dir.is_empty() {
-                continue;
-            }
+        for dir in toolchain::path_dirs(path) {
             for name in tool_names(tool) {
-                let candidate = Path::new(dir).join(name);
+                let candidate = dir.join(name);
                 if candidate.is_file() && tool_candidate_usable(tool, &candidate) {
                     return Some(candidate);
                 }
@@ -1479,7 +1475,7 @@ mod tests {
 
         let spec = tool_spec("cmake", "3.31.6", None, Some(vec!["cmake".into(), "--version".into()]));
         let mgr = ToolchainManager::new(root.clone());
-        let path = format!("{};{}", carried.display(), installed.display());
+        let path = format!("{}{}{}", carried.display(), toolchain::PATH_SEPARATOR, installed.display());
         assert_eq!(mgr.find_tool_in_path(&spec, &path), Some(system_cmake));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1528,7 +1524,7 @@ mod tests {
             Some(vec!["clang-cl.exe".into(), "--version".into()]),
         );
         let mgr = ToolchainManager::new(root.clone());
-        let path = format!("{};{}", carried.display(), installed.display());
+        let path = format!("{}{}{}", carried.display(), toolchain::PATH_SEPARATOR, installed.display());
         assert_eq!(
             mgr.find_tool_in_path(&spec, &path),
             Some(installed.join("clang-cl.exe"))

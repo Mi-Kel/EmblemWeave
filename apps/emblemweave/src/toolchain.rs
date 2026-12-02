@@ -224,18 +224,40 @@ pub(crate) fn hidden(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// The separator the platform's PATH uses. A Windows PATH is semicolon
+/// separated; a Unix PATH is colon separated. Keeping this in one place also
+/// keeps the version probes from disagreeing with the build's own PATH.
+pub(crate) const PATH_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+
 /// The tools folder the launcher puts first on PATH, as the engine scripts
 /// expect it.
 pub fn tool_path() -> String {
-    // Every version probe asks for this, and each call would run `clang-cl --version` again through `find_clang`: ten probes cost
-    // seconds of a page that has to answer at once, so the answer is kept.
-    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| prepend_dirs(tool_dirs(), &std::env::var("PATH").unwrap_or_default())).clone()
+    // The tool folders are expensive to discover, so they are kept. The
+    // inherited PATH is not: a launcher can stay open while a tool is installed
+    // or a shell updates its PATH, and a cached copy would keep reporting the
+    // old environment. Re-read it on each call and prepend the resolved folders.
+    prepend_dirs(tool_dirs(), &std::env::var("PATH").unwrap_or_default())
+}
+
+/// Split a PATH value into entries, trimming both whitespace and the quotes
+/// Windows installers sometimes leave around a folder with spaces.
+pub(crate) fn path_dirs(path: &str) -> Vec<PathBuf> {
+    path.split(PATH_SEPARATOR)
+        .filter_map(|dir| {
+            let dir = dir.trim().trim_matches('"');
+            (!dir.is_empty()).then(|| PathBuf::from(dir))
+        })
+        .collect()
 }
 
 /// `dirs` in front of `path`.
 fn prepend_dirs(dirs: &[String], path: &str) -> String {
-    dirs.iter().map(String::as_str).chain(std::iter::once(path)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(";")
+    dirs.iter()
+        .map(String::as_str)
+        .chain(std::iter::once(path))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(PATH_SEPARATOR)
 }
 
 /// The folders [`tool_path`] puts in front of the inherited PATH, kept once.
@@ -311,13 +333,47 @@ fn build_tool_dirs() -> Vec<String> {
 /// NASM while the launcher is running, and [`crate::deps::nasm_search_report`]
 /// prints this exact list when NASM cannot be found.
 pub(crate) fn nasm_install_dirs() -> Vec<PathBuf> {
-    nasm_install_dirs_from(
+    let mut dirs = nasm_install_dirs_from(
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
         std::env::var_os("USERPROFILE").map(PathBuf::from),
         std::env::var_os("ProgramData").map(PathBuf::from),
         std::env::var_os("SystemDrive").map(PathBuf::from).or_else(|| Some(PathBuf::from("C:"))),
         &program_files_roots(),
-    )
+    );
+    // The engine's CMake detection accepts an explicit `NXRT_NASM` executable
+    // and `NXRT_NASM_DIR`; the launcher must use the same overrides or it can
+    // report a missing NASM that the build accepts.
+    if let Some(raw) = std::env::var_os("NXRT_NASM_DIR") {
+        let text = raw.to_string_lossy();
+        let text = text.trim().trim_matches('"');
+        if !text.is_empty() {
+            push_nasm_dir(&mut dirs, PathBuf::from(text));
+        }
+    }
+    if let Some(exe) = configured_nasm() {
+        if let Some(dir) = exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_nasm_dir(&mut dirs, dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
+/// The explicit NASM executable from `NXRT_NASM`, shared by the launcher's
+/// dependency check and its build availability check. Environment variables and
+/// the surrounding quotes a user may copy from a command line are accepted.
+pub(crate) fn configured_nasm() -> Option<PathBuf> {
+    let raw = std::env::var_os("NXRT_NASM")?;
+    let text = raw.to_string_lossy();
+    let text = text.trim().trim_matches('"');
+    if text.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    if path.is_dir() {
+        Some(path.join(if cfg!(windows) { "nasm.exe" } else { "nasm" }))
+    } else {
+        Some(path)
+    }
 }
 
 fn push_nasm_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
@@ -607,7 +663,7 @@ pub fn clang_candidates() -> Vec<PathBuf> {
         dirs.push(root.join("LLVM").join("bin"));
     }
     if let Ok(path) = std::env::var("PATH") {
-        dirs.extend(path.split(';').filter(|d| !d.trim().is_empty()).map(PathBuf::from));
+        dirs.extend(path_dirs(&path));
     }
     let mut found: Vec<PathBuf> = Vec::new();
     for exe in dirs.into_iter().map(|d| d.join("clang-cl.exe")).filter(|p| p.is_file()) {
@@ -737,13 +793,9 @@ pub fn find_in_path(name: &str, path: &str) -> Option<PathBuf> {
         names.push(format!("{name}.exe"));
         names.push(format!("{name}.cmd"));
     }
-    for dir in path.split(';') {
-        let dir = dir.trim().trim_matches('"');
-        if dir.is_empty() {
-            continue;
-        }
+    for dir in path_dirs(path) {
         for name in &names {
-            let candidate = Path::new(dir).join(name);
+            let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -1202,6 +1254,18 @@ mod tests {
         assert_eq!(got, None);
         let other = cache_mismatch(&facts, compiler, "Ninja", "C:/other/recomp/cmake/clang-cl.cmake");
         assert!(other.is_some(), "a toolchain file in another checkout is still a mismatch");
+    }
+
+    #[test]
+    fn path_entries_split_on_the_platform_separator_and_keep_spaces() {
+        #[cfg(windows)]
+        let path = r#""C:\Program Files\NASM";D:\tools\NASM"#;
+        #[cfg(not(windows))]
+        let path = r#""/opt/NASM Tools":/usr/local/bin"#;
+        let dirs = path_dirs(path);
+        assert_eq!(dirs[0], PathBuf::from(if cfg!(windows) { r"C:\Program Files\NASM" } else { "/opt/NASM Tools" }));
+        assert_eq!(dirs[1], PathBuf::from(if cfg!(windows) { r"D:\tools\NASM" } else { "/usr/local/bin" }));
+        assert_eq!(prepend_dirs(&[String::from("first")], "second"), format!("first{sep}second", sep = PATH_SEPARATOR));
     }
 
     #[test]

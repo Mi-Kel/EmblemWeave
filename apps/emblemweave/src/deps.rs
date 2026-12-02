@@ -385,7 +385,12 @@ fn search_path() -> String {
         .ok()
         .and_then(|dev| dev.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()))
         .unwrap_or_default();
-    format!("{};{vcvars}", crate::toolchain::tool_path())
+    let tools = crate::toolchain::tool_path();
+    if vcvars.is_empty() {
+        tools
+    } else {
+        format!("{tools}{}{vcvars}", crate::toolchain::PATH_SEPARATOR)
+    }
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -408,11 +413,8 @@ fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
 /// detector does another.
 fn search_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for dir in search_path().split(';') {
-        let dir = dir.trim().trim_matches('"');
-        if !dir.is_empty() {
-            push_unique_dir(&mut dirs, PathBuf::from(dir));
-        }
+    for dir in crate::toolchain::path_dirs(&search_path()) {
+        push_unique_dir(&mut dirs, dir);
     }
     dirs
 }
@@ -436,14 +438,26 @@ fn executable_names(exe: &str) -> Vec<String> {
 struct ProgramSearch {
     names: Vec<String>,
     directories: Vec<PathBuf>,
+    /// A path from `NXRT_NASM`, checked before PATH and installer folders.
+    explicit: Option<PathBuf>,
 }
 
 impl ProgramSearch {
     fn new(exe: &str, directories: Vec<PathBuf>) -> Self {
-        Self { names: executable_names(exe), directories }
+        Self { names: executable_names(exe), directories, explicit: None }
+    }
+
+    fn with_explicit(mut self, path: PathBuf) -> Self {
+        self.explicit = Some(path);
+        self
     }
 
     fn find(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.explicit {
+            if path.is_file() {
+                return Some(path.clone());
+            }
+        }
         for dir in &self.directories {
             for name in &self.names {
                 let candidate = dir.join(name);
@@ -461,6 +475,9 @@ impl ProgramSearch {
             self.names.join(", "),
             self.directories.len()
         );
+        if let Some(path) = &self.explicit {
+            out.push_str(&format!("  configured (NXRT_NASM): {}\n", path.display()));
+        }
         for dir in &self.directories {
             out.push_str(&format!("    {}\n", dir.display()));
         }
@@ -483,7 +500,19 @@ fn nasm_search() -> ProgramSearch {
     for dir in crate::toolchain::nasm_install_dirs() {
         push_unique_dir(&mut dirs, dir);
     }
-    ProgramSearch::new("nasm", dirs)
+    let search = ProgramSearch::new("nasm", dirs);
+    match crate::toolchain::configured_nasm() {
+        Some(path) => search.with_explicit(path),
+        None => search,
+    }
+}
+
+/// Whether NASM is present and answers its version probe. The build warning and
+/// the Requirements row use this same lookup, so an explicit `NXRT_NASM` cannot
+/// make one say installed while the other says missing.
+pub fn nasm_available() -> bool {
+    let Some(path) = nasm_search().find() else { return false };
+    run(&path, &["-v"]).and_then(|text| first_version(&text)).is_some()
 }
 
 /// The full NASM diagnostic printed by `--check-toolchain`: every executable
@@ -942,7 +971,9 @@ mod tests {
     fn nasm_search_reports_every_directory_and_executable_name() {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("missing");
-        let found_dir = temp.path().join("found");
+        // An installer directory with spaces is the shape that used to be split
+        // by naive PATH handling.
+        let found_dir = temp.path().join("Program Files").join("NASM");
         std::fs::create_dir_all(&found_dir).unwrap();
         let found = found_dir.join(if cfg!(windows) { "nasm.exe" } else { "nasm" });
         std::fs::write(&found, b"").unwrap();
@@ -960,6 +991,70 @@ mod tests {
 
         #[cfg(windows)]
         assert_eq!(search.names, ["nasm", "nasm.com", "nasm.exe", "nasm.bat", "nasm.cmd"]);
+    }
+
+    /// #147: the old launcher filtered the known NASM folders when its tool PATH
+    /// was first built, so a NASM installed while the launcher was open was not
+    /// found by **Check again**. A search built from the folder list must see a
+    /// candidate that appears later.
+    #[test]
+    fn nasm_search_sees_an_install_that_appears_after_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Program Files").join("NASM");
+        let search = ProgramSearch::new("nasm", vec![install.clone()]);
+        assert_eq!(search.find(), None, "the folder does not exist yet");
+
+        std::fs::create_dir_all(&install).unwrap();
+        let exe = install.join(if cfg!(windows) { "nasm.exe" } else { "nasm" });
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(search.find(), Some(exe), "without restarting, the new install is visible");
+    }
+
+    /// The explicit override is what a person can use when NASM is outside every
+    /// folder the installer layouts know about. It must win over a stale PATH,
+    /// and the diagnostic must name it.
+    #[test]
+    fn nasm_search_prefers_an_explicit_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let explicit_dir = temp.path().join("Custom Tools");
+        std::fs::create_dir_all(&explicit_dir).unwrap();
+        let explicit = explicit_dir.join(if cfg!(windows) { "nasm.exe" } else { "nasm" });
+        std::fs::write(&explicit, b"").unwrap();
+
+        let search = ProgramSearch::new("nasm", Vec::new()).with_explicit(explicit.clone());
+        assert_eq!(search.find(), Some(explicit.clone()));
+        let report = search.describe("NASM");
+        assert!(report.contains("configured (NXRT_NASM)"), "{report}");
+        assert!(report.contains(&explicit.display().to_string()), "{report}");
+    }
+
+    #[test]
+    fn a_missing_explicit_nasm_falls_back_to_a_real_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing NASM.exe");
+        let real_dir = temp.path().join("real NASM");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join(if cfg!(windows) { "nasm.exe" } else { "nasm" });
+        std::fs::write(&real, b"").unwrap();
+
+        let search = ProgramSearch::new("nasm", vec![real_dir.clone()]).with_explicit(missing);
+        assert_eq!(search.find(), Some(real));
+        assert!(search.describe("NASM").contains("configured (NXRT_NASM)"));
+    }
+
+    /// A present executable that cannot answer is not a working NASM. This is
+    /// the detection layer's version check, not a file-existence shortcut.
+    #[test]
+    fn a_nasm_that_cannot_answer_the_version_probe_is_not_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let absent = ProgramSearch::new("nasm", vec![temp.path().join("empty")]);
+        assert_eq!(absent.find(), None, "a genuinely missing NASM must stay missing");
+
+        let broken = temp.path().join(if cfg!(windows) { "nasm.exe" } else { "nasm" });
+        std::fs::write(&broken, b"not an executable").unwrap();
+        let search = ProgramSearch::new("nasm", vec![temp.path().to_path_buf()]);
+        assert_eq!(search.find(), Some(broken.clone()));
+        assert_eq!(run(&broken, &["-v"]), None, "the failed version probe must be visible");
     }
 
     #[test]

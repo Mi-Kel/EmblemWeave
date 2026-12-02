@@ -42,6 +42,16 @@ that compiles the translator from source.
 `EmblemWeave.exe --check-toolchain` runs the same checks in a console (exit 0 ready, 1 missing something, 2 the check
 itself could not run), and `EmblemWeave.exe --print-requirements` prints the table above.
 
+### NASM is installed but the launcher says it is missing
+
+The NASM check looks on the build's `PATH` and in the folders NASM's installer, winget, Chocolatey, Scoop and the common
+manual layouts use. `EmblemWeave.exe --check-toolchain` prints every executable name and folder it tried, plus the path
+where it found NASM and the version it read. If the folder holding `nasm.exe` is not in that list, set `NXRT_NASM` to the
+full path of the executable (or `NXRT_NASM_DIR` to its folder) in the environment that starts the launcher, then press
+**Check again**. The launcher also puts that folder on the `PATH` it gives the engine's CMake step, so CMake's
+`find_program` sees the same NASM; a NASM outside the standard locations does not have to be copied into one. Pressing
+**Check again** is enough after a normal install; the launcher rescans the known folders and does not require a restart.
+
 ### The setup stops at 8 of 9 tools
 
 The nine required entries are Visual Studio C++ tools, the Windows 10/11 SDK, LLVM, CMake, Ninja, Python, `zbic`, a C

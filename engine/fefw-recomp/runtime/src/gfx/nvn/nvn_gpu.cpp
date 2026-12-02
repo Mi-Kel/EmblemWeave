@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <atomic>
 #include <chrono>
@@ -355,20 +356,30 @@ VkDescriptorPool new_dpool() {
 void flush_batch() {
     if (g->batch.empty()) return;
     NXRP_SUBMISSION_TIMER();
-    std::vector<VkCommandBufferSubmitInfo> cbi(g->batch.size(), VkCommandBufferSubmitInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO});
-    for (size_t i = 0; i < g->batch.size(); i++) cbi[i].commandBuffer = g->batch[i]->cb;
+    // The batch is usually one frame's submissions (around 11): keep their submit infos on the stack and fall back to the heap only for a
+    // larger one. flush_batch runs once per vkQueueSubmit2, so the vector it used to allocate was a render-thread allocation per submit.
+    constexpr size_t kInlineSubmits = 64;
+    const size_t count = g->batch.size();
+    std::array<VkCommandBufferSubmitInfo, kInlineSubmits> inline_cbi;   // every used entry is assigned below
+    std::vector<VkCommandBufferSubmitInfo> heap_cbi;
+    VkCommandBufferSubmitInfo* cbi = inline_cbi.data();
+    if (count > kInlineSubmits) {
+        heap_cbi.resize(count);
+        cbi = heap_cbi.data();
+    }
+    for (size_t i = 0; i < count; i++) cbi[i] = VkCommandBufferSubmitInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, g->batch[i]->cb};
     const uint64_t serial = g->batch.back()->serial;
     VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     sig.semaphore = g->timeline;
     sig.value = serial;
     sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.commandBufferInfoCount = static_cast<uint32_t>(cbi.size());
-    si.pCommandBufferInfos = cbi.data();
+    si.commandBufferInfoCount = static_cast<uint32_t>(count);
+    si.pCommandBufferInfos = cbi;
     si.signalSemaphoreInfoCount = 1;
     si.pSignalSemaphoreInfos = &sig;
     // Accumulate submission stats
-    nxrt::rp::submission_stats().cmd_buffers.fetch_add(cbi.size(), std::memory_order_relaxed);
+    nxrt::rp::submission_stats().cmd_buffers.fetch_add(count, std::memory_order_relaxed);
     nxrt::rp::submission_stats().signal_semaphores.fetch_add(1, std::memory_order_relaxed);
     VkResult r;
     {
@@ -391,7 +402,7 @@ void flush_batch() {
     g->batch.clear();
     g->ctr.submits.fetch_add(1);
     nxrt::rp::submission_stats().submits.fetch_add(1, std::memory_order_relaxed);
-    if (cbi.size() > 1) nxrt::rp::submission_stats().batched_submits.fetch_add(cbi.size() - 1, std::memory_order_relaxed);
+    if (count > 1) nxrt::rp::submission_stats().batched_submits.fetch_add(count - 1, std::memory_order_relaxed);
 }
 
 std::atomic<uint64_t> g_splits{0};

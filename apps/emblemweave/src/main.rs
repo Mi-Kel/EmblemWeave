@@ -164,6 +164,8 @@ pub enum Confirm {
     /// The current account save is empty while recoverable profiles/backups
     /// exist. Starting is allowed only after this explicit confirmation.
     EmptySave,
+    /// One external fallback build folder selected in the Troubleshooter.
+    RemoveBuildScratch(PathBuf),
 }
 
 /// The master volume to keep after an above-100% warning: the requested boost when accepted,
@@ -1118,6 +1120,11 @@ impl App {
                     "The current save is empty, but profiles or backups still hold progress. Starting now lets the game create a new save; existing profiles and backups are not deleted. Load or restore one on Saves if you want that progress.",
                     "Start empty",
                 ),
+                Confirm::RemoveBuildScratch(_) => (
+                    "Remove this build scratch folder?",
+                    "This deletes one external fallback build folder. It is recreated if a later build needs a short path. The checkout, the normal game build, saves and mods are not touched. The folder is removed only if it still carries the launcher's .source marker.",
+                    "Remove",
+                ),
             };
             let cancel_label = if matches!(confirm, Confirm::AudioBoost { .. } | Confirm::EmptySave) {
                 "Cancel"
@@ -1196,6 +1203,30 @@ impl App {
                         Some(Confirm::EmptySave) => {
                             self.allow_empty_play = true;
                             self.play();
+                        }
+                        Some(Confirm::RemoveBuildScratch(path)) => {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            if self.busy() {
+                                self.notify(
+                                    format!("Wait for the current task to finish before removing {name}"),
+                                    Tone::Warn,
+                                );
+                            } else {
+                                match crate::engine::remove_external_build(&path) {
+                                    Ok(()) => {
+                                        self.trouble_ui.scratch = None;
+                                        self.trouble_ui.scratch_scan = None;
+                                        self.notify(format!("Removed build scratch folder {name}"), Tone::Ok);
+                                    }
+                                    Err(e) => self.notify(
+                                        format!("Could not remove {name}: {e}"),
+                                        Tone::Bad,
+                                    ),
+                                }
+                            }
                         }
                         None => {}
                     }

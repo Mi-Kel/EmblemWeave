@@ -399,3 +399,26 @@ NXTEST(preload_pack_all_shaders) {
     nxrt::config_set("nvn", "shader_order", "shader_order.txt");
     fs::remove_all(dir.parent_path(), ec);
 }
+
+NXTEST(reflect_storage_texel_buffer_atomic_write) {
+    const uint32_t spirv[] = {
+        0x07230203, 0x00010300, 0, 16, 0,
+        (5 << 16) | 15, 5, 1, 0x6e69616d, 0,        // OpEntryPoint GLCompute %1 "main"
+        (4 << 16) | 71, 6, 34, 3,                  // OpDecorate %6 DescriptorSet 3
+        (4 << 16) | 71, 6, 33, 0,                  // OpDecorate %6 Binding 0
+        (4 << 16) | 21, 2, 32, 0,                  // %2 = OpTypeInt 32 0
+        (9 << 16) | 25, 3, 2, 5, 0, 0, 0, 2, 33,   // %3 = OpTypeImage %2 Buffer 0 0 0 2 R32ui
+        (4 << 16) | 32, 4, 0, 3,                   // %4 = OpTypePointer UniformConstant %3
+        (4 << 16) | 32, 5, 11, 2,                  // %5 = OpTypePointer Image %2
+        (4 << 16) | 59, 4, 6, 0,                   // %6 = OpVariable %4 UniformConstant
+        (4 << 16) | 43, 2, 7, 0,                   // %7 = OpConstant %2 0
+        (6 << 16) | 60, 5, 8, 6, 7, 7,             // %8 = OpImageTexelPointer %5 %6 %7 %7
+        (7 << 16) | 234, 2, 9, 8, 7, 7, 7,         // %9 = OpAtomicIAdd %2 %8 %7 %7 %7
+    };
+    ShaderReflection reflection;
+    REQUIRE(reflect_spirv(spirv, sizeof(spirv) / sizeof(spirv[0]), reflection));
+    const DescriptorBinding* binding = reflection.find(3, 0);
+    REQUIRE(binding);
+    CHECK(binding->type == DescriptorType::StorageTexelBuffer);
+    CHECK(binding->written);
+}

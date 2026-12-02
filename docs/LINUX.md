@@ -63,9 +63,9 @@ stays unproven. [PROTON_VALIDATION.md](PROTON_VALIDATION.md) is the checklist.
 ## What blocks it
 
 1. **The remaining Win32-only runtime sources.** The platform layer itself is native POSIX (memory, threads,
-   synchronisation, clocks, files, page protection). `CMakeLists.txt` names the 19 sources still built only on
+   synchronisation, clocks, files, page protection). `CMakeLists.txt` names the 20 sources still built only on
    Windows: the Win32 diagnostics (crash handler, watchdog, symbols, sampler, stack walk, memguard, registry,
-   ftrace, cpu/gauge), the Media Foundation and FFmpeg movies, the audio-device and XAudio2 sinks, the mod
+   ftrace, cpu/gauge), the Media Foundation and FFmpeg movies, the album, audio-device and XAudio2 sinks, the mod
    DLL loader and the test tools. Each needs a POSIX implementation, not an `#ifdef`. The graphics shell is
    separate and is not built on Linux at all.
 2. **The lifted libraries are MSVC objects.** `recomp/scripts/build_game.cmd` produces `fefw_*.lib` with the same

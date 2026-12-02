@@ -348,6 +348,72 @@ fn verify_game_exe(root: &Path) -> Result<(), String> {
     ))
 }
 
+/// The completion summary from what the job actually reached. An active stage
+/// is the one that was running when a failure unwound; the job runner marks it
+/// failed later, so count it here. Cache and memory figures are not collected by
+/// the launcher and stay zero rather than being invented.
+fn build_summary(ctx: &Ctx, emitter: &BuildEventEmitter, success: bool) -> BuildSummary {
+    let (stages_completed, stages_failed) = ctx.stage_summary();
+    let failed = if success { 0 } else { stages_failed.max(1) };
+    BuildSummary {
+        stages_completed,
+        stages_failed: failed,
+        total_warnings: emitter.warning_count(),
+        total_errors: failed,
+        cache_hits: 0,
+        cache_misses: 0,
+        peak_memory_mb: 0,
+    }
+}
+
+/// Emits exactly one `build_completed` for a started build. `succeed` is called
+/// only after the final artifact check; every other return drops the guard and
+/// reports failure, so an early `?` cannot leave the structured stream without
+/// a verdict.
+struct BuildCompletion<'a> {
+    emitter: Arc<BuildEventEmitter>,
+    summary: Box<dyn Fn(bool) -> BuildSummary + 'a>,
+    completed: bool,
+}
+
+impl<'a> BuildCompletion<'a> {
+    fn new(emitter: Arc<BuildEventEmitter>, summary: impl Fn(bool) -> BuildSummary + 'a) -> Self {
+        Self {
+            emitter,
+            summary: Box::new(summary),
+            completed: false,
+        }
+    }
+
+    fn succeed(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.emitter
+            .build_completed(true, (self.summary)(true))
+            .ok();
+        self.completed = true;
+    }
+}
+
+impl Drop for BuildCompletion<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.emitter
+                .build_completed(false, (self.summary)(false))
+                .ok();
+        }
+    }
+}
+
+/// Verify the final artifact before the success event. A verification failure
+/// returns to the guard, which emits `build_completed(false)`.
+fn finish_build(root: &Path, completion: &mut BuildCompletion<'_>) -> Result<(), String> {
+    verify_game_exe(root)?;
+    completion.succeed();
+    Ok(())
+}
+
 /// What keeps Windows from starting `path`, phrased as the rest of a sentence; `None` when the file
 /// looks like a linked executable. Existence alone is not enough: a build script can create `fefw.exe`
 /// and exit 0 before the linker writes anything (0 bytes), and a full disk or an interrupted antivirus
@@ -862,6 +928,14 @@ fn exe_is_startable(exe: &Path) -> bool {
     ok
 }
 
+/// A built engine plus a way to run it on this host. On Linux the Windows
+/// executable needs Proton, umu-run or Wine; a built engine alone cannot play.
+/// `ready()` deliberately ignores the runner because the build pages still work
+/// without it; Play must not.
+pub fn can_play() -> bool {
+    ready() && (crate::platform::build_supported() || crate::platform::compat_runner_available())
+}
+
 pub fn ready() -> bool {
     match (root(), run_dir()) {
         #[cfg(target_os = "linux")]
@@ -873,13 +947,6 @@ pub fn ready() -> bool {
         (Some(r), Some(d)) => exe_is_startable(&game_exe(&r)) && d.join("fefw.ini").is_file(),
         _ => false,
     }
-}
-
-/// Whether Play has a built game and, on a platform that needs one, a
-/// compatibility runner. `ready()` deliberately ignores the runner because the
-/// build pages still work without it; Play must not.
-pub fn can_play() -> bool {
-    ready() && (crate::platform::build_supported() || crate::platform::compat_runner_available())
 }
 
 /// Folders of the build tools, put first on PATH for every step. The folder the
@@ -1305,6 +1372,17 @@ fn error_line(l: &str) -> bool {
             || lower.contains("out of memory")
             || lower.contains("not enough memory")
             || lower.contains("paging file is too small")
+            || lower.contains("compiler is out of heap space")
+            || lower.contains("cannot allocate memory")
+            || lower.contains("bad_alloc")
+            || lower.contains("lnk1102")
+            || lower.contains("fatal error c1060")
+            || lower.contains("clang frontend command failed")
+            || lower.contains("stack dump")
+            || lower.contains("internal compiler error")
+            || lower.contains("0xc0000005")
+            || lower.contains("0xc0000017")
+            || lower.contains("0xc0000409")
             || lower.contains("is not recognized as an internal or external command")
             || lower.contains("is not recognized as the name of a cmdlet"))
 }
@@ -1315,6 +1393,64 @@ fn error_line(l: &str) -> bool {
 fn path_too_long(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("path too long") || lower.contains("filename or extension is too long")
+}
+
+/// A build that ran out of memory, or a compiler that stopped unexpectedly.
+/// Reducing the number of parallel compiler processes is the one retry that
+/// helps both, so they are classified together; a plain compiler error is not.
+fn out_of_memory(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "out of memory",
+        "not enough memory",
+        "paging file is too small",
+        "compiler is out of heap space",
+        "cannot allocate memory",
+        "bad_alloc",
+        "lnk1102",
+        "fatal error c1060",
+        "0xc0000017",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn compiler_crashed(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "clang frontend command failed",
+        "stack dump",
+        "internal compiler error",
+        "0xc0000005",
+        "0xc0000409",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn parallel_instability(text: &str) -> bool {
+    out_of_memory(text) || compiler_crashed(text)
+}
+
+/// Whether the failure happened while the precompiled header itself was being
+/// generated or used. `cmake_pch.cxx.obj` is the object CMake builds from the
+/// header before any source is compiled, so an error under it is a PCH failure.
+fn pch_failure(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "precompiled header",
+        "pch file",
+        "-include-pch",
+        "invalid pch",
+        "pch was compiled with",
+        "nxrt_pch",
+        "c1853",
+        "c1050",
+        "c1090",
+        "cmake_pch",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// The Ninja task line that was running when a bare `path too long` stopped it.
@@ -1337,6 +1473,17 @@ fn last_build_target(lines: &[String]) -> Option<String> {
         };
         target.then(|| t.to_string())
     })
+}
+
+/// The target that was running when the first error appeared. Ninja may print
+/// in-flight jobs after a failure, so the last target in the whole log can name
+/// a job that succeeded; the line before the error is the one that failed.
+fn failing_build_target(lines: &[String]) -> Option<String> {
+    let end = lines
+        .iter()
+        .position(|l| error_line(l))
+        .unwrap_or(lines.len());
+    last_build_target(&lines[..end])
 }
 
 fn reason_from(lines: &[String]) -> String {
@@ -1383,7 +1530,8 @@ pub fn first_error_block(text: &str) -> Option<String> {
 /// try for it. Text in, text out, so it can be checked without a build.
 pub fn verify_log_text(text: &str) -> String {
     let mut out = format!("{} lines\n", text.lines().count());
-    match first_error_block(text) {
+    let error = first_error_block(text);
+    match &error {
         Some(block) => {
             out.push_str("\nfirst error:\n");
             out.push_str(&block);
@@ -1396,11 +1544,17 @@ pub fn verify_log_text(text: &str) -> String {
         .filter(|l| !l.trim().is_empty())
         .map(|l| l.to_string())
         .collect();
-    if let Some(target) = last_build_target(&all) {
+    if let Some(target) = failing_build_target(&all) {
         out.push_str(&format!("\nlast target: {target}\n"));
     }
     if !all.is_empty() {
         out.push_str(&format!("\nlast line: {}\n", all[all.len() - 1].trim()));
+    }
+    // A successful log names the PCH target too; only a log with a real error
+    // is allowed to claim that one of the repairs below applies.
+    if error.is_none() {
+        out.push_str("\nno automatic repair matches this log\n");
+        return out;
     }
     let mut repairs: Vec<&str> = Vec::new();
     if half_written_deps(text) {
@@ -1410,7 +1564,13 @@ pub fn verify_log_text(text: &str) -> String {
         repairs.push("the build folder holds a CMake cache from another toolchain; the launcher clears it and configures again");
     }
     if path_too_long(text) {
-        repairs.push("Windows refused a generated path as too long; the launcher builds through a short temporary junction, or the project must be moved closer to the drive root");
+        repairs.push("Windows refused a generated path as too long; the launcher builds through a short temporary junction, or in a short external folder when Windows refuses the junction, before asking you to move the project");
+    }
+    if pch_failure(text) {
+        repairs.push("the precompiled header failed; the launcher retries without precompiled headers in a separate build folder");
+    }
+    if parallel_instability(text) {
+        repairs.push("the compiler ran out of memory or stopped unexpectedly; the launcher retries with fewer parallel jobs");
     }
     if repairs.is_empty() {
         out.push_str("\nno automatic repair matches this log\n");
@@ -1493,6 +1653,14 @@ fn needs_cache_reset(error: &str) -> bool {
         "build files cannot be regenerated",
         "still dirty after",
         "manifest 'build.ninja'",
+        "loading 'build.ninja'",
+        "rebuilding 'build.ninja'",
+        "still dirty after",
+        "manifest 'build.ninja'",
+        "build files cannot be regenerated",
+        "could not load cache",
+        "does not appear to contain cmakecache.txt",
+        "the current cmakecache.txt directory",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -1532,7 +1700,7 @@ pub fn cmd_breaker(path: &Path) -> Option<char> {
 /// The folder the game is built from, as the build's commands spell it.
 ///
 /// A path containing a character cmd.exe splits a command line at, or one deep enough that the object and PCH paths below
-/// it approach Windows' limit, is reached through a directory junction in the temporary folder. An 8.3 short name is not
+/// it approach Windows' limit, is reached through a directory junction in the user's build folder. An 8.3 short name is not
 /// enough on its own: CMake writes a custom
 /// command's `WORKING_DIRECTORY` (the engine's lift command sets it to the checkout root, NxRecomp.cmake) and a target's
 /// output folder as absolute paths, and it turns a short name back into the real long spelling there. The junction gives
@@ -1591,50 +1759,300 @@ fn build_dir(root: &Path) -> Result<BuildDir, String> {
     ))
 }
 
-/// A junction in the temporary folder that names `root` without the characters cmd.exe splits at, or nothing when one
-/// cannot be made. The name is derived from the real path, so the same checkout reuses the same junction across builds;
-/// a leftover from a killed build is replaced.
-#[cfg(windows)]
-fn junction_view(root: &Path) -> Option<PathBuf> {
-    let temp = std::env::temp_dir();
-    if !temp.is_dir() || cmd_breaker(&temp).is_some() {
-        return None;
+/// A short view even when the path estimate did not call for one. Automatic
+/// recovery uses it after Ninja reports a path as too long, because the estimate
+/// can be wrong on a machine with a long temporary folder, a redirected profile,
+/// or a dependency whose generated path is longer than the engine's own.
+fn build_dir_forced(root: &Path) -> Result<BuildDir, String> {
+    #[cfg(windows)]
+    if let Some(link) = junction_view(root) {
+        return Ok(BuildDir {
+            path: link.clone(),
+            link: Some(link),
+        });
     }
-    let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    // FNV-1a over the real path: stable across runs, and only a naming hint, never a security decision.
+    Err(format!(
+        "Windows refused a path in the build as too long, and a short temporary name for {} could not be made (the user's build folder or the temporary folder is unavailable, or creating the junction was refused). Move EmblemWeave to a shorter path, for example C:\\EmblemWeave, then press Build the game again.",
+        root.display()
+    ))
+}
+
+/// FNV-1a over the real path: stable across runs, and only a naming hint, never a security decision.
+fn path_hash(path: &Path) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in real.to_string_lossy().to_lowercase().bytes() {
+    for byte in path.to_string_lossy().to_lowercase().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    for attempt in 0..4 {
-        let name = if attempt == 0 {
-            format!("emblemweave-build-{hash:016x}")
-        } else {
-            format!("emblemweave-build-{hash:016x}-{attempt}")
-        };
-        let link = temp.join(name);
-        match std::fs::symlink_metadata(&link) {
-            // Only a link is removed: an unrelated real folder with this name is left alone, and the next name is tried.
-            Ok(meta) if meta.is_dir() && meta.file_type().is_symlink() => {
+    hash
+}
+
+/// Short, writable, per-user places a checkout can be named from. `%LOCALAPPDATA%\\EmblemWeaveBuild` is preferred
+/// because a profile redirected into a deep OneDrive folder still leaves a short place there; the temporary folder is
+/// the fallback.
+fn short_view_bases() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("EmblemWeaveBuild"));
+    }
+    roots.push(std::env::temp_dir().join("EmblemWeaveBuild"));
+    roots.push(std::env::temp_dir());
+    roots
+}
+
+/// A junction that names `root` without the characters cmd.exe splits at, or nothing when one cannot be made. The
+/// name is derived from the real path, so the same checkout reuses the same junction across builds; a leftover from a
+/// killed build is replaced.
+#[cfg(windows)]
+fn junction_view(root: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let hash = path_hash(&real);
+    for base in short_view_bases() {
+        if !base.is_absolute() {
+            continue;
+        }
+        if !base.is_dir() && std::fs::create_dir_all(&base).is_err() {
+            continue;
+        }
+        if cmd_breaker(&base).is_some() || path_units(&base) > 120 {
+            continue;
+        }
+        for attempt in 0..4 {
+            let name = if attempt == 0 {
+                format!("build-{hash:016x}")
+            } else {
+                format!("build-{hash:016x}-{attempt}")
+            };
+            let link = base.join(name);
+            match std::fs::symlink_metadata(&link) {
+                // Only a link is removed: an unrelated real folder with this name is left alone, and the next name is tried.
+                Ok(meta) if meta.is_dir() && meta.file_type().is_symlink() => {
+                    let _ = std::fs::remove_dir(&link);
+                }
+                Ok(_) => continue,
+                Err(_) => {}
+            }
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            crate::toolchain::hidden(&mut cmd);
+            if cmd.status().is_ok_and(|s| s.success()) {
+                if link.is_dir() {
+                    return Some(link);
+                }
+                // A junction to a file is not usable; remove it so it neither
+                // blocks the next name nor leaves a broken link behind.
                 let _ = std::fs::remove_dir(&link);
             }
-            Ok(_) => continue,
-            Err(_) => {}
-        }
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&real)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        crate::toolchain::hidden(&mut cmd);
-        if cmd.status().is_ok_and(|s| s.success()) && link.is_dir() {
-            return Some(link);
         }
     }
     None
+}
+
+/// The short folder a build stage uses when a junction cannot be made. It is a separate, per-checkout tree: sources
+/// and the normal build folders are only read from, never written. The marker keeps an unrelated folder with the same
+/// hash from being reused.
+fn external_build_root(root: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let hash = path_hash(&real);
+    let want = real.to_string_lossy().to_string();
+    for base in short_view_bases() {
+        if !base.is_absolute() {
+            continue;
+        }
+        if !base.is_dir() && std::fs::create_dir_all(&base).is_err() {
+            continue;
+        }
+        // Leave room for `external-<hash>\\release\\CMakeFiles\\...`; a base
+        // that is already near the limit is not a useful fallback.
+        if cmd_breaker(&base).is_some() || path_units(&base) > 96 {
+            continue;
+        }
+        for attempt in 0..4 {
+            let name = if attempt == 0 {
+                format!("external-{hash:016x}")
+            } else {
+                format!("external-{hash:016x}-{attempt}")
+            };
+            let dir = base.join(name);
+            let marker = dir.join(".source");
+            if dir.exists() {
+                // Reuse only a folder this launcher made for this checkout; an
+                // unrelated real folder with the same name gets the next name.
+                let ours = std::fs::read_to_string(&marker)
+                    .ok()
+                    .is_some_and(|t| t.trim() == want);
+                if !ours {
+                    continue;
+                }
+            } else if std::fs::create_dir_all(&dir).is_err() {
+                break;
+            }
+            if std::fs::write(&marker, &want).is_err() {
+                continue;
+            }
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// The per-user root that holds external fallback builds. Only this base is
+/// listed and cleaned: the temporary fallback is left to the operating system.
+pub fn external_build_base() -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    local
+        .is_absolute()
+        .then(|| local.join("EmblemWeaveBuild"))
+}
+
+/// One external fallback build folder, identified by the checkout path in its
+/// `.source` marker. The marker is the launcher's ownership proof; it is read
+/// before a folder is shown or removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalBuild {
+    pub path: PathBuf,
+    pub source: PathBuf,
+    pub bytes: u64,
+}
+
+fn external_build_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("external-") else {
+        return false;
+    };
+    let (hash, attempt) = match rest.split_once('-') {
+        Some((hash, attempt)) => (hash, Some(attempt)),
+        None => (rest, None),
+    };
+    hash.len() == 16
+        && hash.chars().all(|c| c.is_ascii_hexdigit())
+        && matches!(attempt, None | Some("1" | "2" | "3"))
+}
+
+/// Read the ownership marker of a folder this launcher may remove. Anything
+/// that is not a real directory with a non-empty absolute source is refused.
+fn external_build_source(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
+    if !external_build_name(name) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let marker = dir.join(".source");
+    let marker_meta = std::fs::symlink_metadata(&marker).ok()?;
+    if !marker_meta.file_type().is_file() || marker_meta.file_type().is_symlink() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&marker).ok()?;
+    let source = PathBuf::from(text.trim());
+    if source.as_os_str().is_empty() || !source.is_absolute() {
+        return None;
+    }
+    Some(source)
+}
+
+/// Bytes in one fallback tree. Symbolic links are skipped, so a link cannot
+/// make the measurement walk outside the folder or loop.
+fn external_build_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            total += external_build_bytes(&entry.path());
+        } else if kind.is_file() {
+            total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    total
+}
+
+fn list_external_builds_in(base: &Path) -> Result<Vec<ExternalBuild>, String> {
+    if !base.exists() {
+        return Ok(Vec::new());
+    }
+    if !base.is_dir() {
+        return Err(format!("{} is not a directory", base.display()));
+    }
+    let entries = std::fs::read_dir(base)
+        .map_err(|e| format!("reading {}: {e}", base.display()))?;
+    let mut builds = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(source) = external_build_source(&path) else {
+            continue;
+        };
+        builds.push(ExternalBuild {
+            bytes: external_build_bytes(&path),
+            path,
+            source,
+        });
+    }
+    builds.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.path.cmp(&b.path)));
+    Ok(builds)
+}
+
+/// List the external fallback builds under `%LOCALAPPDATA%\\EmblemWeaveBuild`.
+/// Folders without the launcher's `.source` marker are not included.
+pub fn list_external_builds() -> Result<Vec<ExternalBuild>, String> {
+    let base = external_build_base().ok_or_else(|| "LOCALAPPDATA is not set".to_string())?;
+    list_external_builds_in(&base)
+}
+
+fn remove_external_build_in(base: &Path, dir: &Path) -> Result<(), String> {
+    let _source = external_build_source(dir)
+        .ok_or_else(|| format!("{} is not a marked external fallback build", dir.display()))?;
+    let base = std::fs::canonicalize(base)
+        .map_err(|e| format!("resolving {}: {e}", base.display()))?;
+    let target = std::fs::canonicalize(dir)
+        .map_err(|e| format!("resolving {}: {e}", dir.display()))?;
+    if target.parent() != Some(base.as_path()) {
+        return Err(format!(
+            "refusing to remove {}: it is not directly inside {}",
+            dir.display(),
+            base.display()
+        ));
+    }
+    std::fs::remove_dir_all(dir).map_err(|e| format!("removing {}: {e}", dir.display()))
+}
+
+/// Remove one listed external fallback build. The folder must still be a direct
+/// child of `%LOCALAPPDATA%\\EmblemWeaveBuild` and still carry its `.source`
+/// marker; the normal checkout, game build and saves are never touched.
+pub fn remove_external_build(dir: &Path) -> Result<(), String> {
+    let base = external_build_base().ok_or_else(|| "LOCALAPPDATA is not set".to_string())?;
+    remove_external_build_in(&base, dir)
+}
+
+/// A short location for a build stage: a junction when Windows allows one, otherwise an external build folder.
+enum ShortRoot {
+    Junction(BuildDir),
+    External(PathBuf),
+}
+
+fn short_root_for(root: &Path) -> Result<(ShortRoot, Option<String>), String> {
+    match build_dir_forced(root) {
+        Ok(view) => Ok((ShortRoot::Junction(view), None)),
+        Err(junction) => match external_build_root(root) {
+            Some(dir) => Ok((ShortRoot::External(dir), Some(junction))),
+            None => Err(format!(
+                "{junction}\n\nA short external build folder could not be made either (the user's local application data and temporary folders are unavailable). Move EmblemWeave to a shorter path, for example C:\\EmblemWeave, then press Build the game again."
+            )),
+        },
+    }
 }
 
 fn run_env(
@@ -1782,6 +2200,12 @@ fn run_env(
                 !l.trim().is_empty() && !l.trim_start().starts_with("ninja: build stopped")
             })
             .collect();
+        // The Ninja line that names the object, depfile or PCH being built. It is
+        // the only place a bare `path too long` says what path it refused, and it
+        // tells automatic recovery whether the precompiled header was involved.
+        let at = failing_build_target(&lines)
+            .map(|t| format!("\n\nThe failure was while building:\n{t}"))
+            .unwrap_or_default();
         if said.is_empty() {
             // Nothing at all was printed. A script that security software or a
             // machine policy kills exits exactly like this, so saying "the log
@@ -1811,13 +2235,10 @@ fn run_env(
             } else {
                 block.join(" | ")
             };
-            let at = last_build_target(&lines)
-                .map(|t| format!("\n\nThe failure was while building:\n{t}"))
-                .unwrap_or_default();
             Err(format!(
                 "`{command}` failed ({status}): {detail}{at}\n\nWindows refused a path the build wrote as too long. This \
                  happens when the checkout is deep (for example under a nested OneDrive or Desktop folder) or when the \
-                 build folder is deeper still. EmblemWeave normally builds through a short temporary junction; if this \
+                 build folder is deeper still. EmblemWeave retries through a short temporary junction, or a short external build folder when Windows refuses the junction; if this \
                  came from a manual build, move the folder closer to the drive root (for example C:\\EmblemWeave), then \
                  press Build the game again."
             ))
@@ -1825,11 +2246,11 @@ fn run_env(
             // The error that was printed, wherever in the run it was printed,
             // under the command that printed it.
             Err(format!(
-                "`{command}` failed ({status}): {}",
+                "`{command}` failed ({status}): {}{at}",
                 block.join(" | ")
             ))
         } else {
-            Err(format!("`{command}` failed ({status}): {said}"))
+            Err(format!("`{command}` failed ({status}): {said}{at}"))
         }
     }
 }
@@ -1969,53 +2390,541 @@ fn remember(tail: &Tail, first: &FirstError, line: &str) {
     }
 }
 
-/// Run the fefw build, repairing each of the two failures it can repair once:
-/// a dependency fetched half written, and a build folder whose CMake cache names
-/// a toolchain that is not installed any more.
-fn build_with_repairs(
+/// The build folder a PCH-disabled retry uses. It is separate from `release` so
+/// the normal PCH build's cache is never rewritten by a fallback: a later build
+/// with PCH still finds the configuration it expects, and the fallback can be
+/// removed without touching it.
+const PCH_FALLBACK_CONFIG: &str = "release-nopch";
+
+/// A ceiling for the recovery loop. Every repair is also recorded in
+/// `RecoveryHistory`, so this only guards against a future repair that forgets
+/// to record itself; a normal sequence stops after at most nine attempts.
+const MAX_BUILD_ATTEMPTS: usize = 10;
+
+/// Which stage is being built. The recompile stage has no PCH or `_deps`, so
+/// those repairs are only offered for the fefw stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildStage {
+    Recompile,
+    Fefw,
+}
+
+/// The parts of a build invocation that automatic recovery may change. `jobs`,
+/// `pch` and `short_path` persist across retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildOptions {
+    jobs: usize,
+    pch: bool,
+    short_path: bool,
+    stage: BuildStage,
+}
+
+impl BuildOptions {
+    fn new(jobs: usize) -> Self {
+        Self {
+            jobs: jobs.max(1),
+            pch: true,
+            short_path: false,
+            stage: BuildStage::Fefw,
+        }
+    }
+
+    fn for_recompile(jobs: usize) -> Self {
+        Self {
+            stage: BuildStage::Recompile,
+            ..Self::new(jobs)
+        }
+    }
+}
+
+/// The arguments for one `build_fefw.ps1` attempt. The PCH-disabled retry gets
+/// its own `-BuildDir` and an explicit `NXRT_PCH=OFF`, so it cannot rewrite the
+/// normal build's cache; an external fallback gets a `-BuildDir` outside the
+/// checkout for the same reason. The normal attempt leaves the script's defaults
+/// alone.
+fn fefw_build_args(
+    options: &BuildOptions,
+    fefw_root: &Path,
+    external: Option<&Path>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-NoProfile".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-File".into(),
+        "game-build\\scripts\\build_fefw.ps1".into(),
+    ];
+    let build_dir = external.map(|p| p.to_path_buf()).or_else(|| {
+        if options.pch {
+            None
+        } else {
+            Some(
+                fefw_root
+                    .join("game-build")
+                    .join("fefw")
+                    .join("build")
+                    .join(PCH_FALLBACK_CONFIG),
+            )
+        }
+    });
+    if let Some(dir) = build_dir {
+        args.push("-BuildDir".into());
+        args.push(dir.display().to_string());
+    }
+    if !options.pch {
+        args.push("-CMakeArgs".into());
+        args.push("-DNXRT_PCH=OFF".into());
+    }
+    args
+}
+
+/// One attempt at the fefw stage, with the short-root choice and the build
+/// runner separated so the external fallback can be tested without a real
+/// junction or PowerShell. The production caller passes `short_root_for` and
+/// `run_env`; the test passes a refused junction and a fake on-disk build.
+fn fefw_stage_attempt(
+    root: &Path,
     builds: &Path,
-    mut build: impl FnMut() -> Result<(), String>,
+    build_view: &Path,
+    short_root: &mut Option<ShortRoot>,
+    active_builds: &mut PathBuf,
+    options: &BuildOptions,
+    mut resolve_short_root: impl FnMut(&Path) -> Result<(ShortRoot, Option<String>), String>,
+    run_build: impl FnOnce(&Path, Option<&Path>, &BuildOptions) -> Result<(), String>,
     mut log: impl FnMut(&str),
 ) -> Result<(), String> {
-    let mut repaired_deps = false;
-    let mut repaired_cache = false;
-    let mut repaired_driver = false;
-    loop {
-        let e = match build() {
-            Ok(()) => break,
-            Err(e) => e,
+    if options.short_path && short_root.is_none() {
+        match resolve_short_root(root)? {
+            (ShortRoot::Junction(view), _) => {
+                // The source spelling changes, so the normal release cache has
+                // to start over; its files are the same ones the junction names.
+                clear_config_files(&builds.join("release"));
+                *short_root = Some(ShortRoot::Junction(view));
+            }
+            (ShortRoot::External(dir), why) => {
+                if let Some(why) = why {
+                    log(&format!("the short junction could not be made: {why}"));
+                }
+                log(&format!(
+                    "building fefw.exe in the short external folder {}; the normal release folder and its PCH cache are left untouched",
+                    dir.display()
+                ));
+                // Only this fallback's generated configuration is cleared.
+                for config in config_dirs(&dir) {
+                    clear_config_files(&config);
+                }
+                *active_builds = dir.clone();
+                *short_root = Some(ShortRoot::External(dir));
+            }
+        }
+    }
+    let (fefw_root, external_dir): (&Path, Option<PathBuf>) =
+        match (&*short_root, options.short_path) {
+            (Some(ShortRoot::Junction(view)), true) => (view.path.as_path(), None),
+            (Some(ShortRoot::External(dir)), true) => {
+                let config = if options.pch { "release" } else { PCH_FALLBACK_CONFIG };
+                (build_view, Some(dir.join(config)))
+            }
+            _ => (build_view, None),
         };
-        if !repaired_deps && half_written_deps(&e) {
-            repaired_deps = true;
-            log("a fetched dependency is incomplete; clearing it and fetching again");
-            for config in std::fs::read_dir(builds).into_iter().flatten().flatten() {
-                let _ = std::fs::remove_dir_all(config.path().join("_deps"));
-            }
-            continue;
+    run_build(fefw_root, external_dir.as_deref(), options)?;
+    let copy_from = if let Some(dir) = &external_dir {
+        Some(dir.join("fefw.exe"))
+    } else if !options.pch {
+        Some(
+            fefw_root
+                .join("game-build")
+                .join("fefw")
+                .join("build")
+                .join(PCH_FALLBACK_CONFIG)
+                .join("fefw.exe"),
+        )
+    } else {
+        None
+    };
+    if let Some(from) = copy_from {
+        // The fallback's executable is copied beside the normal one: Play,
+        // verify_game_exe and the icon step all read the normal path.
+        let to = builds.join("release").join("fefw.exe");
+        copy_built_exe(&from, &to)?;
+        if external_dir.is_some() {
+            log(&format!(
+                "the short external build succeeded; fefw.exe is in the normal build folder ({})",
+                to.display()
+            ));
+        } else {
+            log(&format!(
+                "the build without precompiled headers succeeded; fefw.exe is in the normal build folder ({})",
+                to.display()
+            ));
         }
-        if !repaired_cache && stale_build_cache(&e) {
-            repaired_cache = true;
-            log("the build folder was made by a different toolchain; clearing its CMake cache and configuring again");
-            for config in std::fs::read_dir(builds).into_iter().flatten().flatten() {
-                let _ = std::fs::remove_file(config.path().join("CMakeCache.txt"));
-                let _ = std::fs::remove_dir_all(config.path().join("CMakeFiles"));
-            }
-            continue;
-        }
-        // A folder CMake keeps as clang++ (the GNU driver) receives clang-cl flags such as -clang: and /W3 and stops in
-        // dav1d (issue 9). The script starts such a folder over, but a configure that swaps the compiler after its first
-        // pass can still leave one behind; throw the configuration folders away and let the script configure from nothing.
-        if !repaired_driver && driver_flags_rejected(&e) {
-            repaired_driver = true;
-            log("the build folder is configured for the clang++ driver and rejects clang-cl flags; deleting it and compiling again");
-            for config in std::fs::read_dir(builds).into_iter().flatten().flatten() {
-                let _ = std::fs::remove_dir_all(config.path());
-            }
-            continue;
-        }
-        return Err(e);
     }
     Ok(())
+}
+
+/// Filesystem work that has to happen before a retry, never during a build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildRepair {
+    None,
+    /// The build moves to a short location. The stage decides whether that is a
+    /// junction or an external folder, so this repair touches no files itself.
+    ShortPath,
+    /// A short view changes the source path written into CMakeCache, so the
+    /// generated configuration has to start over.
+    CleanConfig,
+    /// The whole configuration folder goes, for a cache made by another driver.
+    ResetConfig,
+    /// Fetched `_deps` sources are thrown away and fetched again.
+    RefetchDeps,
+    /// The PCH-disabled build folder is removed so it cannot carry a cache from
+    /// an older fallback.
+    DisablePch,
+    /// Only the job count changes; no files are touched first.
+    FewerJobs,
+}
+
+/// How one build stage stores its CMake configuration. The fefw stage has one
+/// folder per configuration below `builds`; the recompile stage is one build
+/// folder itself (`work/build/fefw`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildLayout {
+    Configurations,
+    SingleBuild,
+}
+
+/// One retry chosen from a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildStep {
+    options: BuildOptions,
+    repair: BuildRepair,
+    note: String,
+}
+
+/// What the recovery loop has already tried. It prevents the same repair from
+/// being repeated for ever while still allowing a second, deeper reduction in
+/// parallelism.
+#[derive(Debug, Default, Clone)]
+struct RecoveryHistory {
+    short_path: bool,
+    pch_off: bool,
+    clean_config: bool,
+    refetch_deps: bool,
+    reset_config: bool,
+    job_reductions: usize,
+    notes: Vec<String>,
+}
+
+impl RecoveryHistory {
+    fn record(&mut self, step: &BuildStep) {
+        self.notes.push(step.note.clone());
+        match step.repair {
+            BuildRepair::ShortPath => {
+                self.short_path = true;
+                self.clean_config = true;
+            }
+            BuildRepair::CleanConfig => self.clean_config = true,
+            BuildRepair::ResetConfig => self.reset_config = true,
+            BuildRepair::RefetchDeps => self.refetch_deps = true,
+            BuildRepair::DisablePch => self.pch_off = true,
+            BuildRepair::FewerJobs => self.job_reductions += 1,
+            BuildRepair::None => {}
+        }
+        if !step.options.pch {
+            self.pch_off = true;
+        }
+        if step.options.short_path {
+            self.short_path = true;
+        }
+    }
+}
+
+/// The one retry the failure justifies, or `None` when the log does not name a
+/// cause the launcher can change. Plain compiler errors are deliberately not
+/// retried: rebuilding the same source with the same compiler produces the same
+/// error and only makes the user wait.
+fn next_build_step(
+    current: &BuildOptions,
+    failure: &str,
+    history: &RecoveryHistory,
+) -> Option<BuildStep> {
+    // Path first: a compiler cannot report a useful error about a file it could
+    // not open, and the graphics PCH in issue #128 is often only the last line
+    // before Ninja's bare `path too long`.
+    if path_too_long(failure) && !current.short_path && !history.short_path {
+        let mut options = current.clone();
+        options.short_path = true;
+        return Some(BuildStep {
+            options,
+            repair: BuildRepair::ShortPath,
+            note: "the build path was too long; moving the fefw build to a short location".into(),
+        });
+    }
+    if current.stage == BuildStage::Fefw
+        && pch_failure(failure)
+        && current.pch
+        && !history.pch_off
+    {
+        let mut options = current.clone();
+        options.pch = false;
+        return Some(BuildStep {
+            options,
+            repair: BuildRepair::DisablePch,
+            note: "the precompiled header failed; retrying with precompiled headers off".into(),
+        });
+    }
+    if parallel_instability(failure) && current.jobs > 1 && history.job_reductions < 2 {
+        // First halve the workers, then go to one. Never repeat a job count.
+        let next = if history.job_reductions == 0 {
+            (current.jobs / 2).max(1)
+        } else {
+            1
+        };
+        if next < current.jobs {
+            let mut options = current.clone();
+            options.jobs = next;
+            return Some(BuildStep {
+                options,
+                repair: BuildRepair::FewerJobs,
+                note: format!(
+                    "the compiler ran out of memory or stopped unexpectedly; retrying with {next} {} instead of {}",
+                    if next == 1 { "worker" } else { "workers" },
+                    current.jobs
+                ),
+            });
+        }
+    }
+    if (stale_build_cache(failure) || needs_cache_reset(failure)) && !history.clean_config {
+        return Some(BuildStep {
+            options: current.clone(),
+            repair: BuildRepair::CleanConfig,
+            note:
+                "the build folder's CMake cache cannot be reused; clearing it and configuring again"
+                    .into(),
+        });
+    }
+    if current.stage == BuildStage::Fefw && half_written_deps(failure) && !history.refetch_deps {
+        return Some(BuildStep {
+            options: current.clone(),
+            repair: BuildRepair::RefetchDeps,
+            note: "a fetched dependency is incomplete; clearing it and fetching again".into(),
+        });
+    }
+    // A folder CMake keeps as clang++ (the GNU driver) receives clang-cl flags such as -clang: and /W3 and stops in
+    // dav1d (issue 9). The script starts such a folder over, but a configure that swaps the compiler after its first
+    // pass can still leave one behind; throw the configuration folders away and let the script configure from nothing.
+    if driver_flags_rejected(failure) && !history.reset_config {
+        return Some(BuildStep {
+            options: current.clone(),
+            repair: BuildRepair::ResetConfig,
+            note: "the build folder is configured for the clang++ driver and rejects clang-cl flags; deleting it and compiling again".into(),
+        });
+    }
+    None
+}
+
+fn config_dirs(builds: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(builds)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// Remove only CMake's generated configuration for one build folder. Fetched
+/// `_deps` sources stay, so the next configure does not download them again;
+/// objects go with CMakeFiles, which is what makes a source-path change safe.
+fn clear_config_files(config: &Path) {
+    for name in [
+        "CMakeCache.txt",
+        "build.ninja",
+        ".ninja_deps",
+        ".ninja_log",
+        "cmake_install.cmake",
+    ] {
+        let _ = std::fs::remove_file(config.join(name));
+    }
+    let _ = std::fs::remove_dir_all(config.join("CMakeFiles"));
+}
+
+fn repair_dirs(target: &Path, layout: BuildLayout) -> Vec<PathBuf> {
+    match layout {
+        BuildLayout::Configurations => config_dirs(target),
+        BuildLayout::SingleBuild => vec![target.to_path_buf()],
+    }
+}
+
+fn apply_repair(
+    target: &Path,
+    layout: BuildLayout,
+    repair: BuildRepair,
+    log: &mut impl FnMut(&str),
+) {
+    match repair {
+        BuildRepair::None | BuildRepair::FewerJobs | BuildRepair::ShortPath => {}
+        BuildRepair::RefetchDeps => {
+            log("clearing the fetched graphics dependencies so they are unpacked again");
+            for config in repair_dirs(target, layout) {
+                let _ = std::fs::remove_dir_all(config.join("_deps"));
+            }
+        }
+        BuildRepair::CleanConfig => {
+            log("clearing the build folder's CMake cache and generated Ninja files");
+            for config in repair_dirs(target, layout) {
+                clear_config_files(&config);
+            }
+        }
+        BuildRepair::ResetConfig => {
+            log("deleting the build folder's generated configuration so CMake starts from nothing");
+            for config in repair_dirs(target, layout) {
+                let _ = std::fs::remove_dir_all(&config);
+            }
+        }
+        BuildRepair::DisablePch => {
+            if layout == BuildLayout::Configurations {
+                let dir = target.join(PCH_FALLBACK_CONFIG);
+                if dir.exists() {
+                    log("clearing the previous build without precompiled headers");
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+}
+
+/// Copy a fallback build's executable over the normal one. Only the executable
+/// moves; the normal release cache and its PCH files stay exactly where they are.
+fn copy_built_exe(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    std::fs::copy(from, to).map(|_| ()).map_err(|e| {
+        format!(
+            "the fallback build wrote {}, but copying it to {} failed: {e}",
+            from.display(),
+            to.display()
+        )
+    })
+}
+
+const RECOMPILE_MODULES: [&str; 6] = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "rtld"];
+
+/// Copy the six lifted libraries from an external recompile build folder back
+/// to `work/build/fefw`, which the fefw stage reads. The normal build folder's
+/// cache and objects are not touched; only the `.lib` files are replaced.
+fn copy_recompile_libs(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("creating {}: {e}", to.display()))?;
+    for module in RECOMPILE_MODULES {
+        let name = format!("fefw_{module}.lib");
+        let src = from.join(&name);
+        let dst = to.join(&name);
+        std::fs::copy(&src, &dst).map(|_| ()).map_err(|e| {
+            format!(
+                "the short external recompile wrote {}, but copying it to {} failed: {e}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// The failure the user sees after automatic recovery has given up. The first
+/// failure is kept because the last one may be a recovery attempt's own error
+/// (a junction that could not be made, for example), and the log location is
+/// included so the complete output is one step away.
+fn recovery_failure_text(
+    first: Option<&str>,
+    last: &str,
+    history: &RecoveryHistory,
+    log_dir: Option<&Path>,
+) -> String {
+    if history.notes.is_empty() {
+        return last.to_string();
+    }
+    let mut out = String::new();
+    if let Some(first) = first {
+        if first != last {
+            out.push_str(first);
+            out.push_str("\n\n");
+        }
+    }
+    out.push_str("EmblemWeave tried these automatic repairs:\n");
+    for note in &history.notes {
+        out.push_str(&format!("- {note}\n"));
+    }
+    out.push_str("\nThe last attempt failed with:\n");
+    out.push_str(last);
+    if let Some(dir) = log_dir {
+        out.push_str(&format!("\n\nThe full build log is in {}", dir.display()));
+    }
+    out
+}
+
+/// Run a build stage, changing one thing at a time when the failure names a
+/// cause the launcher can repair. Every repair happens at most once (the job
+/// count once more, to reach a single worker), so a failure the log does not
+/// explain is reported immediately instead of being retried for ever.
+fn build_with_repairs(
+    active_builds: &mut PathBuf,
+    layout: BuildLayout,
+    jobs: usize,
+    short_view_in_use: bool,
+    mut build: impl FnMut(&BuildOptions, &mut PathBuf) -> Result<(), String>,
+    mut log: impl FnMut(&str),
+) -> Result<(), String> {
+    let mut options = BuildOptions::new(jobs);
+    let mut repair = BuildRepair::None;
+    // A build already running through a junction cannot be shortened again; a
+    // second path retry would use the same folder and fail the same way.
+    let mut history = RecoveryHistory {
+        short_path: short_view_in_use,
+        ..RecoveryHistory::default()
+    };
+    let mut first_failure: Option<String> = None;
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        if attempts > MAX_BUILD_ATTEMPTS {
+            let last = "the build stopped after every automatic repair had been tried".to_string();
+            return Err(recovery_failure_text(
+                first_failure.as_deref(),
+                &last,
+                &history,
+                crate::jobs::log_dir().as_deref(),
+            ));
+        }
+        if repair != BuildRepair::None {
+            apply_repair(active_builds.as_path(), layout, repair, &mut log);
+            repair = BuildRepair::None;
+        }
+        match build(&options, active_builds) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if first_failure.is_none() {
+                    first_failure = Some(e.clone());
+                }
+                match next_build_step(&options, &e, &history) {
+                    Some(step) => {
+                        log(&format!("automatic recovery: {}", step.note));
+                        history.record(&step);
+                        options = step.options;
+                        repair = step.repair;
+                    }
+                    None => {
+                        return Err(recovery_failure_text(
+                            first_failure.as_deref(),
+                            &e,
+                            &history,
+                            crate::jobs::log_dir().as_deref(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A fetch that stopped halfway leaves sources CMake then fails on: it names the
@@ -2029,11 +2938,24 @@ fn half_written_deps(reason: &str) -> bool {
 /// CMake refusing to work in a build folder it did not create: a compiler or a
 /// generator that is gone, or a cache from a different CMake.
 fn stale_build_cache(reason: &str) -> bool {
-    reason.contains("CMakeCache.txt")
-        || reason.contains("does not match the generator used previously")
-        || reason.contains("CMAKE_CXX_COMPILER")
-        || reason.contains("CMAKE_C_COMPILER")
-        || reason.contains("is not a full path")
+    let lower = reason.to_lowercase();
+    [
+        "cmakecache.txt",
+        "does not match the generator used previously",
+        "cmake_cxx_compiler",
+        "cmake_c_compiler",
+        "is not a full path",
+        "loading 'build.ninja'",
+        "rebuilding 'build.ninja'",
+        "still dirty after",
+        "manifest 'build.ninja'",
+        "build files cannot be regenerated",
+        "could not load cache",
+        "does not appear to contain cmakecache.txt",
+        "the current cmakecache.txt directory",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// The two error lines a clang++ build prints when it is handed the flags this project writes for clang-cl.
@@ -3052,6 +3974,14 @@ pub fn build(
     };
     event_emitter.build_started(&fingerprint, build_config).ok();
 
+    // From here on every failure must end the structured stream with one
+    // build_completed(false). The guard also carries the summary closure so the
+    // event describes the stages this attempt actually reached.
+    let summary_emitter = event_emitter.clone();
+    let mut completion = BuildCompletion::new(event_emitter.clone(), move |success| {
+        build_summary(ctx, &summary_emitter, success)
+    });
+
     // Prepare build environment using ToolchainManager
     let resolved_env = toolchain_mgr.prepare_build_env().map_err(|e| e.to_string())?;
 
@@ -3316,8 +4246,8 @@ pub fn build(
     }
     // Use the adaptive concurrency from ToolchainManager
     let concurrency = toolchain_mgr.calculate_jobs(None);
-    let jobs = concurrency.calculated_jobs.to_string();
-    ctx.log(format!("build jobs: {} ({})", jobs, concurrency.calculated_jobs));
+    let jobs = concurrency.calculated_jobs;
+    ctx.log(format!("build jobs: {jobs}"));
     // The engine's scripts look for `vcvars64.bat` through vswhere, and their
     // `%ProgramFiles(x86)%` path breaks inside cmd's `for /f` parentheses, so
     // every build logged "'vswhere.exe' is not recognized". The path is already
@@ -3344,14 +4274,9 @@ pub fn build(
         variant.label()
     ));
     event_emitter.stage_progress("recompile", 0.1, "preparing build environment").ok();
-    let mut envs: Vec<(&str, &str)> = vec![("NX_JOBS", &jobs), ("FEFW_CPU_VARIANT", variant.key())];
-    if let Some(vc) = &vc_env {
-        envs.push(("NX_VCVARS", vc));
-    }
     // The scripts must not run vcvars64 again: run_env passes the environment toolchain::init already ran it for
     // (INCLUDE, LIB and PATH), and a second run costs about 2 s per nx_env.cmd call, expands a long PATH past cmd's
     // 8191-character line limit, and could pick a different toolset than the one validated before the build.
-    envs.push(("NX_ENV_READY", "1"));
     // Hook sites code mods bring (sites.rs): main is lifted with main.sites plus theirs. The list is only rewritten when it
     // changes, and with no such mods it is main.sites itself, so ninja lifts main again only when the sites really change.
     let (site_list, mod_sites) = crate::sites::prepare(&root, &mods_dir)?;
@@ -3378,21 +4303,86 @@ pub fn build(
             build_view.path.display()
         ));
     }
-    // CMake copies this path into the generated lift command; it gets the same spelling as the build folder, so the
-    // generated `WORKING_DIRECTORY`/output paths and this argument agree and neither is cut.
-    let site_path = site_list
-        .strip_prefix(&root)
-        .map(|rel| build_view.path.join(rel))
-        .unwrap_or(site_list);
-    let site_list = site_path.display().to_string();
-    envs.push(("FEFW_SITES", &site_list));
+    // CMake copies this path into the generated lift command; each attempt
+    // derives it from the same short spelling as its build folder, so the
+    // generated `WORKING_DIRECTORY`/output paths and this argument agree.
+    let mut short_root: Option<ShortRoot> = None;
+    let mut active_builds = game_build.clone();
+    let recompile = |options: &BuildOptions, active_builds: &mut PathBuf| -> Result<(), String> {
+        if options.short_path && short_root.is_none() {
+            match short_root_for(&root)? {
+                (ShortRoot::Junction(view), _) => {
+                    // The source spelling changes, so CMake's configuration in
+                    // the normal build folder has to start over.
+                    clear_config_files(&game_build);
+                    short_root = Some(ShortRoot::Junction(view));
+                }
+                (ShortRoot::External(dir), why) => {
+                    if let Some(why) = why {
+                        ctx.log(format!("the short junction could not be made: {why}"));
+                    }
+                    let build = dir.join("recompile");
+                    ctx.log(format!(
+                        "recompiling in the short external folder {}; the normal work/build/fefw folder and its cache are left untouched",
+                        build.display()
+                    ));
+                    clear_config_files(&build);
+                    *active_builds = build.clone();
+                    short_root = Some(ShortRoot::External(build));
+                }
+            }
+        }
+        let (source_root, external_build): (&Path, Option<&Path>) =
+            match (&short_root, options.short_path) {
+                (Some(ShortRoot::Junction(view)), true) => (view.path.as_path(), None),
+                (Some(ShortRoot::External(build)), true) => {
+                    (build_view.path.as_path(), Some(build.as_path()))
+                }
+                _ => (build_view.path.as_path(), None),
+            };
+        let jobs_text = options.jobs.to_string();
+        let site_path = site_list
+            .strip_prefix(&root)
+            .map(|rel| source_root.join(rel))
+            .unwrap_or_else(|_| site_list.clone());
+        let site_text = site_path.display().to_string();
+        let build_text = external_build.map(|p| p.display().to_string());
+        let mut envs: Vec<(&str, &str)> = vec![
+            ("NX_JOBS", jobs_text.as_str()),
+            ("FEFW_CPU_VARIANT", variant.key()),
+            ("NX_ENV_READY", "1"),
+            ("FEFW_SITES", site_text.as_str()),
+        ];
+        if let Some(vc) = &vc_env {
+            envs.push(("NX_VCVARS", vc));
+        }
+        if let Some(build) = &build_text {
+            envs.push(("NX_BUILD", build.as_str()));
+        }
+        run_env(
+            ctx,
+            source_root,
+            "cmd",
+            &["/C", "recomp\\scripts\\build_game.cmd", "fefw"],
+            &envs,
+        )?;
+        if let Some(from) = external_build {
+            copy_recompile_libs(from, &game_build)?;
+            ctx.log(format!(
+                "the short external recompile succeeded; the six libraries are in {}",
+                game_build.display()
+            ));
+        }
+        Ok(())
+    };
     event_emitter.stage_progress("recompile", 0.3, "starting build_game.cmd").ok();
-    let built = run_env(
-        ctx,
-        &build_view.path,
-        "cmd",
-        &["/C", "recomp\\scripts\\build_game.cmd", "fefw"],
-        &envs,
+    let built = build_with_repairs(
+        &mut active_builds,
+        BuildLayout::SingleBuild,
+        jobs,
+        build_view.link.is_some(),
+        recompile,
+        |m| ctx.log(m),
     );
     if let Err(e) = built {
         // The same old-toolset case, when it slips past the version check: the C++ library of an older Visual Studio has no
@@ -3403,30 +4393,8 @@ pub fn build(
                 "the C++ standard library the build is using has no `<bit>` header. That means the Visual Studio C++ tools in use are older than 2022, or the C++ workload's libraries are missing from the install.\n\nInstall the current tools with:\n{VS_INSTALL}\n\nthen press Build the game again."
             ));
         }
-        // A cache left by an older CMake or compiler cannot be reused, and CMake
-        // answers with "Build files cannot be regenerated correctly" instead of
-        // saying that. Clear it and configure once more before giving up, so an
-        // earlier failed attempt does not condemn every one after it.
-        let build = root.join("work").join("build").join("fefw");
-        let stale = needs_cache_reset(&e) || driver_flags_rejected(&e);
-        if !stale {
-            event_emitter.stage_failed("recompile", &e).ok();
-            return Err(e);
-        }
-        ctx.log(
-            "the build folder holds a cache CMake cannot reuse; clearing it and configuring again",
-        );
-        event_emitter.warning(Some("recompile"), "clearing stale build cache").ok();
-        let _ = std::fs::remove_dir_all(build.join("CMakeFiles"));
-        let _ = std::fs::remove_file(build.join("CMakeCache.txt"));
-        event_emitter.stage_progress("recompile", 0.5, "retrying build after cache clear").ok();
-        run_env(
-            ctx,
-            &build_view.path,
-            "cmd",
-            &["/C", "recomp\\scripts\\build_game.cmd", "fefw"],
-            &envs,
-        )?;
+        event_emitter.stage_failed("recompile", &e).ok();
+        return Err(e);
     }
     // A step that reports success without writing its libraries leaves the
     // next one failing over a missing `fefw_main.lib`, which says nothing
@@ -3499,42 +4467,45 @@ pub fn build(
     // 5. fefw.exe.
     event_emitter.stage_started("fefw_exe", "Build fefw.exe", 5, 8).ok();
     ctx.start(4);
-    // The launcher already ran vcvars64 through toolchain::init and passes its INCLUDE, LIB and PATH to this step.
-    // NX_ENV_READY tells build_fefw.ps1's env.cmd not to run vcvars64 again: on a long inherited environment that second
-    // run crosses cmd.exe's 8191-character line limit before the runtime configure starts.
-    let mut fefw_envs: Vec<(&str, &str)> = vec![("NX_ENV_READY", "1")];
-    if let Some(vc) = &vc_env {
-        fefw_envs.push(("NX_VCVARS", vc));
-    }
-    let fefw_root = build_view.path.as_path();
-    let fefw = || {
-        run_env(
-            ctx,
-            fefw_root,
-            shell(),
-            &[
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                "game-build\\scripts\\build_fefw.ps1",
-            ],
-            &fefw_envs,
+    // The build folder the launcher's post-build steps and `game_exe()` use. A
+    // recovery may compile through a short spelling of the checkout, but the
+    // files are the same ones below this real path.
+    let builds = root.join("game-build").join("fefw").join("build");
+    // A short view made after a path failure has to live for every later retry,
+    // so all attempts configure and compile from the same spelling. If Windows
+    // refuses the junction, the fefw stage builds in a short external folder and
+    // copies only the executable back; the normal release folder, including its
+    // PCH cache, is never configured or built in.
+    let mut short_root: Option<ShortRoot> = None;
+    let mut active_builds = builds.clone();
+    let fefw = |options: &BuildOptions, active_builds: &mut PathBuf| -> Result<(), String> {
+        fefw_stage_attempt(
+            &root,
+            &builds,
+            build_view.path.as_path(),
+            &mut short_root,
+            active_builds,
+            options,
+            short_root_for,
+            |fefw_root, external_dir, options| {
+                // The launcher already ran vcvars64 through toolchain::init and
+                // passes its INCLUDE, LIB and PATH to this step. NX_ENV_READY stops
+                // build_fefw.ps1's env.cmd from running vcvars64 again: on a long
+                // inherited environment that second run crosses cmd.exe's
+                // 8191-character line limit. NX_JOBS is explicit so a recovery
+                // retry really changes the number of workers.
+                let jobs = options.jobs.to_string();
+                let mut envs: Vec<(&str, &str)> = vec![("NX_ENV_READY", "1"), ("NX_JOBS", &jobs)];
+                if let Some(vc) = &vc_env {
+                    envs.push(("NX_VCVARS", vc));
+                }
+                let args = fefw_build_args(options, fefw_root, external_dir);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_env(ctx, fefw_root, shell(), &refs, &envs)
+            },
+            |m| ctx.log(m),
         )
     };
-    // Two failures the launcher can repair on its own, each once:
-    //
-    // - The runtime fetches its graphics dependencies into the build folder, and a
-    //   fetch that was interrupted leaves the source folder half written. CMake then
-    //   fails on a file that is not there, or says the patch no longer matches the
-    //   pinned source, and it never repairs itself: the download stamps are still in
-    //   place. Throw the fetched sources away and fetch once more. What was downloaded
-    //   is kept in %LOCALAPPDATA%\nxrt\deps, so this costs an unpack, not a download.
-    //
-    // - A build folder left by an older launcher names a compiler, generator or CMake
-    //   that is no longer installed, and CMake refuses to configure in it until its
-    //   cache goes. The downloads and the fetched sources stay.
-    let builds = fefw_root.join("game-build").join("fefw").join("build");
     for dir in std::fs::read_dir(&builds).into_iter().flatten().flatten() {
         if let Some(why) =
             crate::toolchain::cache_mismatch_in(&dir.path(), &resolved.compiler, "Ninja", "")
@@ -3547,7 +4518,14 @@ pub fn build(
         }
     }
     event_emitter.stage_progress("fefw_exe", 0.2, "checking build cache").ok();
-    build_with_repairs(&builds, fefw, |m| ctx.log(m))?;
+    build_with_repairs(
+        &mut active_builds,
+        BuildLayout::Configurations,
+        jobs,
+        build_view.link.is_some(),
+        fefw,
+        |m| ctx.log(m),
+    )?;
     event_emitter.stage_progress("fefw_exe", 0.8, "cleaning up linker temps").ok();
     // lld keeps its scratch files when a link is interrupted (a cancelled build, a
     // crash). They are never read again and one build folder had eight of them at
@@ -3893,17 +4871,10 @@ pub fn build(
         ));
     }
 
-    // Emit build completed event
-    let summary = BuildSummary {
-        stages_completed: 8,
-        stages_failed: 0,
-        total_warnings: 0,
-        total_errors: 0,
-        cache_hits: 0,
-        cache_misses: 0,
-        peak_memory_mb: 0,
-    };
-    event_emitter.build_completed(true, summary).ok();
+    finish_build(&root, &mut completion)?;
+    // The guard holds an emitter clone; release it before waiting for the
+    // consumer, or the channel stays open and the consumer waits for ever.
+    drop(completion);
 
     // The manager holds its own handle to the emitter. Dropping only the local one leaves the channel open, so
     // the consumer waits for an event that never comes and `join()` never returns: the build printed its last
@@ -3917,8 +4888,6 @@ pub fn build(
     }
     drop(consumer_handle);
 
-    // Nothing after the executable stage may turn a missing artifact into a successful build.
-    verify_game_exe(&root)?;
     Ok(JobResult::Engine(dir))
 }
 
@@ -5998,14 +6967,17 @@ struct LaunchWatch {
     /// Follow a `fefw.exe` that outlived the process the launcher started. Off in
     /// the unit test so a game running beside the test cannot be adopted.
     follow_game: bool,
-    /// How long the wrapper's exit waits for the game process it started.
+    /// How long the wrapper's exit waits for the game process it started. The
+    /// unit tests shorten it; Play uses the production grace period.
     follow_grace: std::time::Duration,
-    /// Test seam for the process lookup. Production leaves this `None` and the
-    /// watcher finds `fefw.exe` itself.
+    /// Test seam for the game process lookup. Production leaves this `None` and
+    /// the watcher finds `fefw.exe` itself; a test supplies a process it controls.
     find_game: Option<Box<dyn Fn() -> Option<u32> + Send>>,
 }
 
 impl LaunchWatch {
+    /// The game process a wrapper started, never an older instance. Tests replace
+    /// the lookup so both adoption branches can be driven with a real child.
     fn game_process(&self) -> Option<u32> {
         if let Some(find) = self.find_game.as_ref() {
             return find();
@@ -6097,8 +7069,8 @@ fn watch_game(child: std::process::Child, input: LaunchWatch) -> crate::crash_re
                         };
                         if let Some(pid) = adopted {
                             adopted_pid = Some(pid);
-                            // The wrapper's status describes the wrapper, not the
-                            // game that outlived it.
+                            // The wrapper's status describes the wrapper, not the game
+                            // that outlived it: the adopted process has no readable code.
                             exit_code = None;
                             current = None;
                             continue;
@@ -6827,6 +7799,71 @@ mod tests {
         assert!(err.contains("fefw.exe") && err.contains("does not exist") && err.contains("Rebuild"), "{err}");
         let exe = write_exe(dir.path(), &minimal_pe());
         assert!(verify_game_exe(dir.path()).is_ok(), "{}", exe.display());
+    }
+
+    fn test_summary(success: bool) -> BuildSummary {
+        BuildSummary {
+            stages_completed: if success { 8 } else { 4 },
+            stages_failed: if success { 0 } else { 1 },
+            total_warnings: 1,
+            total_errors: if success { 0 } else { 1 },
+            cache_hits: 0,
+            cache_misses: 0,
+            peak_memory_mb: 0,
+        }
+    }
+
+    /// The final artifact check runs before the success event. When it fails,
+    /// the completion guard still ends the stream with exactly one failure
+    /// verdict and the stages the attempt reached, not a silent return.
+    #[test]
+    fn a_failed_final_check_announces_build_failure_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
+        let emitter = Arc::new(emitter);
+        let mut completion = BuildCompletion::new(emitter.clone(), test_summary);
+        let err = finish_build(dir.path(), &mut completion).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        drop(completion);
+
+        match events.try_recv().expect("the failure event is emitted") {
+            crate::toolchain_manager::BuildEvent::BuildCompleted {
+                success, summary, ..
+            } => {
+                assert!(!success);
+                assert_eq!(summary.stages_completed, 4);
+                assert_eq!(summary.stages_failed, 1);
+                assert_eq!(summary.total_warnings, 1);
+                assert_eq!(summary.total_errors, 1);
+            }
+            _ => panic!("expected build_completed"),
+        }
+        assert!(events.try_recv().is_err(), "exactly one completion event");
+    }
+
+    #[test]
+    fn a_verified_final_executable_announces_build_success_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write_exe(dir.path(), &minimal_pe());
+        let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
+        let emitter = Arc::new(emitter);
+        let mut completion = BuildCompletion::new(emitter.clone(), test_summary);
+        finish_build(dir.path(), &mut completion).unwrap();
+        drop(completion);
+
+        match events.try_recv().expect("the success event is emitted") {
+            crate::toolchain_manager::BuildEvent::BuildCompleted {
+                success, summary, ..
+            } => {
+                assert!(success);
+                assert_eq!(summary.stages_completed, 8);
+                assert_eq!(summary.stages_failed, 0);
+                assert_eq!(summary.total_warnings, 1);
+                assert_eq!(summary.total_errors, 0);
+            }
+            _ => panic!("expected build_completed"),
+        }
+        assert!(events.try_recv().is_err(), "exactly one completion event");
     }
 
     /// An existence check accepted the file a killed build leaves behind: `File::create` makes it, the linker
@@ -7665,6 +8702,28 @@ mod tests {
     }
 
     #[test]
+    fn the_failing_target_is_the_one_before_the_error() {
+        let lines: Vec<String> = [
+            "[1/3] Building CXX object runtime/CMakeFiles/runtime.dir/main.cpp.obj",
+            "main.cpp(4): error: expected ';'",
+            "[2/3] Building CXX object runtime/CMakeFiles/runtime.dir/other.cpp.obj",
+            "[3/3] Linking CXX executable fefw.exe",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            super::failing_build_target(&lines).as_deref(),
+            Some("[1/3] Building CXX object runtime/CMakeFiles/runtime.dir/main.cpp.obj")
+        );
+        // The last line is a job that finished after the failure, not the one to blame.
+        assert_eq!(
+            super::last_build_target(&lines).as_deref(),
+            Some("[3/3] Linking CXX executable fefw.exe")
+        );
+    }
+
+    #[test]
     fn a_failed_step_is_named_by_the_script_it_ran() {
         assert_eq!(
             super::step_name(
@@ -8349,8 +9408,11 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let mut calls = 0;
         let mut said: Vec<String> = Vec::new();
         let out = super::build_with_repairs(
-            &dir,
-            || {
+            &mut dir.clone(),
+            super::BuildLayout::Configurations,
+            8,
+            false,
+            |_, _| {
                 calls += 1;
                 if calls == 1 {
                     Err("pwsh build_fefw.ps1 failed (exit code: 1): CMake Error at _deps/imgui-src/CMakeLists.txt:3".to_string())
@@ -8383,8 +9445,11 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
 
         let mut calls = 0;
         let out = super::build_with_repairs(
-            &dir,
-            || {
+            &mut dir.clone(),
+            super::BuildLayout::Configurations,
+            8,
+            false,
+            |_, _| {
                 calls += 1;
                 if calls == 1 {
                     Err("CMakeCache.txt is different than the one used previously".to_string())
@@ -8412,8 +9477,11 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let dir = std::env::temp_dir().join(format!("ew-norepair-{}", std::process::id()));
         let mut calls = 0;
         let out = super::build_with_repairs(
-            &dir,
-            || {
+            &mut dir.clone(),
+            super::BuildLayout::Configurations,
+            8,
+            false,
+            |_, _| {
                 calls += 1;
                 Err("clang-cl: error: unknown argument '-fno-exceptions'".to_string())
             },
@@ -8445,6 +9513,891 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         assert!(!super::stale_build_cache(
             "Configuring incomplete, errors occurred!"
         ));
+    }
+
+    #[test]
+    fn automatic_recovery_changes_one_thing_at_a_time() {
+        use super::{next_build_step, BuildOptions, BuildRepair, RecoveryHistory};
+
+        let mut options = BuildOptions::new(16);
+        let mut history = RecoveryHistory::default();
+
+        let path = next_build_step(
+            &options,
+            "path too long\nninja: build stopped: subcommand failed.",
+            &history,
+        )
+        .expect("a long path is retried through a short view");
+        assert!(path.options.short_path);
+        assert_eq!(path.repair, BuildRepair::ShortPath);
+        options = path.options.clone();
+        history.record(&path);
+
+        let pch = next_build_step(
+            &options,
+            "fatal error: precompiled header file is from a different version",
+            &history,
+        )
+        .expect("a PCH failure is retried without PCH");
+        assert!(!pch.options.pch);
+        assert_eq!(pch.repair, BuildRepair::DisablePch);
+        options = pch.options.clone();
+        history.record(&pch);
+
+        let fewer = next_build_step(&options, "clang-cl: fatal error: out of memory", &history)
+            .expect("an out-of-memory build is retried with fewer workers");
+        assert_eq!(fewer.options.jobs, 8);
+        assert_eq!(fewer.repair, BuildRepair::FewerJobs);
+        options = fewer.options.clone();
+        history.record(&fewer);
+
+        let one = next_build_step(&options, "error: out of memory", &history)
+            .expect("a second resource failure goes to one worker");
+        assert_eq!(one.options.jobs, 1);
+        options = one.options.clone();
+        history.record(&one);
+
+        assert!(
+            next_build_step(&options, "error: out of memory", &history).is_none(),
+            "the single-worker build is not retried again"
+        );
+        assert_eq!(history.notes.len(), 4, "{:?}", history.notes);
+    }
+
+    #[test]
+    fn a_recompile_failure_recovers_path_and_workers_but_not_pch_or_deps() {
+        use super::{next_build_step, BuildOptions, BuildRepair, BuildStage, RecoveryHistory};
+
+        let options = BuildOptions::for_recompile(16);
+        assert_eq!(options.stage, BuildStage::Recompile);
+        let history = RecoveryHistory::default();
+
+        let path = next_build_step(
+            &options,
+            "path too long\nninja: build stopped: subcommand failed.",
+            &history,
+        )
+        .expect("a recompile path failure moves to a short location");
+        assert!(path.options.short_path);
+        assert_eq!(path.repair, BuildRepair::ShortPath);
+
+        assert!(
+            next_build_step(
+                &options,
+                "fatal error: precompiled header file is from a different version",
+                &history,
+            )
+            .is_none(),
+            "the recompile stage has no PCH to turn off"
+        );
+        assert!(
+            next_build_step(&options, "CMake Error at _deps/imgui-src/CMakeLists.txt:3", &history)
+                .is_none(),
+            "the recompile stage has no _deps to refetch"
+        );
+        let oom = next_build_step(&options, "fatal error C1060: compiler is out of heap space", &history)
+            .expect("an out-of-memory recompile is retried with fewer workers");
+        assert_eq!(oom.options.jobs, 8);
+        assert_eq!(oom.repair, BuildRepair::FewerJobs);
+        let stale = next_build_step(
+            &options,
+            "CMakeCache.txt is different than the one used previously",
+            &history,
+        )
+        .expect("a stale recompile cache is cleared");
+        assert_eq!(stale.repair, BuildRepair::CleanConfig);
+    }
+
+    #[test]
+    fn a_single_build_folder_is_cleared_at_its_own_level() {
+        let dir = std::env::temp_dir().join(format!("ew-single-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("CMakeFiles")).unwrap();
+        std::fs::write(dir.join("CMakeCache.txt"), b"cache").unwrap();
+        std::fs::write(dir.join("CMakeFiles").join("object.obj"), b"object").unwrap();
+        std::fs::write(dir.join("fefw_main.lib"), b"library").unwrap();
+
+        let mut active = dir.clone();
+        let mut calls = 0;
+        let out = super::build_with_repairs(
+            &mut active,
+            super::BuildLayout::SingleBuild,
+            8,
+            false,
+            |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    Err("CMakeCache.txt is different than the one used previously".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        );
+        assert!(out.is_ok(), "the retry succeeds: {out:?}");
+        assert_eq!(calls, 2);
+        assert!(!dir.join("CMakeCache.txt").exists());
+        assert!(!dir.join("CMakeFiles").exists());
+        // Only the generated configuration goes; the build folder and the
+        // library it already produced stay until the retry replaces them.
+        assert!(dir.join("fefw_main.lib").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_external_recompile_copies_its_six_libraries() {
+        let root = std::env::temp_dir().join(format!("ew-recompile-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("external").join("recompile");
+        let to = root.join("normal").join("fefw");
+        std::fs::create_dir_all(&from).unwrap();
+        for module in super::RECOMPILE_MODULES {
+            std::fs::write(from.join(format!("fefw_{module}.lib")), module.as_bytes()).unwrap();
+        }
+
+        super::copy_recompile_libs(&from, &to).expect("the six libraries are copied back");
+        for module in super::RECOMPILE_MODULES {
+            assert_eq!(
+                std::fs::read(to.join(format!("fefw_{module}.lib"))).unwrap(),
+                module.as_bytes()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_recovery_loop_drives_a_fake_build_script_through_path_pch_and_worker_repairs() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!("ew-fake-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let normal = root.join("work").join("build").join("fefw");
+        let short = root.join("short").join("fefw");
+        let nopch = short.join("release-nopch");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::write(normal.join("keep.txt"), b"normal").unwrap();
+        let script = root.join("fake_build.cmd");
+        std::fs::write(
+            &script,
+            r#"@echo off
+setlocal
+set "ATTEMPT=%~1"
+echo attempt %ATTEMPT% >>"%~dp0runs.txt"
+if "%ATTEMPT%"=="1" goto path
+if "%ATTEMPT%"=="2" goto pch
+if "%ATTEMPT%"=="3" goto oom
+if "%ATTEMPT%"=="4" goto oom
+goto success
+:path
+echo [1/2] Building CXX object runtime\CMakeFiles\nxrt_gfx.dir\cmake_pch.cxx.obj
+echo path too long
+exit /b 1
+:pch
+echo [1/2] Building CXX object runtime\CMakeFiles\nxrt_gfx.dir\cmake_pch.cxx.obj
+echo fatal error: precompiled header file is from a different version 1>&2
+exit /b 1
+:oom
+echo clang-cl: fatal error: out of memory 1>&2
+exit /b 1
+:success
+echo built > "%~dp0success.txt"
+exit /b 0
+"#
+                .replace('\n', "\r\n"),
+        )
+        .unwrap();
+
+        let mut active = normal.clone();
+        let mut attempts = 0;
+        let mut picked_short = false;
+        let mut picked_nopch = false;
+        let out = super::build_with_repairs(
+            &mut active,
+            super::BuildLayout::Configurations,
+            8,
+            false,
+            |options, chosen| {
+                attempts += 1;
+                if options.short_path && !picked_short {
+                    std::fs::create_dir_all(&short).unwrap();
+                    super::clear_config_files(&short);
+                    *chosen = short.clone();
+                    picked_short = true;
+                }
+                if !options.pch && !picked_nopch {
+                    std::fs::create_dir_all(&nopch).unwrap();
+                    *chosen = nopch.clone();
+                    picked_nopch = true;
+                }
+                let chosen_path = chosen.clone();
+                std::fs::write(chosen_path.join("CMakeCache.txt"), b"fake cache").unwrap();
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("calls.txt"))
+                    .and_then(|mut file| {
+                        use std::io::Write;
+                        writeln!(
+                            file,
+                            "{}|{}|{}|{}",
+                            attempts,
+                            chosen_path.display(),
+                            options.jobs,
+                            options.pch
+                        )
+                    })
+                    .unwrap();
+                let output = Command::new("cmd")
+                    .current_dir(&root)
+                    .arg("/C")
+                    .arg(&script)
+                    .arg(attempts.to_string())
+                    .output()
+                    .expect("run the fake build script");
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("results.txt"))
+                    .and_then(|mut file| {
+                        use std::io::Write;
+                        writeln!(
+                            file,
+                            "{}|{}|{}",
+                            attempts,
+                            output.status.success(),
+                            text.replace(['\r', '\n'], " ")
+                        )
+                    })
+                    .unwrap();
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(text)
+                }
+            },
+            |_| {},
+        );
+        assert!(out.is_ok(), "the fake build eventually succeeds: {out:?}");
+        assert_eq!(attempts, 5, "path, PCH, two worker reductions, success");
+        assert!(picked_short, "the path failure moved the build to a short folder");
+        assert!(picked_nopch, "the PCH failure moved to the no-PCH folder");
+
+        let runs = std::fs::read_to_string(root.join("runs.txt")).unwrap();
+        assert_eq!(
+            runs.lines().map(str::trim).collect::<Vec<_>>(),
+            ["attempt 1", "attempt 2", "attempt 3", "attempt 4", "attempt 5"]
+        );
+        let results = std::fs::read_to_string(root.join("results.txt")).unwrap();
+        let results: Vec<Vec<&str>> =
+            results.lines().map(|line| line.splitn(3, '|').collect()).collect();
+        assert_eq!(results.len(), 5, "{results:?}");
+        assert_eq!(results[0][1], "false");
+        assert!(results[0][2].contains("path too long"), "{}", results[0][2]);
+        assert_eq!(results[1][1], "false");
+        assert!(results[1][2].contains("cmake_pch"), "{}", results[1][2]);
+        assert_eq!(results[2][1], "false");
+        assert!(results[2][2].contains("out of memory"), "{}", results[2][2]);
+        assert_eq!(results[3][1], "false");
+        assert!(results[3][2].contains("out of memory"), "{}", results[3][2]);
+        assert_eq!(results[4][1], "true");
+        let calls = std::fs::read_to_string(root.join("calls.txt")).unwrap();
+        let calls: Vec<Vec<&str>> = calls.lines().map(|line| line.split('|').collect()).collect();
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls[0][1], normal.display().to_string(), "first run is the normal folder");
+        assert_eq!(calls[0][2], "8");
+        assert_eq!(calls[0][3], "true");
+        assert_eq!(calls[1][1], short.display().to_string(), "second run uses the short folder");
+        assert_eq!(calls[1][2], "8");
+        assert_eq!(calls[1][3], "true");
+        assert_eq!(calls[2][1], nopch.display().to_string(), "third run uses the no-PCH folder");
+        assert_eq!(calls[2][3], "false");
+        assert_eq!(calls[3][1], nopch.display().to_string());
+        assert_eq!(calls[3][2], "4", "the first OOM halves the workers");
+        assert_eq!(calls[3][3], "false");
+        assert_eq!(calls[4][1], nopch.display().to_string());
+        assert_eq!(calls[4][2], "1", "the second OOM goes to one worker");
+        assert_eq!(calls[4][3], "false");
+        assert!(root.join("success.txt").is_file());
+        assert_eq!(std::fs::read_to_string(normal.join("keep.txt")).unwrap(), "normal");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_plain_compiler_error_or_an_empty_log_is_not_retried() {
+        use super::{next_build_step, BuildOptions, RecoveryHistory};
+
+        let options = BuildOptions::new(16);
+        let history = RecoveryHistory::default();
+        assert!(next_build_step(
+            &options,
+            "clang-cl: error: no member named 'x' in 'Y'",
+            &history
+        )
+        .is_none());
+        assert!(next_build_step(&options, "", &history).is_none());
+        assert!(next_build_step(
+            &options,
+            "`cmd` failed (exit code: 1) and printed nothing at all",
+            &history
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_recovery_loop_does_not_repeat_the_same_repair() {
+        let dir = std::env::temp_dir().join(format!("ew-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seen = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let out = super::build_with_repairs(
+            &mut dir.clone(),
+            super::BuildLayout::Configurations,
+            8,
+            false,
+            |options, _| {
+                seen.push((options.jobs, options.pch, options.short_path));
+                Err("fatal error: precompiled header file is from a different version".to_string())
+            },
+            |m| notes.push(m.to_string()),
+        );
+        assert!(out.is_err());
+        assert_eq!(
+            seen,
+            vec![(8, true, false), (8, false, false)],
+            "one PCH fallback, then stop"
+        );
+        assert!(
+            notes.iter().any(|m| m.contains("precompiled headers off")),
+            "{notes:?}"
+        );
+        assert!(
+            out.unwrap_err().contains("tried these automatic repairs"),
+            "the user is told what was attempted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resource_failures_step_down_to_one_worker_and_stop() {
+        let dir = std::env::temp_dir().join(format!("ew-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut jobs = Vec::new();
+        let out = super::build_with_repairs(
+            &mut dir.clone(),
+            super::BuildLayout::Configurations,
+            16,
+            false,
+            |options, _| {
+                jobs.push(options.jobs);
+                Err("fatal error C1060: compiler is out of heap space".to_string())
+            },
+            |_| {},
+        );
+        assert!(out.is_err());
+        assert_eq!(jobs, vec![16, 8, 1], "halve once, then one worker");
+        let said = out.unwrap_err();
+        assert!(said.contains("8 workers instead of 16"), "{said}");
+        assert!(said.contains("1 worker instead of 8"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_build_already_using_a_short_view_is_not_shortened_again() {
+        let dir = std::env::temp_dir().join(format!("ew-already-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut calls = 0;
+        let out = super::build_with_repairs(
+            &mut dir.clone(),
+            super::BuildLayout::Configurations,
+            8,
+            true,
+            |_, _| {
+                calls += 1;
+                Err("path too long\nninja: build stopped: subcommand failed.".to_string())
+            },
+            |_| {},
+        );
+        assert!(out.is_err());
+        assert_eq!(calls, 1, "the same short view is not tried a second time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_pch_fallback_uses_a_separate_build_folder() {
+        use super::{fefw_build_args, BuildOptions};
+
+        let root = std::path::Path::new(r"C:\EmblemWeave\engine\fefw-recomp");
+        let normal = fefw_build_args(&BuildOptions::new(8), root, None);
+        assert!(
+            !normal.iter().any(|a| a == "-BuildDir" || a.contains("NXRT_PCH")),
+            "a normal build leaves the script's configuration alone: {normal:?}"
+        );
+
+        let mut off = BuildOptions::new(8);
+        off.pch = false;
+        let args = fefw_build_args(&off, root, None);
+        let build_dir = args
+            .iter()
+            .position(|a| a == "-BuildDir")
+            .expect("the fallback gets its own build folder");
+        assert!(
+            args[build_dir + 1].ends_with("release-nopch"),
+            "{}",
+            args[build_dir + 1]
+        );
+        let cmake = args
+            .iter()
+            .position(|a| a == "-CMakeArgs")
+            .expect("the fallback turns PCH off explicitly");
+        assert_eq!(args[cmake + 1], "-DNXRT_PCH=OFF");
+    }
+
+    #[test]
+    fn the_short_external_folder_is_per_checkout_and_marked() {
+        let root = std::env::temp_dir().join(format!("ew-ext-root-{}", std::process::id()));
+        let other = std::env::temp_dir().join(format!("ew-ext-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let first = super::external_build_root(&root).expect("a short external folder");
+        let again = super::external_build_root(&root).expect("the same folder is reused");
+        assert_eq!(first, again);
+        assert!(
+            super::path_units(&first) < 180,
+            "the fallback stays short: {}",
+            first.display()
+        );
+        let want = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        assert_eq!(
+            std::fs::read_to_string(first.join(".source")).unwrap().trim(),
+            want.to_string_lossy()
+        );
+
+        let other_dir = super::external_build_root(&other).expect("another checkout gets its own folder");
+        assert_ne!(first, other_dir, "two checkouts must not share object files");
+
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&other_dir);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn external_builds_are_listed_only_when_they_carry_the_source_marker() {
+        assert!(super::external_build_name("external-0123456789abcdef"));
+        assert!(super::external_build_name("external-0123456789abcdef-3"));
+        assert!(!super::external_build_name("external-0123456789abcdef-0"));
+        assert!(!super::external_build_name("external-0123456789abcdef-4"));
+        assert!(!super::external_build_name("external-0123456789abcde"));
+        assert!(!super::external_build_name("external-0123456789abcdeg"));
+        assert!(!super::external_build_name("build-0123456789abcdef"));
+
+        let base = std::env::temp_dir().join(format!("ew-ext-list-{}", std::process::id()));
+        let source = std::env::temp_dir().join(format!("ew-ext-checkout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let marked = base.join("external-0123456789abcdef");
+        let marked_attempt = base.join("external-0123456789abcdef-1");
+        let unmarked = base.join("external-0123456789abcdef-2");
+        let wrong_name = base.join("build-0123456789abcdef");
+        for dir in [&marked, &marked_attempt, &unmarked, &wrong_name] {
+            std::fs::create_dir_all(dir.join("release")).unwrap();
+            std::fs::write(dir.join("release").join("object.obj"), b"four").unwrap();
+        }
+        std::fs::write(marked.join(".source"), source.display().to_string()).unwrap();
+        std::fs::write(
+            marked_attempt.join(".source"),
+            source.display().to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            wrong_name.join(".source"),
+            source.display().to_string(),
+        )
+        .unwrap();
+
+        let builds = super::list_external_builds_in(&base).unwrap();
+        assert_eq!(builds.len(), 2, "markerless and wrongly named folders are skipped");
+        assert_eq!(builds[0].path, marked);
+        assert_eq!(builds[1].path, marked_attempt);
+        for build in &builds {
+            assert_eq!(build.source, source);
+            assert!(build.bytes >= 4, "the nested object is measured");
+        }
+        assert!(super::list_external_builds_in(&base.join("missing")).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn external_build_removal_refuses_unmarked_and_outside_folders() {
+        let base = std::env::temp_dir().join(format!("ew-ext-remove-{}", std::process::id()));
+        let source = std::env::temp_dir().join(format!("ew-ext-remove-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let marked = base.join("external-0123456789abcdef");
+        let unmarked = base.join("external-0123456789abcdef-1");
+        let outside_root = base
+            .parent()
+            .unwrap()
+            .join(format!("ew-ext-outside-{}", std::process::id()));
+        let outside = outside_root.join("external-fedcba9876543210");
+        let _ = std::fs::remove_dir_all(&outside_root);
+        for dir in [&marked, &unmarked, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("file.obj"), b"build").unwrap();
+        }
+        std::fs::write(marked.join(".source"), source.display().to_string()).unwrap();
+        std::fs::write(outside.join(".source"), source.display().to_string()).unwrap();
+
+        super::remove_external_build_in(&base, &marked).expect("the marked direct child is removed");
+        assert!(!marked.exists());
+        assert!(super::remove_external_build_in(&base, &unmarked).is_err());
+        assert!(unmarked.exists(), "a folder without the marker is left alone");
+        assert!(super::remove_external_build_in(&base, &outside).is_err());
+        assert!(outside.exists(), "a folder outside the base is left alone");
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside_root);
+    }
+
+    #[test]
+    fn a_refused_junction_uses_the_external_folder() {
+        let file = std::env::temp_dir().join(format!("ew-junction-file-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, b"not a directory").unwrap();
+
+        let (root, why) = super::short_root_for(&file).expect("the external fallback is used");
+        let dir = match root {
+            super::ShortRoot::External(dir) => dir,
+            super::ShortRoot::Junction(_) => panic!("a file cannot be the source of a junction"),
+        };
+        assert!(dir.is_dir());
+        assert!(why.is_some(), "the junction error is kept for the log");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn the_external_fallback_gets_its_own_build_dir() {
+        use super::{fefw_build_args, BuildOptions};
+
+        let root = std::path::Path::new(r"C:\EmblemWeave\engine\fefw-recomp");
+        let external = std::path::Path::new(
+            r"C:\Users\me\AppData\Local\EmblemWeaveBuild\external-0123456789abcdef\release",
+        );
+        let args = fefw_build_args(&BuildOptions::new(8), root, Some(external));
+        let at = args
+            .iter()
+            .position(|a| a == "-BuildDir")
+            .expect("the external fallback gets an explicit build folder");
+        assert_eq!(args[at + 1], external.display().to_string());
+        assert!(
+            !args.iter().any(|a| a == "-CMakeArgs"),
+            "PCH stays on in the external normal build: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("game-build\\fefw\\build")),
+            "the normal release folder is not the build dir: {args:?}"
+        );
+
+        let mut off = BuildOptions::new(8);
+        off.pch = false;
+        let external_off = std::path::Path::new(
+            r"C:\Users\me\AppData\Local\EmblemWeaveBuild\external-0123456789abcdef\release-nopch",
+        );
+        let args = fefw_build_args(&off, root, Some(external_off));
+        let at = args
+            .iter()
+            .position(|a| a == "-BuildDir")
+            .expect("the external PCH fallback gets an explicit build folder");
+        assert_eq!(args[at + 1], external_off.display().to_string());
+        let cmake = args
+            .iter()
+            .position(|a| a == "-CMakeArgs")
+            .expect("the external PCH fallback turns PCH off explicitly");
+        assert_eq!(args[cmake + 1], "-DNXRT_PCH=OFF");
+    }
+
+    #[test]
+    fn a_refused_junction_builds_fefw_externally_and_copies_only_the_exe() {
+        use super::{fefw_stage_attempt, BuildOptions, ShortRoot};
+
+        let root = std::env::temp_dir().join(format!("ew-ext-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let builds = root.join("game-build").join("fefw").join("build");
+        let normal = builds.join("release");
+        let external = root.join("external");
+        let external_release = external.join("release");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::write(normal.join("fefw.exe"), b"old normal exe").unwrap();
+        std::fs::write(normal.join("CMakeCache.txt"), b"normal cache").unwrap();
+        std::fs::write(normal.join("cmake_pch.cxx.obj"), b"normal pch").unwrap();
+
+        let mut short_root: Option<ShortRoot> = None;
+        let mut active = builds.clone();
+        let mut options = BuildOptions::new(8);
+        options.short_path = true;
+        let mut built_in: Option<PathBuf> = None;
+        let mut messages = Vec::new();
+        let result = fefw_stage_attempt(
+            &root,
+            &builds,
+            &root,
+            &mut short_root,
+            &mut active,
+            &options,
+            |_| {
+                Ok((
+                    ShortRoot::External(external.clone()),
+                    Some("forced junction refusal".into()),
+                ))
+            },
+            |fefw_root, external_dir, options| {
+                assert_eq!(fefw_root, root.as_path(), "the source is still the checkout");
+                let dir = external_dir.expect("the external build folder is chosen");
+                assert_eq!(dir, external_release.as_path());
+                assert!(options.pch, "the normal PCH build was requested");
+                built_in = Some(dir.to_path_buf());
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(dir.join("fefw.exe"), b"external exe").unwrap();
+                std::fs::write(dir.join("object.obj"), b"external object").unwrap();
+                std::fs::write(dir.join("CMakeCache.txt"), b"external cache").unwrap();
+                std::fs::write(dir.join("cmake_pch.cxx.obj"), b"external pch").unwrap();
+                Ok(())
+            },
+            |line| messages.push(line.to_string()),
+        );
+
+        assert!(result.is_ok(), "the external stage succeeds: {result:?}");
+        assert_eq!(built_in.as_deref(), Some(external_release.as_path()));
+        assert_eq!(active, external);
+        assert!(matches!(&short_root, Some(ShortRoot::External(path)) if path == &external));
+        assert!(messages.iter().any(|m| m.contains("short junction could not be made: forced junction refusal")));
+        assert!(messages.iter().any(|m| m.contains("short external build succeeded")));
+
+        assert_eq!(std::fs::read(normal.join("fefw.exe")).unwrap(), b"external exe");
+        assert_eq!(std::fs::read(normal.join("CMakeCache.txt")).unwrap(), b"normal cache");
+        assert_eq!(std::fs::read(normal.join("cmake_pch.cxx.obj")).unwrap(), b"normal pch");
+        assert!(!normal.join("object.obj").exists(), "only the executable is copied back");
+        let mut names: Vec<String> = std::fs::read_dir(&normal)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["CMakeCache.txt", "cmake_pch.cxx.obj", "fefw.exe"]);
+        assert!(external_release.join("object.obj").exists(), "the external build is left in place");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn later_repairs_stay_in_the_external_folder() {
+        let normal = std::env::temp_dir().join(format!("ew-ext-normal-{}", std::process::id()));
+        let external = std::env::temp_dir().join(format!("ew-ext-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&normal);
+        let _ = std::fs::remove_dir_all(&external);
+        let normal_deps = normal.join("release").join("_deps").join("imgui-src");
+        let external_deps = external.join("release").join("_deps").join("imgui-src");
+        std::fs::create_dir_all(&normal_deps).unwrap();
+        std::fs::create_dir_all(&external_deps).unwrap();
+        std::fs::write(normal_deps.join("CMakeLists.txt"), b"normal").unwrap();
+        std::fs::write(external_deps.join("CMakeLists.txt"), b"external").unwrap();
+        let normal_cache = normal.join("release").join("CMakeCache.txt");
+        std::fs::write(&normal_cache, b"normal cache").unwrap();
+
+        let mut active = normal.clone();
+        let mut calls = 0;
+        let out = super::build_with_repairs(
+            &mut active,
+            super::BuildLayout::Configurations,
+            8,
+            false,
+            |options, chosen| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert!(!options.short_path);
+                        // The stage chooses this folder when the junction is refused.
+                        *chosen = external.clone();
+                        Err("path too long\nninja: build stopped: subcommand failed.".to_string())
+                    }
+                    2 => {
+                        assert!(options.short_path);
+                        assert_eq!(chosen.as_path(), external.as_path());
+                        Err("CMake Error at _deps/imgui-src/CMakeLists.txt:3".to_string())
+                    }
+                    _ => Ok(()),
+                }
+            },
+            |_| {},
+        );
+        assert!(out.is_ok(), "the retry succeeds: {out:?}");
+        assert_eq!(calls, 3);
+        assert!(normal_deps.exists(), "the normal release folder was not touched");
+        assert!(
+            normal_cache.exists(),
+            "the normal CMake cache was not touched"
+        );
+        assert!(
+            !external_deps.exists(),
+            "the external fallback's half-written dependency was cleared"
+        );
+        let _ = std::fs::remove_dir_all(&normal);
+        let _ = std::fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn a_fallback_executable_is_copied_to_the_normal_build_folder() {
+        let root = std::env::temp_dir().join(format!("ew-ext-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("external").join("release").join("fefw.exe");
+        let to = root.join("normal").join("release").join("fefw.exe");
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&from, b"built").unwrap();
+
+        super::copy_built_exe(&from, &to).expect("the executable is copied back");
+        assert_eq!(std::fs::read(&to).unwrap(), b"built");
+        assert!(from.exists(), "the fallback build is left in place");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_or_missing_ninja_state_is_reconfigured() {
+        use super::{next_build_step, BuildOptions, BuildRepair, RecoveryHistory};
+
+        for text in [
+            "ninja: error: loading 'build.ninja': The system cannot find the file specified",
+            "ninja: error: rebuilding 'build.ninja': subcommand failed",
+            "CMake Error: Could not load cache",
+            "The current CMakeCache.txt directory is different than the directory where it was created",
+            "ninja: error: manifest 'build.ninja' still dirty after 100 tries",
+        ] {
+            assert!(super::stale_build_cache(text), "{text}");
+            let step = next_build_step(
+                &BuildOptions::new(8),
+                text,
+                &RecoveryHistory::default(),
+            )
+            .expect(text);
+            assert_eq!(step.repair, BuildRepair::CleanConfig, "{text}");
+        }
+    }
+
+    #[test]
+    fn recovery_output_keeps_the_first_failure_and_the_log_location() {
+        let dir = std::env::temp_dir().join(format!("ew-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut calls = 0;
+        let said = super::build_with_repairs(
+            &mut dir.clone(),
+            super::BuildLayout::Configurations,
+            4,
+            false,
+            |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    Err("CMakeCache.txt is different than the one used previously".to_string())
+                } else {
+                    Err("clang-cl: error: unknown argument '-fno-exceptions'".to_string())
+                }
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(said.contains("CMakeCache.txt is different"), "{said}");
+        assert!(said.contains("unknown argument"), "{said}");
+        assert!(said.contains("tried these automatic repairs"), "{said}");
+        assert!(said.contains("The full build log is in"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pch_and_resource_failures_are_recognised_only_from_evidence() {
+        assert!(super::pch_failure(
+            "[15/489] Building CXX object runtime\\CMakeFiles\\nxrt_gfx.dir\\cmake_pch.cxx.obj"
+        ));
+        assert!(super::pch_failure("fatal error C1853: pch file is from a previous version"));
+        assert!(!super::pch_failure("clang-cl: error: no member named 'x'"));
+
+        assert!(super::out_of_memory("LINK : fatal error LNK1102: out of memory"));
+        assert!(super::out_of_memory("fatal error C1060: compiler is out of heap space"));
+        assert!(!super::out_of_memory("clang-cl: error: unknown argument '-x'"));
+        assert!(super::compiler_crashed("clang frontend command failed with exit code 70"));
+        assert!(super::parallel_instability("Stack dump:"));
+        assert!(!super::parallel_instability("error: use of undeclared identifier 'x'"));
+
+        let pch = super::verify_log_text("fatal error C1853: pch file is from a previous version\n");
+        assert!(pch.contains("without precompiled headers"), "{pch}");
+        let memory = super::verify_log_text("fatal error C1060: compiler is out of heap space\n");
+        assert!(memory.contains("fewer parallel jobs"), "{memory}");
+
+        // A finished build mentions the PCH target but must not be reported as a
+        // PCH failure just because the word appears in it.
+        let finished = super::verify_log_text(
+            "[15/489] Building CXX object runtime\\CMakeFiles\\nxrt_gfx.dir\\cmake_pch.cxx.obj\n[489/489] Linking CXX executable fefw.exe\n",
+        );
+        assert!(finished.contains("no automatic repair"), "{finished}");
+        assert!(!finished.contains("without precompiled headers"), "{finished}");
+    }
+
+    #[test]
+    fn a_missing_log_is_not_given_a_fabricated_reason() {
+        let report = super::verify_log_text("");
+        assert!(report.contains("no error line in this log"), "{report}");
+        assert!(!report.contains("repair:"), "{report}");
+        let text = super::recovery_failure_text(
+            None,
+            "the step printed nothing at all",
+            &super::RecoveryHistory::default(),
+            None,
+        );
+        assert_eq!(text, "the step printed nothing at all");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_forced_short_view_uses_a_junction_and_cleans_it_up() {
+        let dir = std::env::temp_dir().join(format!("ew-forced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker.txt"), "kept").unwrap();
+        let view = super::build_dir_forced(&dir).expect("a forced short view");
+        assert_ne!(view.path, dir);
+        assert_eq!(
+            std::fs::read_to_string(view.path.join("marker.txt")).unwrap(),
+            "kept"
+        );
+        let link = view.link.clone().expect("a forced view uses a junction");
+        drop(view);
+        assert!(!link.exists(), "the junction is removed");
+        assert!(dir.join("marker.txt").is_file(), "the checkout is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A directory junction cannot name a file, so this is a real creation
+        // failure with a readable explanation, not a panic or a silent fallback.
+        let file = std::env::temp_dir().join(format!("ew-forced-file-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let err = super::build_dir_forced(&file).unwrap_err();
+        assert!(err.contains("could not be made"), "{err}");
+        assert!(err.contains("C:\\EmblemWeave"), "{err}");
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -9157,6 +11110,9 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         image[0] = b'X';
         let exe = write_exe(dir.path(), &image);
         let problem = launch_problem(&exe).expect("a damaged image is refused");
+        // The recovery depends on the host: Windows can link the image again, while a Linux
+        // install carries a prebuilt one and must replace it. Both messages must name it.
+        let recovery = if cfg!(target_os = "linux") { "rebuild" } else { "Build the game" };
         assert!(
             problem.contains("cannot start"),
             "{problem}"
@@ -9249,6 +11205,131 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("exited with code 7"), "{text}");
         assert_eq!(crate::crash_report::reports_in(&dir.path().join("reports")).len(), 1);
+    }
+
+    /// A wrapper can exit 0 before the process list shows the game it started.
+    /// Keeping that 0 classifies the wrapper as a normal exit and hides the
+    /// game's only crash evidence: an error line in fefw.log. The watcher must
+    /// poll for the game, discard the wrapper's code once it adopts it, and
+    /// report that log error.
+    #[cfg(windows)]
+    #[test]
+    fn the_watcher_adopts_a_zero_exit_wrapper_and_reports_the_games_log_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = std::process::Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .unwrap();
+        // A real process for the watcher to follow once the lookup finds it. It is
+        // named cmd, not fefw.exe, because the lookup below is the test seam.
+        let mut game = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let game_pid = game.id();
+        let mut input = watched_child(dir.path());
+        input.follow_game = true;
+        input.follow_grace = std::time::Duration::from_secs(2);
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finder_probes = probes.clone();
+        input.find_game = Some(Box::new(move || {
+            let probe = finder_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The first lookup misses, as it can while the process list catches up.
+            (probe > 0).then_some(game_pid)
+        }));
+        // The error is appended after the launch offset, and there is no crash
+        // artifact: the log line is the only evidence that this run failed.
+        input.from = std::fs::metadata(&input.log).unwrap().len();
+        let mut log = std::fs::read_to_string(&input.log).unwrap();
+        log.push_str("[  1.500] E fefw: runtime error: the game stopped after launch\n");
+        std::fs::write(&input.log, log).unwrap();
+
+        let result = watch_game(wrapper, input);
+        let _ = game.wait();
+
+        assert!(
+            probes.load(std::sync::atomic::Ordering::SeqCst) > 1,
+            "the watcher kept looking for the game during the grace period"
+        );
+        assert_eq!(
+            result.verdict.outcome,
+            crate::crash_report::Outcome::Unexpected
+        );
+        assert!(
+            result
+                .verdict
+                .reason
+                .contains("log has an error in the final lines"),
+            "{}",
+            result.verdict.reason
+        );
+        assert!(
+            !result.verdict.reason.contains("exited normally"),
+            "the wrapper's zero exit must not hide the log error: {}",
+            result.verdict.reason
+        );
+        let path = result
+            .written
+            .expect("the watcher wrote a report")
+            .expect("the report path exists");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("launcher followed a re-launched game process: yes"),
+            "{text}"
+        );
+        assert!(text.contains("exit code: (not available)"), "{text}");
+        assert!(
+            text.contains("runtime error: the game stopped after launch"),
+            "the only crash evidence must be in the report: {text}"
+        );
+        assert!(
+            !text.contains("the game exited normally with code 0"),
+            "{text}"
+        );
+    }
+
+    /// Without a game to adopt, the wrapper is the whole run: after the grace
+    /// period its own exit status is still what the report describes.
+    #[cfg(windows)]
+    #[test]
+    fn the_watcher_keeps_the_wrapper_exit_when_no_game_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "7"])
+            .spawn()
+            .unwrap();
+        let mut input = watched_child(dir.path());
+        input.follow_game = true;
+        input.follow_grace = std::time::Duration::from_millis(100);
+        input.find_game = Some(Box::new(|| None));
+
+        let result = watch_game(child, input);
+
+        assert_eq!(
+            result.verdict.outcome,
+            crate::crash_report::Outcome::Unexpected
+        );
+        assert!(
+            result.verdict.reason.contains("exited with code 7"),
+            "{}",
+            result.verdict.reason
+        );
+        let path = result
+            .written
+            .expect("the watcher wrote a report")
+            .expect("the report path exists");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("exited with code 7"), "{text}");
+        assert!(
+            text.contains("launcher followed a re-launched game process: no"),
+            "{text}"
+        );
+        assert_eq!(
+            crate::crash_report::reports_in(&dir.path().join("reports")).len(),
+            1
+        );
     }
 
     #[test]

@@ -187,7 +187,7 @@ pub fn apply_reshade_theme() -> Result<String, String> {
 
 /// The runtime's one-second controller snapshot. Missing means the game is not
 /// running (or has not presented a frame since this build); stale means the same.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct RuntimeStatus {
     pub updated_unix_ms: u64,
     pub frames: u64,
@@ -205,6 +205,9 @@ pub struct RuntimeStatus {
     pub gpu_ms: f64,
     pub upload_ms: f64,
     pub replay_ms: f64,
+    /// The last presented frame times, oldest first. Older runtimes did not write it.
+    #[serde(default)]
+    pub frame_history_ms: Vec<f32>,
     pub vram_percent: i32,
     pub shader_backlog: i32,
     pub target_fps: u32,
@@ -267,6 +270,19 @@ mod tests {
         assert_eq!(d.get("perf.mode").map(String::as_str), Some("aggressive"));
         assert_eq!(d.get("perf.scene_override").map(String::as_str), Some("crowded"));
         assert_eq!(d.get("gfx.residency").map(String::as_str), Some("off"));
+    }
+
+    #[test]
+    fn frame_history_is_read_and_older_snapshots_still_load() {
+        let status = RuntimeStatus { frame_history_ms: vec![16.7, 33.4, 16.7], ..RuntimeStatus::default() };
+        let text = serde_json::to_string(&status).unwrap();
+        let read: RuntimeStatus = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.frame_history_ms, vec![16.7, 33.4, 16.7]);
+
+        let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+        old.as_object_mut().unwrap().remove("frame_history_ms");
+        let read: RuntimeStatus = serde_json::from_value(old).unwrap();
+        assert!(read.frame_history_ms.is_empty());
     }
 
     #[test]

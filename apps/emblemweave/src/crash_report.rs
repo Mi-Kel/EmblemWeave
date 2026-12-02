@@ -1201,7 +1201,8 @@ fn secret_assignment() -> Option<&'static regex::Regex> {
 fn windows_user_path() -> Option<&'static regex::Regex> {
     static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
     // Logs write Windows paths with either separator, and sometimes mix them.
-    RE.get_or_init(|| regex::Regex::new(r"(?i)([A-Z]:[\\/]Users[\\/])[^\\/\s]+").ok()).as_ref()
+    RE.get_or_init(|| regex::Regex::new(r"(?i)([A-Z]:[\\/]Users[\\/])[^\\/\s]+").ok())
+        .as_ref()
 }
 
 fn unix_user_path() -> Option<&'static regex::Regex> {
@@ -1784,7 +1785,10 @@ mod tests {
 
     #[test]
     fn a_stale_child_is_replaced_by_the_game_it_started() {
-        assert_eq!(follow_after_exit(100, Duration::ZERO, || Some(200)), Some(200));
+        assert_eq!(
+            follow_after_exit(100, Duration::ZERO, || Some(200)),
+            Some(200)
+        );
         assert_eq!(follow_after_exit(200, Duration::ZERO, || Some(200)), None);
         assert_eq!(follow_after_exit(100, Duration::ZERO, || None), None);
     }

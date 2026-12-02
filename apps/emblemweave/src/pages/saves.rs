@@ -3327,37 +3327,38 @@ fn editor(
                         if let Some(pl) = ed.player {
                             staged.set_player(&pl);
                         }
-                        for u in &ed.units {
-                            staged.write_unit(u);
-                        }
-                        match staged.save() {
-                            Ok(()) => {
-                                ed.slot = staged;
-                                ed.original = (
-                                    ed.player,
-                                    ed.units.clone(),
-                                    ed.name.clone(),
-                                    ed.convoy.clone(),
-                                    ed.convoy_qty.clone(),
-                                    ed.flags.clone(),
-                                    ed.support.clone(),
-                                );
-                                ed.restore_confirm = false;
-                                saved = true;
-                                (
-                                    format!(
-                                        "Saved {}; the original is kept as {}.orig",
-                                        ed.slot.path.display(),
-                                        ed.slot
-                                            .path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy()
-                                    ),
-                                    Tone::Ok,
-                                )
-                            }
-                            Err(e) => (format!("Could not save: {e}"), Tone::Bad),
+                        let written = ed.units.iter().try_for_each(|u| staged.write_unit(u).map(|_| ()));
+                        match written {
+                            Err(e) => (format!("Could not write a unit: {e}"), Tone::Bad),
+                            Ok(()) => match staged.save() {
+                                Ok(()) => {
+                                    ed.slot = staged;
+                                    ed.original = (
+                                        ed.player,
+                                        ed.units.clone(),
+                                        ed.name.clone(),
+                                        ed.convoy.clone(),
+                                        ed.convoy_qty.clone(),
+                                        ed.flags.clone(),
+                                        ed.support.clone(),
+                                    );
+                                    ed.restore_confirm = false;
+                                    saved = true;
+                                    (
+                                        format!(
+                                            "Saved {}; the original is kept as {}.orig",
+                                            ed.slot.path.display(),
+                                            ed.slot
+                                                .path
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                        ),
+                                        Tone::Ok,
+                                    )
+                                }
+                                Err(e) => (format!("Could not save: {e}"), Tone::Bad),
+                            },
                         }
                     }
                 });

@@ -82,6 +82,9 @@ extern "C" __declspec(noinline) void crash_test_fake_guest_fn(::Ctx* c) {
     if (g_fake_mode == 1) {
         volatile uint64_t v = *g_null_ptr;
         c->x[5] = v;
+    } else if (g_fake_mode == 2) {
+        // The address from Issue #143: a null base with a 0x1a8 struct-field offset.
+        *reinterpret_cast<volatile uint64_t*>(static_cast<uintptr_t>(0x1a8)) = c->x[0];
     } else {
         *g_null_ptr = c->x[0];
     }
@@ -141,6 +144,8 @@ NXTEST(write_fault_report_fields) {
     CHECK(has(rep, "host page:"));
     CHECK(has(rep, "write-watch owner=none"));
     CHECK(has(rep, "guest VM:"));
+    CHECK_MSG(has(rep, "guest access: near-null address 0x0"), "null write not called out as near-null");
+    CHECK_MSG(has(rep, "not heap corruption"), "null write not distinguished from heap corruption");
     CHECK_MSG(has(rep, "last guest function entered: f_7100001000"), "guest function not resolved");
     CHECK_MSG(has(rep, "x0 "), "x0 register line missing");
     CHECK_MSG(has(rep, "0001111122223333"), "x0 value missing");
@@ -153,6 +158,20 @@ NXTEST(write_fault_report_fields) {
     CHECK_MSG(has(rep, "recent runtime events (oldest first):"), "runtime event section missing");
     CHECK_MSG(has(rep, "test] breadcrumb-alpha"), "noted event missing from the report");
     CHECK_MSG(has(rep, "romfs:/test/a.pak"), "noted file missing from the report");
+}
+
+NXTEST(near_null_fault_is_not_heap_corruption) {
+    const std::string rep = run_guest_fault(2);
+    CHECK_MSG(has(rep, "writing address 0x1a8"), "near-null fault address missing");
+    CHECK_MSG(has(rep, "guest access: near-null address 0x1a8"), "near-null address not called out");
+    CHECK_MSG(has(rep, "unmapped and outside the heap and every guest mapping"),
+              "near-null line does not say where the address is");
+    CHECK_MSG(has(rep, "not heap corruption"), "near-null line does not exclude heap corruption");
+    CHECK_MSG(has(rep, "heap metadata: not applicable"), "outside-heap line still reads like heap metadata");
+    CHECK_MSG(!has(rep, "heap metadata: outside primary heap"), "the old misleading heap wording is still present");
+
+    const std::string away = nxrt::mem::describe_page(0x12345000);
+    CHECK_MSG(!has(away, "near-null"), "an ordinary unmapped address was called near-null");
 }
 
 NXTEST(read_fault_says_reading) {

@@ -3,12 +3,14 @@
 One file per release, newest first. Each file is what the release notes said, word for word, so the README can stay a
 description of the current state instead of a wall of history.
 
-**0.1.46** is the current public release (2026-12-02); **0.1.45** is superseded.
+**0.1.46** is the current public release (2026-12-02); **0.1.45** is superseded. The 0.1.47 entry is prepared but
+unreleased.
 The 0.1.43 material, including its issue map and publication checklist, remains in
 [release/0.1.43](../release/0.1.43/README.md).
 
 | Version | Date | In one line |
 | --- | --- | --- |
+| [0.1.47](0.1.47.md) | unreleased | RecompLauncher-managed storage in `{data}`, with a guarded portable switch and unchanged standalone storage. |
 | [0.1.46](0.1.46.md) | 2026-12-02 | NASM detection for late and PATH-less installs, a readable NASM search diagnostic, and archive-only release-metadata notes. |
 | [0.1.45](0.1.45.md) | 2026-12-02 | Required ASTC transcoder for playable builds, packaged clean-extraction configure check, and a full-engine ASTC release gate. |
 | [0.1.44](0.1.44.md) | 2026-12-02 | Complete launcher localization, live graphics validation, safer NVN handle invalidation, and the Issue #143 crash/reorder fixes. |

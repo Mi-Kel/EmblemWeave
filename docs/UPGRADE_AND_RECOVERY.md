@@ -55,6 +55,16 @@ for that case.
 | `backups\` | Kept; the previous launcher is replaced only by the next successful update. |
 | User-supplied `upscalers\` DLLs | Preserved unless a file of the same name is in the release. |
 
+## RecompLauncher-managed storage
+
+When `RECOMPLAUNCHER_DATA` is set, the launcher uses that folder for settings, saves, logs and builds. The updater still
+replaces only launcher, docs and engine sources; it does not move, copy or delete the launcher's `{data}` folder.
+
+A save made before this change remains in `%APPDATA%\EmblemWeave\save` or `data\save` beside the old executable. It is
+not migrated automatically: move it into `recompdata\save`, or restore it from RecompLauncher's **Saves** tab. The old
+folder is left untouched. On Linux, the old Proton prefix under `~/.local/share/EmblemWeave/proton` is also left in
+place; the launcher creates a new one under `recompdata/proton` on the first run.
+
 ## Diagnose a suspect install
 
 Use the release manifest and the install verifier:

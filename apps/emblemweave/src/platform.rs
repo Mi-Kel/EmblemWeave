@@ -183,6 +183,38 @@ pub fn adopt_portable_on_first_run() -> Option<std::path::PathBuf> {
 /// that the profile already holds are copied across so the player's progress comes with them. The game folder and the build output are
 /// not copied: they are rebuilt in the new folder by the next build, and the old ones are left where they were.
 pub fn set_portable(exe_dir: &std::path::Path, on: bool) -> Result<Option<std::path::PathBuf>, String> {
+    set_portable_for(exe_dir, on, &|k| std::env::var(k).ok())
+}
+
+/// [`set_portable`] with the environment passed in. The About button and `--portable` both end here, so a test can
+/// prove the launcher guard without setting a process-wide variable.
+fn set_portable_for(
+    exe_dir: &std::path::Path,
+    on: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    set_portable_with(
+        exe_dir,
+        on,
+        launcher_data_from(env).is_some(),
+        data_root_from(env).as_deref(),
+    )
+}
+
+/// The storage switch with the two environment answers passed in, so a test cannot read the developer's real
+/// profile or launcher variables. RecompLauncher refuses before the marker is touched: it owns `{data}` and a
+/// `portable.txt` beside the program would only make the About page lie.
+fn set_portable_with(
+    exe_dir: &std::path::Path,
+    on: bool,
+    launcher_managed: bool,
+    profile: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if launcher_managed {
+        return Err("RecompLauncher manages this copy's data folder; portable mode cannot be changed here. Start \
+                    EmblemWeave.exe directly to keep its data beside the program."
+            .into());
+    }
     set_portable_marker(exe_dir, on)?;
     if !on {
         return Ok(None);
@@ -192,7 +224,7 @@ pub fn set_portable(exe_dir: &std::path::Path, on: bool) -> Result<Option<std::p
     // settings come too (theme, chosen folders, save profiles), and so do installed mods: a mod the player added is their own file, and
     // making them find and install it again after pressing a button is not "everything in this folder".
     let mut copied = None;
-    if let Some(profile) = data_root_from(&|k| std::env::var(k).ok()) {
+    if let Some(profile) = profile {
         let from = profile.join("save");
         let to = data.join("save");
         if from.is_dir() && !to.exists() && crate::saves::copy_tree(&from, &to).is_ok() {
@@ -298,31 +330,50 @@ pub fn launcher_data_from(env: &dyn Fn(&str) -> Option<String>) -> Option<std::p
     env("RECOMPLAUNCHER_DATA").filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from)
 }
 
-/// RecompLauncher's data folder for this process, when it started this copy.
-pub fn launcher_data() -> Option<std::path::PathBuf> {
-    launcher_data_from(&|k| std::env::var(k).ok())
+/// Where this copy keeps its settings, saves, logs and builds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageMode {
+    /// RecompLauncher's `{data}` folder, named by `RECOMPLAUNCHER_DATA`.
+    Launcher(std::path::PathBuf),
+    /// `<install>/data`, selected by `portable.txt` beside the executable.
+    Portable(std::path::PathBuf),
+    /// The per-user profile folder, when the platform names one.
+    Profile(Option<std::path::PathBuf>),
 }
 
-/// About > Storage's "Portable" value. The launcher's data folder comes first, as in `resolve_data_root`: under
-/// RecompLauncher a `portable.txt` beside the program is not used.
-pub fn storage_label(launcher: bool, portable: bool) -> &'static str {
-    if launcher {
-        "no, managed by RecompLauncher"
-    } else if portable {
-        "yes, everything is in this folder"
-    } else {
-        "no, in your profile folder"
+impl StorageMode {
+    /// Whether RecompLauncher owns this copy's data folder.
+    pub fn is_launcher_managed(&self) -> bool {
+        matches!(self, Self::Launcher(_))
     }
+}
+
+/// Resolve the storage mode from the environment and the executable's folder, without touching the process
+/// environment. `resolve_data_root` and the About page both use this, so the page cannot describe a folder the
+/// launcher does not use.
+pub fn storage_mode_from(
+    env: &dyn Fn(&str) -> Option<String>,
+    exe_dir: Option<&std::path::Path>,
+) -> StorageMode {
+    if let Some(dir) = launcher_data_from(env) {
+        return StorageMode::Launcher(dir);
+    }
+    if let Some(dir) = exe_dir.and_then(portable_root) {
+        return StorageMode::Portable(dir);
+    }
+    StorageMode::Profile(data_root_from(env))
+}
+
+/// [`storage_mode_from`] against this process's environment and executable.
+pub fn storage_mode() -> StorageMode {
+    storage_mode_from(&|k| std::env::var(k).ok(), exe_dir().as_deref())
 }
 
 fn resolve_data_root() -> Option<std::path::PathBuf> {
-    if let Some(dir) = launcher_data_from(&|k| std::env::var(k).ok()) {
-        return Some(dir);
+    match storage_mode_from(&|k| std::env::var(k).ok(), exe_dir().as_deref()) {
+        StorageMode::Launcher(dir) | StorageMode::Portable(dir) => Some(dir),
+        StorageMode::Profile(dir) => dir,
     }
-    if let Some(dir) = exe_dir().and_then(|d| portable_root(&d)) {
-        return Some(dir);
-    }
-    data_root_from(&|k| std::env::var(k).ok())
 }
 
 /// The sentence a job shows when `data_root` found nothing: it names the variable per platform instead
@@ -920,15 +971,85 @@ mod tests {
         let set = launcher_data_from(&env_of(&[("RECOMPLAUNCHER_DATA", "/games/ew/recompdata")]));
         assert_eq!(set, Some(std::path::PathBuf::from("/games/ew/recompdata")));
         assert!(launcher_data_from(&env_of(&[("RECOMPLAUNCHER_DATA", "")])).is_none());
+        assert!(launcher_data_from(&env_of(&[("RECOMPLAUNCHER_DATA", "   ")])).is_none());
         assert!(launcher_data_from(&env_of(&[("HOME", "/home/x")])).is_none());
     }
 
     #[test]
-    fn the_storage_label_names_recomplauncher_before_the_portable_marker() {
-        assert_eq!(storage_label(true, true), "no, managed by RecompLauncher");
-        assert_eq!(storage_label(true, false), "no, managed by RecompLauncher");
-        assert_eq!(storage_label(false, true), "yes, everything is in this folder");
-        assert_eq!(storage_label(false, false), "no, in your profile folder");
+    fn the_storage_mode_prefers_the_launcher_over_portable_and_profile() {
+        let dir = std::env::temp_dir().join(format!("emblemweave-storage-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(PORTABLE_MARKER), b"").unwrap();
+
+        let launcher = storage_mode_from(
+            &env_of(&[
+                ("RECOMPLAUNCHER_DATA", "/games/Emblem Weave/recompdata"),
+                ("APPDATA", "/home/x/AppData/Roaming"),
+                ("HOME", "/home/x"),
+            ]),
+            Some(&dir),
+        );
+        assert_eq!(
+            launcher,
+            StorageMode::Launcher(std::path::PathBuf::from("/games/Emblem Weave/recompdata"))
+        );
+        assert!(launcher.is_launcher_managed(), "the launcher owns the folder, not the marker");
+
+        // A blank launcher variable leaves the marker in charge.
+        let portable = storage_mode_from(
+            &env_of(&[("RECOMPLAUNCHER_DATA", "  "), ("HOME", "/home/x")]),
+            Some(&dir),
+        );
+        assert_eq!(portable, StorageMode::Portable(dir.join("data")));
+        assert!(!portable.is_launcher_managed());
+
+        std::fs::remove_file(dir.join(PORTABLE_MARKER)).unwrap();
+        let profile = storage_mode_from(
+            &env_of(&[("APPDATA", "/home/x/AppData/Roaming"), ("HOME", "/home/x")]),
+            Some(&dir),
+        );
+        if WINDOWS {
+            assert_eq!(
+                profile,
+                StorageMode::Profile(Some(std::path::PathBuf::from("/home/x/AppData/Roaming/EmblemWeave")))
+            );
+        } else {
+            assert_eq!(
+                profile,
+                StorageMode::Profile(Some(std::path::PathBuf::from("/home/x/.config/EmblemWeave")))
+            );
+        }
+        assert!(!profile.is_launcher_managed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_storage_refuses_to_touch_a_launcher_managed_copy() {
+        let dir = std::env::temp_dir().join(format!("emblemweave-portable-launcher-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err = set_portable_for(
+            &dir,
+            true,
+            &env_of(&[("RECOMPLAUNCHER_DATA", "/games/ew/recompdata")]),
+        )
+        .unwrap_err();
+        assert!(err.contains("RecompLauncher"), "{err}");
+        assert!(!dir.join(PORTABLE_MARKER).exists(), "no marker may be written");
+        assert!(!dir.join("data").exists(), "no data folder may be created");
+
+        // Turning it off must not remove or create anything either.
+        let err = set_portable_for(
+            &dir,
+            false,
+            &env_of(&[("RECOMPLAUNCHER_DATA", "/games/ew/recompdata")]),
+        )
+        .unwrap_err();
+        assert!(err.contains("RecompLauncher"), "{err}");
+        assert!(!dir.join(PORTABLE_MARKER).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -949,12 +1070,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(portable_root(&dir), None);
-        set_portable(&dir, true).unwrap();
+        set_portable_with(&dir, true, false, None).unwrap();
         assert!(dir.join(PORTABLE_MARKER).is_file());
         assert!(dir.join("data").is_dir());
         assert_eq!(portable_root(&dir), Some(dir.join("data")));
         // Off removes the marker; the data folder stays, because it holds what the copy has been using.
-        set_portable(&dir, false).unwrap();
+        set_portable_with(&dir, false, false, None).unwrap();
         assert!(!dir.join(PORTABLE_MARKER).is_file());
         assert!(dir.join("data").is_dir());
         let _ = std::fs::remove_dir_all(&dir);

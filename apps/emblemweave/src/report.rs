@@ -272,12 +272,21 @@ pub fn bundle(app: &App, note: &str) -> Result<PathBuf, String> {
         "data folder: {}\n",
         Config::dir().map(|p| p.display().to_string()).unwrap_or_else(|| "(not set)".into())
     ));
+    let storage = crate::platform::storage_mode();
+    text.push_str(&format!(
+        "storage: {}\n",
+        match &storage {
+            crate::platform::StorageMode::Launcher(_) => "RecompLauncher-managed".to_string(),
+            crate::platform::StorageMode::Portable(_) => "portable".to_string(),
+            crate::platform::StorageMode::Profile(_) => "profile".to_string(),
+        }
+    ));
     text.push_str(&format!(
         "portable: {}\n",
-        crate::platform::exe_dir()
-            .and_then(|d| crate::platform::portable_root(&d))
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "no".into())
+        match &storage {
+            crate::platform::StorageMode::Portable(dir) => dir.display().to_string(),
+            _ => "no".into(),
+        }
     ));
     text.push_str(&format!(
         "logs: {}\n",

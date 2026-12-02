@@ -2324,6 +2324,14 @@ fn main() -> eframe::Result<()> {
     // About's portable switch without the window: the same call the button makes, for a script or a support reply.
     if let Some(i) = args.iter().position(|a| a == "--portable") {
         let on = !matches!(args.get(i + 1).map(String::as_str), Some("off") | Some("0"));
+        // Under RecompLauncher portable.txt is not used, so switching would only leave a data folder behind.
+        if let Some(data) = platform::launcher_data() {
+            println!(
+                "storage is managed by RecompLauncher ({}); nothing was changed",
+                data.display()
+            );
+            std::process::exit(0);
+        }
         let Some(dir) = platform::exe_dir() else {
             eprintln!("portable: the folder this copy runs from could not be found");
             std::process::exit(1);

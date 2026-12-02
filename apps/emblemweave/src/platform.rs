@@ -298,6 +298,23 @@ pub fn launcher_data_from(env: &dyn Fn(&str) -> Option<String>) -> Option<std::p
     env("RECOMPLAUNCHER_DATA").filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from)
 }
 
+/// RecompLauncher's data folder for this process, when it started this copy.
+pub fn launcher_data() -> Option<std::path::PathBuf> {
+    launcher_data_from(&|k| std::env::var(k).ok())
+}
+
+/// About > Storage's "Portable" value. The launcher's data folder comes first, as in `resolve_data_root`: under
+/// RecompLauncher a `portable.txt` beside the program is not used.
+pub fn storage_label(launcher: bool, portable: bool) -> &'static str {
+    if launcher {
+        "no, managed by RecompLauncher"
+    } else if portable {
+        "yes, everything is in this folder"
+    } else {
+        "no, in your profile folder"
+    }
+}
+
 fn resolve_data_root() -> Option<std::path::PathBuf> {
     if let Some(dir) = launcher_data_from(&|k| std::env::var(k).ok()) {
         return Some(dir);
@@ -904,6 +921,14 @@ mod tests {
         assert_eq!(set, Some(std::path::PathBuf::from("/games/ew/recompdata")));
         assert!(launcher_data_from(&env_of(&[("RECOMPLAUNCHER_DATA", "")])).is_none());
         assert!(launcher_data_from(&env_of(&[("HOME", "/home/x")])).is_none());
+    }
+
+    #[test]
+    fn the_storage_label_names_recomplauncher_before_the_portable_marker() {
+        assert_eq!(storage_label(true, true), "no, managed by RecompLauncher");
+        assert_eq!(storage_label(true, false), "no, managed by RecompLauncher");
+        assert_eq!(storage_label(false, true), "yes, everything is in this folder");
+        assert_eq!(storage_label(false, false), "no, in your profile folder");
     }
 
     #[test]

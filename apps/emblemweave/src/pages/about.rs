@@ -381,6 +381,8 @@ fn credits(ui: &mut egui::Ui, p: &theme::Palette) {
 fn storage(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
     widgets::section(ui, p, "Storage", |ui| {
         let exe = crate::platform::exe_dir();
+        // Under RecompLauncher the data root is its folder whatever portable.txt says, so the switch would do nothing.
+        let launcher = crate::platform::launcher_data().is_some();
         let portable = exe
             .as_ref()
             .and_then(|d| crate::platform::portable_root(d))
@@ -399,12 +401,19 @@ fn storage(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
             ui,
             p,
             "Portable",
-            if portable {
-                "yes, everything is in this folder"
-            } else {
-                "no, in your profile folder"
-            },
+            crate::platform::storage_label(launcher, portable),
         );
+        if launcher {
+            ui.add_space(theme::SPACE_S);
+            ui.label(
+                crate::i18n::text(
+                    "Storage is managed by RecompLauncher: everything is in the folder above, which it moves, backs up and uninstalls with the game.",
+                )
+                .size(13.0)
+                .color(p.muted),
+            );
+            return;
+        }
         if portable {
             ui.add_space(theme::SPACE_S);
             ui.label(

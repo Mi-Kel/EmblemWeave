@@ -50,7 +50,10 @@ where it found NASM and the version it read. If the folder holding `nasm.exe` is
 full path of the executable (or `NXRT_NASM_DIR` to its folder) in the environment that starts the launcher, then press
 **Check again**. The launcher also puts that folder on the `PATH` it gives the engine's CMake step, so CMake's
 `find_program` sees the same NASM; a NASM outside the standard locations does not have to be copied into one. Pressing
-**Check again** is enough after a normal install; the launcher rescans the known folders and does not require a restart.
+**Check again** is enough after a normal install: the launcher rescans the known folders and re-reads the user and
+system `PATH` from Windows, so a folder an installer added while the launcher was open is used without a restart. A
+`PATH` set only inside another console window is private to that window; set `NXRT_NASM` and press **Check again**, or
+change the PATH where Windows stores it.
 
 ### The setup stops at 8 of 9 tools
 

@@ -803,7 +803,12 @@ pub fn needed(dep: &Dep, bundled: bool) -> bool {
 
 /// Ask every dependency. The translator is resolved first, so the rows that
 /// depend on it (the .NET SDK, the runtime) are judged with it in hand.
+///
+/// The persistent Windows PATH is re-read first: a running process keeps the
+/// PATH it was started with, so a folder an installer appended in the meantime
+/// is only visible through the registry (#147).
 pub fn check() -> Vec<Row> {
+    crate::toolchain::refresh_installed_path();
     let bundled = crate::engine::bundled_harness();
     DEPS.iter()
         .map(|dep| {
@@ -828,7 +833,8 @@ pub fn cached() -> Option<Vec<Row>> {
 
 /// Compute the report again. This is what "Check again" calls, and it is the
 /// only way the page changes its mind: nothing needs a launcher restart, because
-/// every detector looks in the folders a fresh install lands in.
+/// every detector looks in the folders a fresh install lands in and the
+/// persistent Windows PATH is re-read first.
 pub fn refresh() -> Vec<Row> {
     let rows = check();
     if let Ok(mut c) = CACHE.lock() {
@@ -1008,6 +1014,26 @@ mod tests {
         let exe = install.join(if cfg!(windows) { "nasm.exe" } else { "nasm" });
         std::fs::write(&exe, b"").unwrap();
         assert_eq!(search.find(), Some(exe), "without restarting, the new install is visible");
+    }
+
+    /// #147 follow-up: an installer appends its folder to the persistent PATH,
+    /// which a running process does not inherit. That folder has to be searched
+    /// by **Check again**, not only the known installer layouts.
+    #[test]
+    fn nasm_is_found_in_a_path_folder_added_after_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Program Files").join("NASM");
+        std::fs::create_dir_all(&install).unwrap();
+        let exe = install.join(if cfg!(windows) { "nasm.exe" } else { "nasm" });
+        std::fs::write(&exe, b"").unwrap();
+
+        // The process PATH is stale: it names neither the new folder nor any
+        // known installer layout. The fresh folder comes from the registry read.
+        let inherited = temp.path().join("old-path").display().to_string();
+        let installed = vec![install.display().to_string()];
+        let path = crate::toolchain::build_path(&[], &installed, &inherited);
+        let search = ProgramSearch::new("nasm", crate::toolchain::path_dirs(&path));
+        assert_eq!(search.find(), Some(exe), "the folder added after startup is searched");
     }
 
     /// The explicit override is what a person can use when NASM is outside every

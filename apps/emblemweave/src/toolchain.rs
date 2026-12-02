@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// The major versions the engine needs. `cxx.h` includes `<bit>`, which 2019
 /// (16) does not have, and the lifted code relies on clang 23's codegen.
@@ -232,11 +232,155 @@ pub(crate) const PATH_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 /// The tools folder the launcher puts first on PATH, as the engine scripts
 /// expect it.
 pub fn tool_path() -> String {
-    // The tool folders are expensive to discover, so they are kept. The
-    // inherited PATH is not: a launcher can stay open while a tool is installed
-    // or a shell updates its PATH, and a cached copy would keep reporting the
-    // old environment. Re-read it on each call and prepend the resolved folders.
-    prepend_dirs(tool_dirs(), &std::env::var("PATH").unwrap_or_default())
+    // The tool folders are expensive to discover, so they are kept. Neither the
+    // inherited PATH nor the persistent Windows one is: a launcher can stay open
+    // while a tool is installed, and a cached copy would keep reporting the old
+    // environment. Re-read both on each call and prepend the resolved folders.
+    build_path(tool_dirs(), &installed_path(), &std::env::var("PATH").unwrap_or_default())
+}
+
+/// Folders an installer appended to the Windows user or system `PATH` after this
+/// process started. Windows gives a process a copy of `PATH` when it starts, so
+/// `setx`, winget and the installers that edit `HKCU\Environment` or the machine
+/// environment change the registry without changing any running process. That is
+/// why re-reading `std::env::var("PATH")` alone cannot see a late install.
+static INSTALLED_PATH: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Re-read the persistent `PATH` from the Windows registry, which is where
+/// installers, `setx` and the System Properties dialog write it. Called before
+/// every dependency check, so "Check again" sees a folder added while the
+/// launcher was open. A `set PATH=…` typed into another console is private to
+/// that console and cannot be seen here.
+pub(crate) fn refresh_installed_path() {
+    #[cfg(windows)]
+    {
+        let dirs = windows_installed_path();
+        if let Ok(mut kept) = INSTALLED_PATH.lock() {
+            *kept = dirs;
+        }
+    }
+}
+
+fn installed_path() -> Vec<String> {
+    INSTALLED_PATH.lock().map(|dirs| dirs.clone()).unwrap_or_default()
+}
+
+/// The `PATH` the launcher and every build step use: the resolved tool folders,
+/// then folders the persistent Windows `PATH` holds and the process does not,
+/// then the `PATH` the process inherited. A folder the inherited `PATH` already
+/// names is not repeated, which keeps the value clear of cmd.exe's line limit.
+pub(crate) fn build_path(tool: &[String], installed: &[String], inherited: &str) -> String {
+    let present: Vec<String> = path_dirs(inherited).iter().map(|d| d.to_string_lossy().into_owned()).collect();
+    let mut dirs: Vec<String> = Vec::new();
+    for dir in tool.iter().chain(installed) {
+        if dir.is_empty() || present.iter().any(|p| p.eq_ignore_ascii_case(dir)) {
+            continue;
+        }
+        if !dirs.iter().any(|d| d.eq_ignore_ascii_case(dir)) {
+            dirs.push(dir.clone());
+        }
+    }
+    prepend_dirs(&dirs, inherited)
+}
+
+/// Both persistent `PATH` values, machine first as Windows composes them, with
+/// `%VAR%` references expanded and only folders that exist kept. A folder an
+/// installer adds is on disk by the time it writes the value, and one that is
+/// not yet is picked up by the next check.
+#[cfg(windows)]
+fn windows_installed_path() -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    for (hive, key) in [
+        ("HKLM", r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        ("HKCU", "Environment"),
+    ] {
+        let Some(raw) = reg_query_path(hive, key) else { continue };
+        for dir in path_dirs(&expand_vars(&raw, |name| std::env::var(name).ok())) {
+            if !dir.is_dir() {
+                continue;
+            }
+            let dir = dir.display().to_string();
+            if !dirs.iter().any(|d| d.eq_ignore_ascii_case(&dir)) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// One `Path` value out of the registry through `reg.exe`. It is the System32
+/// copy, never a program another `PATH` folder could shadow.
+#[cfg(windows)]
+fn reg_query_path(hive: &str, key: &str) -> Option<String> {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let reg = root.join("System32").join("reg.exe");
+    if !reg.is_file() {
+        return None;
+    }
+    let mut cmd = Command::new(&reg);
+    cmd.args(["query", &format!(r"{hive}\{key}"), "/v", "Path"]);
+    let out = hidden(&mut cmd).output().ok()?;
+    out.status.success().then(|| console_text(&out.stdout)).and_then(|text| parse_reg_query(&text))
+}
+
+/// `reg.exe` writes the console code page on most Windows builds and UTF-16LE
+/// on some; the NUL half of a wide character is the reliable tell.
+#[cfg(windows)]
+fn console_text(bytes: &[u8]) -> String {
+    if bytes.iter().take(64).skip(1).step_by(2).any(|b| *b == 0) {
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units).trim_start_matches('\u{feff}').to_string();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The value in a `reg query … /v Path` line:
+/// `    Path    REG_EXPAND_SZ    C:\Program Files\NASM;…`.
+#[cfg(windows)]
+fn parse_reg_query(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r').trim_start();
+        let Some((name, rest)) = line.split_once(char::is_whitespace) else { continue };
+        if !name.eq_ignore_ascii_case("Path") {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let Some(kind_end) = rest.find(char::is_whitespace) else { continue };
+        if !rest[..kind_end].starts_with("REG_") {
+            continue;
+        }
+        return Some(rest[kind_end..].trim().to_string());
+    }
+    None
+}
+
+/// Expand the `%NAME%` references a `REG_EXPAND_SZ` may hold. A name this
+/// process does not define is left spelled out, which is harmless on PATH.
+#[cfg(windows)]
+fn expand_vars(text: &str, get: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push('%');
+            rest = after;
+            continue;
+        };
+        let name = &after[..end];
+        match get(name) {
+            Some(value) => out.push_str(&value),
+            None => {
+                out.push('%');
+                out.push_str(name);
+                out.push('%');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Split a PATH value into entries, trimming both whitespace and the quotes
@@ -1211,7 +1355,7 @@ fn resolve() -> Result<Resolved, String> {
     // PATH from vcvars, with the LLVM and CMake folders in front of it. Not `tool_path()`: vcvars already carries the
     // inherited PATH, and a second copy pushed build_game.cmd's own vcvars call past cmd's 8191-character line.
     let vcvars_path = vars.get("PATH").cloned().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
-    let path = prepend_dirs(tool_dirs(), &vcvars_path);
+    let path = build_path(tool_dirs(), &installed_path(), &vcvars_path);
     if let Some(slot) = env.iter_mut().find(|(k, _)| k == "PATH") {
         slot.1 = path;
     } else {
@@ -1266,6 +1410,76 @@ mod tests {
         assert_eq!(dirs[0], PathBuf::from(if cfg!(windows) { r"C:\Program Files\NASM" } else { "/opt/NASM Tools" }));
         assert_eq!(dirs[1], PathBuf::from(if cfg!(windows) { r"D:\tools\NASM" } else { "/usr/local/bin" }));
         assert_eq!(prepend_dirs(&[String::from("first")], "second"), format!("first{sep}second", sep = PATH_SEPARATOR));
+    }
+
+    /// #147 follow-up: an installer appends its folder to the persistent
+    /// Windows PATH, which a running process does not see. The folder must be
+    /// merged into the build PATH, and one already inherited must not repeat.
+    #[test]
+    fn a_persistent_path_folder_missing_from_the_process_path_is_added_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let added = temp.path().join("Program Files").join("NASM");
+        let already = temp.path().join("already-there");
+        std::fs::create_dir_all(&added).unwrap();
+        std::fs::create_dir_all(&already).unwrap();
+        let inherited = already.display().to_string();
+        let installed = vec![added.display().to_string(), already.display().to_string()];
+
+        let path = build_path(&[String::from("tool-folder")], &installed, &inherited);
+        let dirs: Vec<String> = path_dirs(&path).iter().map(|d| d.display().to_string()).collect();
+        assert_eq!(dirs.first().map(String::as_str), Some("tool-folder"), "the resolved tool folders stay first: {dirs:?}");
+        assert!(dirs.contains(&added.display().to_string()), "a folder added after startup is used: {dirs:?}");
+        assert_eq!(dirs.iter().filter(|d| *d == &already.display().to_string()).count(), 1, "an inherited folder is not repeated: {dirs:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reg_query_line_yields_the_path_value() {
+        let text = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    C:\\Program Files\\NASM;%USERPROFILE%\\.local\\bin\r\n\r\n";
+        assert_eq!(parse_reg_query(text).as_deref(), Some(r"C:\Program Files\NASM;%USERPROFILE%\.local\bin"));
+        assert_eq!(parse_reg_query("    Path    REG_SZ    C:\\Tools\r\n").as_deref(), Some(r"C:\Tools"));
+        assert_eq!(parse_reg_query("    Other    REG_SZ    x\r\n"), None);
+        assert_eq!(parse_reg_query("ERROR: the system was unable to find the specified registry key\r\n"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_path_variables_expand_and_unknown_names_stay() {
+        let get = |name: &str| match name {
+            "SystemRoot" => Some(r"C:\Windows".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\player".to_string()),
+            _ => None,
+        };
+        assert_eq!(expand_vars(r"%SystemRoot%\system32;C:\Tools", get), r"C:\Windows\system32;C:\Tools");
+        assert_eq!(expand_vars(r"%MISSING%\bin;100%%", get), r"%MISSING%\bin;100%%");
+        assert_eq!(expand_vars("no variables", get), "no variables");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reg_output_is_read_as_ansi_or_utf16() {
+        assert_eq!(console_text(b"    Path    REG_SZ    C:\\Tools\r\n"), "    Path    REG_SZ    C:\\Tools\r\n");
+        let wide: Vec<u8> = "Path".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(console_text(&wide), "Path");
+    }
+
+    /// The registry read is the behavior the refresh claim now rests on: the
+    /// machine PATH must be readable, and its folders must reach `tool_path`.
+    #[cfg(windows)]
+    #[test]
+    fn the_persistent_windows_path_is_readable_and_merged() {
+        let dirs = windows_installed_path();
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let system32 = std::fs::canonicalize(Path::new(&system_root).join("System32")).unwrap_or_else(|_| Path::new(&system_root).join("System32"));
+        let is_system32 = |dir: &str| {
+            std::fs::canonicalize(Path::new(dir))
+                .map(|p| p.to_string_lossy().eq_ignore_ascii_case(&system32.to_string_lossy()))
+                .unwrap_or(false)
+        };
+        assert!(dirs.iter().any(|d| is_system32(d)), "the machine PATH names System32: {dirs:?}");
+        refresh_installed_path();
+        let path = tool_path();
+        assert!(path_dirs(&path).iter().any(|d| is_system32(&d.to_string_lossy())), "the persistent PATH reaches the build PATH: {path}");
     }
 
     #[test]

@@ -59,6 +59,8 @@ for that case.
 
 Use the release manifest and the install verifier:
 
+The manifest describes the published archive, so a live, played or hotfixed install is expected to report differences; see [PACKAGE.md](PACKAGE.md#verifying-a-download).
+
 ```powershell
 python tools\verify_install.py --root D:\EmblemWeave --manifest release-manifest.json
 ```

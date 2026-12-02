@@ -1,17 +1,43 @@
 # EmblemWeave architecture
 
+## Shipping engine (production)
+
+EmblemWeave has one shipping engine: `engine/fefw-recomp`. **Build the game** and **Play** in the launcher
+target it. The launcher is the management layer around it: game-data validation, build orchestration,
+configuration, saves, mods, cheats and diagnostics. It does not execute the game itself.
+
+| Part | Responsibility |
+| --- | --- |
+| `engine/fefw-recomp/recomp` | The lifter: AArch64 decode, function and block discovery, C++ emission and hook-site generation |
+| `engine/fefw-recomp/game-build` | Configure and build the generated game, the runtime checks and the tooling |
+| `engine/fefw-recomp/runtime` | Execution: module loader, generated-code ABI, kernel and scheduler, IPC and HLE services, memory and memory guard, NVN on Vulkan, audio (audren and host sinks), input/HID, filesystem and saves, mods, overlay and diagnostics |
+| `apps/emblemweave` | Launcher and management layer; never a second runtime |
+
+The runtime is Windows x64. The Linux launcher runs the Windows engine through Proton; there is no native
+Linux build of the shipping runtime. Runtime sessions are identified by a process session id, and crash,
+watchdog, memory-limit, snapshot and fatal reports carry that id plus a bounded ring of lifecycle
+breadcrumbs (see `engine/fefw-recomp/runtime/README.md` and `docs/CONFIG.md` there).
+
+## Research path (not shipped)
+
+The Rust crates below are supporting research and verification work, not a second shipping engine. The
+`ew-run`/`ew-native` path is opt-in, and Play does not start it. The diagram and the component sections
+that follow describe that research path; they are not the production architecture. The production path is
+the table above and the "How the recompilation works" section at the end of this page.
+
 ## Principles
 
 1. **Evidence over assumption.** Format layouts in this project were derived from the dump and then verified
    by construction (decode boundaries must land exactly where the header says).
-2. **Loud failure.** Unsupported instructions and unimplemented services trap with an address and a reason.
-   No silent no-ops, no fake successes.
-3. **Two implementations of instruction semantics, judged from outside.** The C emitter is the product; the
-   interpreter exists to disagree with it. Because both share one decoder, a third, independent CPU model
-   (Unicorn, development only) checks the interpreter instruction by instruction.
+2. **Loud failure.** Unsupported instructions trap with an address and a reason. An unimplemented service or
+   command is logged and answers `kStubService`, never a fake success. No silent no-ops.
+3. **Two implementations of instruction semantics, judged from outside.** The shipping runtime is the product;
+   the Rust C emitter and interpreter are research oracles that must agree with each other and with an
+   independent CPU model (Unicorn, development only). Useful findings are ported deliberately, not by
+   replacing the shipping engine.
 4. **The launcher is not the runtime.** They share a format layer and nothing else.
 
-## Components
+## Research components (not shipped)
 
 ```
                 +----------------------------------------------+
@@ -169,24 +195,26 @@ compiles and links with them), `jobs` (background work with staged progress and
 cancellation) and one module per page under `pages/`. Long operations never run
 on the interface thread.
 
-## Planned platform layer
+## Shipping platform layer
 
-| Area | Plan |
+| Area | Implementation in `engine/fefw-recomp/runtime` |
 | --- | --- |
-| Graphics | NVN2 device emulation over **Vulkan** (primary) with D3D12 as a later option; BFSHA shader translation to SPIR-V; BFRES resource upload |
-| Audio | `nn::audio::AudioOut` over WASAPI, Opus decode for the 108k `.opus` streams |
-| Input | `nn::hid` mapped to SDL3/XInput with per-device profiles and glyph detection |
-| Save data | `nn::fs` save mount backed by atomic files under the user's config directory |
-| Timing | Guest tick derived from a monotonic host clock; render rate decoupled from simulation rate |
+| Graphics | NVN front end and NVN-on-Vulkan backend: device and pools, block-linear textures, ASTC transcode, shader translation, persistent shader and pipeline caches, command replay and present |
+| Audio | `src/services/audren` audio renderer; `audout` plus XAudio2, paced and WAV sinks |
+| Input | SDL3 platform events into the input queue; `nn::hid` service and the launcher/play input mapping |
+| Save data | `nn::fs` over a journalled volume: committed folder, copy-on-write work folder and roll-forward recovery under the user's save directory |
+| Timing | Monotonic host clock for the guest tick; frame limiter and present path with the game's frame interval |
+| Diagnostics | Session id and breadcrumbs; crash, watchdog, memory-limit, snapshot and fatal reports; bounded log rotation; soak gauges |
 
 ## Directory layout
 
 ```
+engine/fefw-recomp  shipping engine: recompiler, game build and runtime
+apps/emblemweave    launcher
 crates/ew-format    containers, romfs, probes
 crates/ew-lift      decoder, interpreter, C emitter, ew-lift CLI
 crates/ew-boot      dispatcher, module image, import naming, host services
 crates/ew-runtime   guest memory, HLE registry, readiness
-apps/emblemweave     launcher
 tools/              zbic_extract.py, verification scripts, assembler probes
 docs/               feasibility, architecture, status, legal
 ```

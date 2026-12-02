@@ -2005,13 +2005,15 @@ mod edits {
         pl.gold = 123_456;
         pl.karma = 1234;
         s.set_player(&pl);
-        // Change one existing flag in place, when the slot has one. The value
-        // stays within the entry's own width, so the list cannot move.
+        // Change one existing flag in place. The value stays within the
+        // entry's own width, so the list cannot move. The real slot is expected
+        // to have one, so a silently skipped branch fails here.
         let flag_edit = s.flag_maps().into_iter().flat_map(|m| m.flags).next().map(|mut flag| {
             flag.value = if flag.value == 1 { 0 } else { 1 };
             s.set_flag_values(&[flag]).unwrap();
             flag
         });
+        assert!(flag_edit.is_some(), "the real Auto slot has a named flag to rewrite");
         // The real table is the full cross-product of the RID list. Change one
         // existing row's points; the table is dense, so no other byte moves.
         assert!(ids.support_ids.len() >= 2, "Reliance.bin should provide the support names");
@@ -2038,27 +2040,28 @@ mod edits {
                 .collect();
             (c, quantities)
         });
-        if let Some((c, quantities)) = convoy_before.as_mut() {
-            if let Some(index) = c.slots.iter().position(|slot| slot.item_at != 0) {
-                quantities[index] = quantities[index].saturating_add(1).max(1);
-                s.set_convoy_quantities(c, quantities.as_slice()).unwrap();
-            }
-        }
+        let (c, quantities) = convoy_before.as_mut().expect("the real Auto slot has a convoy");
+        let index = c
+            .slots
+            .iter()
+            .position(|slot| slot.item_at != 0)
+            .expect("the real convoy has a filled row");
+        quantities[index] = quantities[index].saturating_add(1).max(1);
+        s.set_convoy_quantities(c, quantities.as_slice()).unwrap();
         s.save().unwrap();
         assert!(dir.join("Auto.orig").is_file());
         let again = super::Slot::open(&copy).unwrap();
         assert!(again.verify().is_empty(), "{:?}", again.verify());
         assert_eq!(again.player().unwrap().gold, 123_456);
         assert_eq!(again.player().unwrap().karma, 1234);
-        if let Some(flag) = flag_edit {
-            let after = again
-                .flag_maps()
-                .into_iter()
-                .flat_map(|m| m.flags)
-                .find(|f| f.value_at == flag.value_at)
-                .expect("the edited flag is still in its list");
-            assert_eq!(after.value, flag.value);
-        }
+        let flag = flag_edit.expect("the real Auto slot has a named flag to rewrite");
+        let after = again
+            .flag_maps()
+            .into_iter()
+            .flat_map(|m| m.flags)
+            .find(|f| f.value_at == flag.value_at)
+            .expect("the edited flag is still in its list");
+        assert_eq!(after.value, flag.value);
         let (at, hash) = support_edit;
         let table = again.support_points(&ids).expect("the support table is still locatable");
         let row = table.points.iter().find(|p| p.at == at).expect("the edited support row is still there");
@@ -2074,17 +2077,16 @@ mod edits {
                 "the existing class-history entry keeps its slot"
             );
         }
-        if let Some((_, quantities)) = convoy_before {
-            let after = again.convoy().unwrap();
-            for (i, expected) in quantities.iter().enumerate() {
-                let slot = &after.slots[i];
-                let actual = if slot.item_at == 0 {
-                    0
-                } else {
-                    u16::from_le_bytes([again.payload[after.at + slot.qty_at], again.payload[after.at + slot.qty_at + 1]])
-                };
-                assert_eq!(actual, *expected);
-            }
+        let (_, quantities) = convoy_before.expect("the real Auto slot has a convoy");
+        let after = again.convoy().unwrap();
+        for (i, expected) in quantities.iter().enumerate() {
+            let slot = &after.slots[i];
+            let actual = if slot.item_at == 0 {
+                0
+            } else {
+                u16::from_le_bytes([again.payload[after.at + slot.qty_at], again.payload[after.at + slot.qty_at + 1]])
+            };
+            assert_eq!(actual, *expected);
         }
         let mut restored = super::Slot::open(&copy).unwrap();
         assert!(restored.has_original());

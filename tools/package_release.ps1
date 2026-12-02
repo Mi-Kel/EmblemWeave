@@ -295,6 +295,9 @@ try {
         'engine/fefw-recomp/recomp/requirements.txt', 'engine/fefw-recomp/tools/shaders/harness/Program.cs',
         # The CMake configure reads this before it builds anything; a zip without it failed every build (issues #16, #17).
         'engine/fefw-recomp/runtime/third_party/dav1d/CMakeLists.txt',
+        # The configure check below fetches the pinned decoder sources; the script has to be in the zip even though
+        # the fetched sources themselves are not.
+        'engine/fefw-recomp/tools/textures/scripts/fetch_third_party.ps1',
         # The optional FFmpeg movie decoder compiles against these; the licence must travel with them.
         'engine/fefw-recomp/runtime/third_party/ffmpeg/include/libavcodec/avcodec.h',
         'engine/fefw-recomp/runtime/third_party/ffmpeg/COPYING.LGPLv2.1',
@@ -337,6 +340,13 @@ try {
         $envCmd = Join-Path $engine 'runtime\scripts\env.cmd'
         $bd = Join-Path $unpacked "$name\configure-check"
         $checkLog = Join-Path $repo 'target\pkg\configure-check.log'
+        # tools/textures/third_party is deliberately fetched, not shipped. The engine now requires the ASTC
+        # transcoder for a playable build, so fetch the same pinned sources here before configuring. This also
+        # proves that the fetch path shipped in the zip works from a clean extraction.
+        $fetch = Join-Path $engine 'tools\textures\scripts\fetch_third_party.ps1'
+        if (-not (Test-Path -LiteralPath $fetch -PathType Leaf)) { throw "the package is missing $fetch" }
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fetch
+        if ($LASTEXITCODE -ne 0) { throw "fetching the pinned texture sources failed ($LASTEXITCODE)" }
         $envDump = & cmd /c "call `"$envCmd`" >nul 2>&1 && set" 2>$null
         $envOk = $LASTEXITCODE -eq 0
         $llvm = @($envDump | Where-Object { $_ -like 'NX_LLVM_BIN=*' })

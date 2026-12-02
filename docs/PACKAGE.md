@@ -1,9 +1,10 @@
 # What the release zip contains
 
 Every release zip is built from this repository by `tools/package_release.ps1` on the Windows runner of
-`.github/workflows/release.yml`. Nothing else goes in, and nothing is downloaded at packaging time except what the script
-itself runs (`cargo build`, and `dotnet publish` for the shader translator). The same script still works locally for a
-dry run.
+`.github/workflows/release.yml`. Nothing else goes in. Packaging downloads only what the script itself runs (`cargo
+build`, `dotnet publish` for the shader translator, and the configure check of the extracted zip, which fetches the
+pinned texture decoder sources into its temporary extraction; those sources are not added to the zip). The same script
+still works locally for a dry run.
 
 Before it builds anything, the package script and the release workflow run `tools/check_release.py`. When packaging, it
 fails unless `Cargo.toml`, `docs/release.json`, the download button, the README's current-release line and the changelog

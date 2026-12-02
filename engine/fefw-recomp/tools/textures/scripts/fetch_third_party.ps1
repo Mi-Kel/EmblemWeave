@@ -5,18 +5,29 @@ $ErrorActionPreference = 'Stop'
 $tp = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\third_party'))
 New-Item -ItemType Directory -Force $tp | Out-Null
 
+# Use Windows' own tools, not a Git Bash/MSYS curl or tar that happens to be earlier on PATH. The MSYS tar
+# treats the C: in a Windows archive path as a remote host and refuses it (and the launcher adopts this PATH).
+function Windows-Tool {
+    param([string]$Name)
+    $system = Join-Path $env:SystemRoot "System32\$Name"
+    if (Test-Path -LiteralPath $system -PathType Leaf) { return $system }
+    return $Name
+}
+$curl = Windows-Tool 'curl.exe'
+$tar = Windows-Tool 'tar.exe'
+
 function Get-Source {
     param([string]$Url, [string]$Sha256, [string]$Name, [string]$Inner, [string]$Folder)
     if (Test-Path "$tp\$Folder") { return }
     $archive = Join-Path $env:TEMP "$Name.tar.gz"
-    curl.exe -L --fail -o $archive $Url
+    & $curl -L --fail -o $archive $Url
     if ($LASTEXITCODE -ne 0) { throw "downloading $Url failed ($LASTEXITCODE)" }
     $h = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
     if ($h -ne $Sha256) { throw "$Name archive hash mismatch: $h" }
     $stage = Join-Path $tp "_unpack-$Name"
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force $stage | Out-Null
-    tar.exe -xzf $archive -C $stage
+    & $tar -xzf $archive -C $stage
     if ($LASTEXITCODE -ne 0) { throw "unpacking $Name failed ($LASTEXITCODE)" }
     Move-Item (Join-Path $stage $Inner) (Join-Path $tp $Folder)
     Remove-Item -Recurse -Force $stage
@@ -33,7 +44,7 @@ Get-Source -Url 'https://github.com/richgel999/bc7enc_rdo/archive/b9438627eef73a
 
 if (-not (Test-Path "$tp\ispc\ispc-v1.32.0-windows\bin\ispc.exe")) {
     $zip = Join-Path $env:TEMP 'ispc-v1.32.0-windows.zip'
-    curl.exe -L --fail -o $zip https://github.com/ispc/ispc/releases/download/v1.32.0/ispc-v1.32.0-windows.zip
+    & $curl -L --fail -o $zip https://github.com/ispc/ispc/releases/download/v1.32.0/ispc-v1.32.0-windows.zip
     if ($LASTEXITCODE -ne 0) { throw "downloading ispc failed ($LASTEXITCODE)" }
     $h = (Get-FileHash $zip -Algorithm SHA256).Hash
     if ($h -ne '148D5CD96ABE7501C730D5FBD00F1F0C893B96BFEADA38D1811C9B6251E86A5C') { throw "ispc zip hash mismatch: $h" }

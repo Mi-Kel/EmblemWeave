@@ -43,7 +43,7 @@ The ABI header `nxrecomp/ctx.h` comes from the recompiler (S1). CMake looks for 
 
 Test groups: 84 in the current build (`nxrt_tests.exe --list` prints the exact set; it includes `crash`, `diag_memory`, `eh`, `hipc`, `hooks`, `ipc`, `kernel_sync`, `kernel_threads`, `loader`, `log_config`, `memguard`, `memory`, `mod_api`, `runtime_e2e`, `runtime_lifecycle`, `smoke`, `soak`, the `svc_*` service groups and `watchdog`). Beside them, 25 CTest entries `lift_*` run lifted programs (see Lifted-code tests). CMake reads the `NXTEST_GROUP` line of each test source and creates one CTest entry per group, with a 120 s timeout. To run one group directly, use `build\release\nxrt_tests.exe <group>`. `nxrt_tests.exe --list` prints the groups, `--all` runs everything and `--child <name>` runs a child-process mode (for example `crash_av`, `crash_trap`, `crash_stackoverflow`). The graphics shell has its own 78 groups in `nxrt_gfx_tests` (see docs/S4b.md).
 
-Snapshot on 2026-12-01 (`build_v6_clang`, Release, 84 groups): `nxrt_tests.exe --all` printed:
+Snapshot on 2026-12-01 (`build_v6_clang`, Release, 83 groups): `nxrt_tests.exe --all` printed:
 
     SUMMARY --all: 1026 passed, 0 failed, 29 skipped (of 1055)
 

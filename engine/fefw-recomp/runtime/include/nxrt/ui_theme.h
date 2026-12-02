@@ -28,7 +28,9 @@ Palette palette_from_name(const std::string& name);
 
 // Apply a scheme, optionally replacing only its accent family with colours
 // generated from `hue` (0..359; -1 keeps the scheme's accent). The neutral
-// surfaces, ink, body and muted text are always the scheme's own.
+// surfaces, ink, body and muted text are always the scheme's own. When an
+// ImGui context exists, the live style is refreshed at once so the frame that
+// changed the palette does not keep the previous scheme's widget colours.
 void apply_palette(Palette value, int hue);
 
 // Read [menu] palette and [menu] hue from fefw.ini and apply them. Called once
@@ -80,27 +82,15 @@ inline constexpr float space_s = 8.0f;
 inline constexpr float space_m = 14.0f;
 inline constexpr float space_l = 22.0f;
 
-// Applies the XiØN colours to an ImGui style. Sizes are left to the caller's
-// UI scale; the overlay calls this before capturing its base style, and the F1
-// menu calls it inside its StyleScope.
-inline void apply(ImGuiStyle& s) {
-    s.WindowRounding = radius_window;
-    s.ChildRounding = radius_panel;
-    s.FrameRounding = radius_control;
-    s.PopupRounding = radius_panel;
-    s.TabRounding = radius_control;
-    s.GrabRounding = radius_control;
-    s.ScrollbarRounding = radius_control;
-    s.WindowBorderSize = 1.0f;
-    s.ChildBorderSize = 1.0f;
-    s.FrameBorderSize = 1.0f;
-    s.PopupBorderSize = 1.0f;
-
+// Applies the active colours to an ImGui style. Kept separate from geometry so
+// a palette change can refresh colours without resetting the F1 menu's own
+// spacing and radii.
+inline void apply_colors(ImGuiStyle& s) {
     s.Colors[ImGuiCol_Text] = ink;
     s.Colors[ImGuiCol_TextDisabled] = muted;
     s.Colors[ImGuiCol_WindowBg] = glass;
     s.Colors[ImGuiCol_ChildBg] = surface;
-    s.Colors[ImGuiCol_PopupBg] = rgb(0x0C0E11, 0.98f);
+    s.Colors[ImGuiCol_PopupBg] = with_alpha(surface, 0.98f);
     s.Colors[ImGuiCol_Border] = line;
     s.Colors[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
     s.Colors[ImGuiCol_FrameBg] = field;
@@ -121,21 +111,21 @@ inline void apply(ImGuiStyle& s) {
     s.Colors[ImGuiCol_ButtonHovered] = field_hover;
     s.Colors[ImGuiCol_ButtonActive] = accent_deep;
     s.Colors[ImGuiCol_Header] = accent_soft;
-    s.Colors[ImGuiCol_HeaderHovered] = rgb(0x3F80FF, 0.20f);
-    s.Colors[ImGuiCol_HeaderActive] = rgb(0x3F80FF, 0.30f);
+    s.Colors[ImGuiCol_HeaderHovered] = with_alpha(accent, 0.20f);
+    s.Colors[ImGuiCol_HeaderActive] = with_alpha(accent, 0.30f);
     s.Colors[ImGuiCol_Separator] = line;
     s.Colors[ImGuiCol_SeparatorHovered] = accent_hi;
     s.Colors[ImGuiCol_SeparatorActive] = accent;
-    s.Colors[ImGuiCol_ResizeGrip] = rgb(0x3F80FF, 0.20f);
+    s.Colors[ImGuiCol_ResizeGrip] = with_alpha(accent, 0.20f);
     s.Colors[ImGuiCol_ResizeGripHovered] = accent_hi;
     s.Colors[ImGuiCol_ResizeGripActive] = accent;
     s.Colors[ImGuiCol_Tab] = ImVec4(1, 1, 1, 0);
-    s.Colors[ImGuiCol_TabHovered] = rgb(0x3F80FF, 0.20f);
-    s.Colors[ImGuiCol_TabSelected] = rgb(0x3F80FF, 0.16f);
+    s.Colors[ImGuiCol_TabHovered] = with_alpha(accent, 0.20f);
+    s.Colors[ImGuiCol_TabSelected] = with_alpha(accent, 0.16f);
     s.Colors[ImGuiCol_TabSelectedOverline] = accent;
     s.Colors[ImGuiCol_TabDimmed] = ImVec4(1, 1, 1, 0);
-    s.Colors[ImGuiCol_TabDimmedSelected] = rgb(0x3F80FF, 0.08f);
-    s.Colors[ImGuiCol_TabDimmedSelectedOverline] = rgb(0x3F80FF, 0.35f);
+    s.Colors[ImGuiCol_TabDimmedSelected] = with_alpha(accent, 0.08f);
+    s.Colors[ImGuiCol_TabDimmedSelectedOverline] = with_alpha(accent, 0.35f);
     s.Colors[ImGuiCol_PlotLines] = accent_hi;
     s.Colors[ImGuiCol_PlotLinesHovered] = ink;
     s.Colors[ImGuiCol_PlotHistogram] = accent;
@@ -146,12 +136,30 @@ inline void apply(ImGuiStyle& s) {
     s.Colors[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
     s.Colors[ImGuiCol_TableRowBgAlt] = white(0.025f);
     s.Colors[ImGuiCol_TextLink] = accent_hi;
-    s.Colors[ImGuiCol_TextSelectedBg] = rgb(0x3F80FF, 0.45f);
+    s.Colors[ImGuiCol_TextSelectedBg] = with_alpha(accent, 0.45f);
     s.Colors[ImGuiCol_DragDropTarget] = accent_hi;
     s.Colors[ImGuiCol_NavCursor] = accent_hi;
     s.Colors[ImGuiCol_NavWindowingHighlight] = white(0.70f);
     s.Colors[ImGuiCol_NavWindowingDimBg] = white(0.20f);
     s.Colors[ImGuiCol_ModalWindowDimBg] = rgb(0x000000, 0.55f);
+}
+
+// Applies the active colours and the shared geometry to an ImGui style. Sizes
+// are left to the caller's UI scale; the overlay calls this before capturing
+// its base style, and the F1 menu calls it inside its StyleScope.
+inline void apply(ImGuiStyle& s) {
+    s.WindowRounding = radius_window;
+    s.ChildRounding = radius_panel;
+    s.FrameRounding = radius_control;
+    s.PopupRounding = radius_panel;
+    s.TabRounding = radius_control;
+    s.GrabRounding = radius_control;
+    s.ScrollbarRounding = radius_control;
+    s.WindowBorderSize = 1.0f;
+    s.ChildBorderSize = 1.0f;
+    s.FrameBorderSize = 1.0f;
+    s.PopupBorderSize = 1.0f;
+    apply_colors(s);
 }
 
 }  // namespace nxrt::ui_theme

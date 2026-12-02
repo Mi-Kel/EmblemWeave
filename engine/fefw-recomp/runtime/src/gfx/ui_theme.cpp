@@ -5,7 +5,6 @@
 // and the in-game menu name and colour the same palettes. A custom hue replaces
 // only the accent family; the neutral surfaces, ink and body text stay from the
 // selected scheme, which is what keeps a yellow or green accent readable.
-#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -123,8 +122,7 @@ void apply_accent(int hue) {
     accent_hover = hsv(h, 0.58, 1.0);
     accent_hi = hsv(h, 0.42, 1.0);
     accent_deep = hsv(h, 0.82, 0.45);
-    accent_soft = accent;
-    accent_soft.w = 0.12f;
+    accent_soft = with_alpha(accent, 0.12f);
 }
 
 void assign(const Scheme& s) {
@@ -146,13 +144,11 @@ void assign(const Scheme& s) {
     accent_hover = s.accent_hover;
     accent_hi = s.accent_hi;
     accent_deep = s.accent_deep;
-    accent_soft = s.accent;
-    accent_soft.w = 0.12f;
+    accent_soft = with_alpha(s.accent, 0.12f);
     ok = s.ok;
     warn = s.warn;
     bad = s.bad;
-    glass = s.bg;
-    glass.w = 0.94f;
+    glass = with_alpha(s.bg, 0.94f);
     shadow = rgb(0x000000, 0.45f);
 }
 
@@ -189,6 +185,10 @@ void apply_palette(Palette value, int hue) {
     g_hue = valid_hue(hue) ? hue : -1;
     assign(scheme(value));
     if (g_hue >= 0) apply_accent(g_hue);
+    // The F1 menu changes the palette while it is drawing. Refresh the live
+    // style now, not at the next frame, so every widget after this call (and
+    // the menu's own style state) uses the scheme that was just selected.
+    if (ImGui::GetCurrentContext()) apply_colors(ImGui::GetStyle());
 }
 
 void load_from_config() {

@@ -231,9 +231,10 @@ Menu& menu() {
 
 float px(float v) { return v * ImGui::GetFontSize() / 16.0f; }
 
-// The menu adds its own spacing and radii on top of the shared XiØN tokens, so
+// The menu adds its own spacing and radii on top of the shared theme tokens, so
 // every overlay is recognisably the same product. The scope restores the
-// caller's style afterwards; nothing outside the menu leaks.
+// caller's geometry afterwards and leaves the active palette's colours in
+// place, so changing the theme inside the menu applies everywhere too.
 struct StyleScope {
     ImGuiStyle old;
     StyleScope() : old(ImGui::GetStyle()) {
@@ -257,7 +258,13 @@ struct StyleScope {
         s.CellPadding = ImVec2(px(12), px(8));
         s.ScrollbarSize = px(12);
     }
-    ~StyleScope() { ImGui::GetStyle() = old; }
+    ~StyleScope() {
+        ImGui::GetStyle() = old;
+        // The palette can change while the menu is open. Put the caller's
+        // geometry back, but keep the live scheme so the play UI and the other
+        // overlays do not fall back to the colours from before the menu.
+        ui_theme::apply_colors(ImGui::GetStyle());
+    }
 };
 
 // A small rounded tag in a table row, for "restart" and the file checks.
@@ -1227,12 +1234,9 @@ void appearance_group(Menu& m) {
             row(m, "Hue", When::Live, "0 is red, 60 yellow, 120 green, 180 cyan, 240 blue and 300 magenta. The preview is live; the value is saved when the slider is released or stepped.");
             bool moved = false;
             double hue = ui_theme::hue();
-            if (slider(m, "##hue", &hue, 0.0, 359.0, 1.0, "%.0f°", &moved)) {
-                ui_theme::apply_palette(ui_theme::palette(), static_cast<int>(hue));
-                ini_put(m, kHueIni, std::to_string(static_cast<int>(hue)));
-            } else if (moved) {
-                ui_theme::apply_palette(ui_theme::palette(), static_cast<int>(hue));
-            }
+            const bool commit = slider(m, "##hue", &hue, 0.0, 359.0, 1.0, "%.0f°", &moved);
+            if (moved || commit) ui_theme::apply_palette(ui_theme::palette(), static_cast<int>(hue));
+            if (commit) ini_put(m, kHueIni, std::to_string(static_cast<int>(hue)));
         }
 
         row(m, "Reset accent", When::Live, "Return to the selected base theme's own accent. The base theme and any other launcher setting are left alone.");

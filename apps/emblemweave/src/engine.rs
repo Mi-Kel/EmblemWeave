@@ -1802,11 +1802,16 @@ fn build_dir_forced(root: &Path) -> Result<BuildDir, String> {
 ///
 /// Under the launcher every build stays in the data root, with no junction, external build folder or short-path retry
 /// in `%LOCALAPPDATA%\\EmblemWeaveBuild` or the temporary folder: the launcher moves, backs up and uninstalls only
-/// `{data}`, so a build tree outside it would be left behind. A path that is too long fails instead, and the last line
-/// says so; the launcher then tells the player to use a library folder with a shorter path or turn on long paths.
+/// `{data}`, so a build tree outside it would be left behind. A path that is too long fails instead, and the error tells
+/// the player to use a library folder with a shorter path or turn on long paths.
 fn launcher_build() -> bool {
     crate::platform::launcher_data_from(&|k| std::env::var(k).ok()).is_some()
 }
+
+/// What the player reads first when a build under RecompLauncher fails because the path is too long.
+const LAUNCHER_PATH_TOO_LONG_ADVICE: &str = "The game's folder path is too long for Windows to build in. In RecompLauncher, \
+     add a library folder with a shorter path (Settings → Games and Folders) and move the game there, or turn on \
+     Windows' long paths setting.";
 
 /// The final line a failed build prints under RecompLauncher when Windows refused a path as too long, or the failure
 /// looks like it. The launcher looks for "The filename or extension is too long" or "PathTooLongException" there.
@@ -3916,11 +3921,12 @@ pub fn build(
             .flatten()
             .and_then(|r| launcher_path_too_long_line(&e, &r));
         let Some(line) = line else { return e };
-        // The last line RecompLauncher reads: in the log, on stderr and at the end of the message.
+        // The exception line goes to the log and stderr. RecompLauncher only turns it into advice for a prepare
+        // step, and this build runs in EmblemWeave's window, so the error the player reads gives the advice itself.
         ctx.log(line.clone());
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "{line}");
-        format!("{e}\n\n{line}")
+        format!("{LAUNCHER_PATH_TOO_LONG_ADVICE}\n\n{e}")
     })
 }
 
@@ -8765,6 +8771,10 @@ mod tests {
         assert!(line.contains("PathTooLongException"), "{line}");
         assert!(line.contains("The filename or extension is too long"), "{line}");
         assert!(line.ends_with(r"C:\Games\EmblemWeave"), "{line}");
+        let advice = super::LAUNCHER_PATH_TOO_LONG_ADVICE;
+        assert!(advice.contains("library folder with a shorter path"), "{advice}");
+        assert!(advice.contains("long paths"), "{advice}");
+        assert!(!advice.contains('\n') && !advice.contains("  "), "{advice}");
         // A missing file counts only when the build folder is deep enough to hit the limit.
         let deep = PathBuf::from(format!(r"C:\{}\EmblemWeave", "a".repeat(140)));
         let missing = "fatal error: cannot open: No such file or directory";

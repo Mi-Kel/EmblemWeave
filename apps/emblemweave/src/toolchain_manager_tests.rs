@@ -254,6 +254,7 @@ fn test_build_event_emitter_warning_error_events() {
 
     emitter.warning(None, "global warning").unwrap();
     emitter.error(None, "global error", false).unwrap();
+    assert_eq!(emitter.warning_count(), 1);
 
     drop(emitter);
 

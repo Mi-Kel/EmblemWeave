@@ -347,6 +347,72 @@ fn verify_game_exe(root: &Path) -> Result<(), String> {
     ))
 }
 
+/// The completion summary from what the job actually reached. An active stage
+/// is the one that was running when a failure unwound; the job runner marks it
+/// failed later, so count it here. Cache and memory figures are not collected by
+/// the launcher and stay zero rather than being invented.
+fn build_summary(ctx: &Ctx, emitter: &BuildEventEmitter, success: bool) -> BuildSummary {
+    let (stages_completed, stages_failed) = ctx.stage_summary();
+    let failed = if success { 0 } else { stages_failed.max(1) };
+    BuildSummary {
+        stages_completed,
+        stages_failed: failed,
+        total_warnings: emitter.warning_count(),
+        total_errors: failed,
+        cache_hits: 0,
+        cache_misses: 0,
+        peak_memory_mb: 0,
+    }
+}
+
+/// Emits exactly one `build_completed` for a started build. `succeed` is called
+/// only after the final artifact check; every other return drops the guard and
+/// reports failure, so an early `?` cannot leave the structured stream without
+/// a verdict.
+struct BuildCompletion<'a> {
+    emitter: Arc<BuildEventEmitter>,
+    summary: Box<dyn Fn(bool) -> BuildSummary + 'a>,
+    completed: bool,
+}
+
+impl<'a> BuildCompletion<'a> {
+    fn new(emitter: Arc<BuildEventEmitter>, summary: impl Fn(bool) -> BuildSummary + 'a) -> Self {
+        Self {
+            emitter,
+            summary: Box::new(summary),
+            completed: false,
+        }
+    }
+
+    fn succeed(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.emitter
+            .build_completed(true, (self.summary)(true))
+            .ok();
+        self.completed = true;
+    }
+}
+
+impl Drop for BuildCompletion<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.emitter
+                .build_completed(false, (self.summary)(false))
+                .ok();
+        }
+    }
+}
+
+/// Verify the final artifact before the success event. A verification failure
+/// returns to the guard, which emits `build_completed(false)`.
+fn finish_build(root: &Path, completion: &mut BuildCompletion<'_>) -> Result<(), String> {
+    verify_game_exe(root)?;
+    completion.succeed();
+    Ok(())
+}
+
 /// What keeps Windows from starting `path`, phrased as the rest of a sentence; `None` when the file
 /// looks like a linked executable. Existence alone is not enough: a build script can create `fefw.exe`
 /// and exit 0 before the linker writes anything (0 bytes), and a full disk or an interrupted antivirus
@@ -3899,6 +3965,14 @@ pub fn build(
     };
     event_emitter.build_started(&fingerprint, build_config).ok();
 
+    // From here on every failure must end the structured stream with one
+    // build_completed(false). The guard also carries the summary closure so the
+    // event describes the stages this attempt actually reached.
+    let summary_emitter = event_emitter.clone();
+    let mut completion = BuildCompletion::new(event_emitter.clone(), move |success| {
+        build_summary(ctx, &summary_emitter, success)
+    });
+
     // Prepare build environment using ToolchainManager
     let resolved_env = toolchain_mgr.prepare_build_env().map_err(|e| e.to_string())?;
 
@@ -4788,17 +4862,10 @@ pub fn build(
         ));
     }
 
-    // Emit build completed event
-    let summary = BuildSummary {
-        stages_completed: 8,
-        stages_failed: 0,
-        total_warnings: 0,
-        total_errors: 0,
-        cache_hits: 0,
-        cache_misses: 0,
-        peak_memory_mb: 0,
-    };
-    event_emitter.build_completed(true, summary).ok();
+    finish_build(&root, &mut completion)?;
+    // The guard holds an emitter clone; release it before waiting for the
+    // consumer, or the channel stays open and the consumer waits for ever.
+    drop(completion);
 
     // The manager holds its own handle to the emitter. Dropping only the local one leaves the channel open, so
     // the consumer waits for an event that never comes and `join()` never returns: the build printed its last
@@ -4812,8 +4879,6 @@ pub fn build(
     }
     drop(consumer_handle);
 
-    // Nothing after the executable stage may turn a missing artifact into a successful build.
-    verify_game_exe(&root)?;
     Ok(JobResult::Engine(dir))
 }
 
@@ -6848,6 +6913,24 @@ struct LaunchWatch {
     /// Follow a `fefw.exe` that outlived the process the launcher started. Off in
     /// the unit test so a game running beside the test cannot be adopted.
     follow_game: bool,
+    /// How long the wrapper's exit waits for the game process it started. The
+    /// unit tests shorten it; Play uses the production grace period.
+    follow_grace: std::time::Duration,
+    /// Test seam for the game process lookup. Production leaves this `None` and
+    /// the watcher finds `fefw.exe` itself; a test supplies a process it controls.
+    find_game: Option<Box<dyn Fn() -> Option<u32> + Send>>,
+}
+
+impl LaunchWatch {
+    /// The game process a wrapper started, never an older instance. Tests replace
+    /// the lookup so both adoption branches can be driven with a real child.
+    fn game_process(&self) -> Option<u32> {
+        if let Some(find) = self.find_game.as_ref() {
+            return find();
+        }
+        crate::cheats::process::find(crate::cheats::GAME_EXE)
+            .filter(|pid| crate::crash_report::process_started_after(*pid, self.launched))
+    }
 }
 
 /// Whether a crash/fatal file was written at or after the launch. The engine
@@ -6922,15 +7005,19 @@ fn watch_game(child: std::process::Child, input: LaunchWatch) -> crate::crash_re
                         // A launcher or compatibility wrapper can create the game and exit first.
                         // Follow a fefw.exe that started after this launch, never an older instance.
                         let adopted = if input.follow_game {
-                            crate::crash_report::follow_after_exit(child_pid, || {
-                                crate::cheats::process::find(crate::cheats::GAME_EXE)
-                                    .filter(|pid| crate::crash_report::process_started_after(*pid, input.launched))
-                            })
+                            crate::crash_report::follow_after_exit(
+                                child_pid,
+                                input.follow_grace,
+                                || input.game_process(),
+                            )
                         } else {
                             None
                         };
                         if let Some(pid) = adopted {
                             adopted_pid = Some(pid);
+                            // The wrapper's status describes the wrapper, not the game
+                            // that outlived it: the adopted process has no readable code.
+                            exit_code = None;
                             current = None;
                             continue;
                         }
@@ -7295,6 +7382,8 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
                 .unwrap_or_else(|| dir.join(crate::crash_report::DIR_NAME)),
             native_evidence: true,
             follow_game: true,
+            follow_grace: crate::crash_report::ADOPT_GRACE,
+            find_game: None,
         },
     );
     Ok(())
@@ -7425,6 +7514,71 @@ mod tests {
         assert!(err.contains("fefw.exe") && err.contains("does not exist") && err.contains("Rebuild"), "{err}");
         let exe = write_exe(dir.path(), &minimal_pe());
         assert!(verify_game_exe(dir.path()).is_ok(), "{}", exe.display());
+    }
+
+    fn test_summary(success: bool) -> BuildSummary {
+        BuildSummary {
+            stages_completed: if success { 8 } else { 4 },
+            stages_failed: if success { 0 } else { 1 },
+            total_warnings: 1,
+            total_errors: if success { 0 } else { 1 },
+            cache_hits: 0,
+            cache_misses: 0,
+            peak_memory_mb: 0,
+        }
+    }
+
+    /// The final artifact check runs before the success event. When it fails,
+    /// the completion guard still ends the stream with exactly one failure
+    /// verdict and the stages the attempt reached, not a silent return.
+    #[test]
+    fn a_failed_final_check_announces_build_failure_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
+        let emitter = Arc::new(emitter);
+        let mut completion = BuildCompletion::new(emitter.clone(), test_summary);
+        let err = finish_build(dir.path(), &mut completion).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        drop(completion);
+
+        match events.try_recv().expect("the failure event is emitted") {
+            crate::toolchain_manager::BuildEvent::BuildCompleted {
+                success, summary, ..
+            } => {
+                assert!(!success);
+                assert_eq!(summary.stages_completed, 4);
+                assert_eq!(summary.stages_failed, 1);
+                assert_eq!(summary.total_warnings, 1);
+                assert_eq!(summary.total_errors, 1);
+            }
+            _ => panic!("expected build_completed"),
+        }
+        assert!(events.try_recv().is_err(), "exactly one completion event");
+    }
+
+    #[test]
+    fn a_verified_final_executable_announces_build_success_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write_exe(dir.path(), &minimal_pe());
+        let (emitter, events) = BuildEventEmitter::with_channel("test".to_string());
+        let emitter = Arc::new(emitter);
+        let mut completion = BuildCompletion::new(emitter.clone(), test_summary);
+        finish_build(dir.path(), &mut completion).unwrap();
+        drop(completion);
+
+        match events.try_recv().expect("the success event is emitted") {
+            crate::toolchain_manager::BuildEvent::BuildCompleted {
+                success, summary, ..
+            } => {
+                assert!(success);
+                assert_eq!(summary.stages_completed, 8);
+                assert_eq!(summary.stages_failed, 0);
+                assert_eq!(summary.total_warnings, 1);
+                assert_eq!(summary.total_errors, 0);
+            }
+            _ => panic!("expected build_completed"),
+        }
+        assert!(events.try_recv().is_err(), "exactly one completion event");
     }
 
     /// An existence check accepted the file a killed build leaves behind: `File::create` makes it, the linker
@@ -10735,6 +10889,8 @@ exit /b 0
             report_dir: dir.join("reports"),
             native_evidence: false,
             follow_game: false,
+            follow_grace: std::time::Duration::from_millis(150),
+            find_game: None,
         }
     }
 
@@ -10761,5 +10917,130 @@ exit /b 0
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("exited with code 7"), "{text}");
         assert_eq!(crate::crash_report::reports_in(&dir.path().join("reports")).len(), 1);
+    }
+
+    /// A wrapper can exit 0 before the process list shows the game it started.
+    /// Keeping that 0 classifies the wrapper as a normal exit and hides the
+    /// game's only crash evidence: an error line in fefw.log. The watcher must
+    /// poll for the game, discard the wrapper's code once it adopts it, and
+    /// report that log error.
+    #[cfg(windows)]
+    #[test]
+    fn the_watcher_adopts_a_zero_exit_wrapper_and_reports_the_games_log_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = std::process::Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .unwrap();
+        // A real process for the watcher to follow once the lookup finds it. It is
+        // named cmd, not fefw.exe, because the lookup below is the test seam.
+        let mut game = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let game_pid = game.id();
+        let mut input = watched_child(dir.path());
+        input.follow_game = true;
+        input.follow_grace = std::time::Duration::from_secs(2);
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finder_probes = probes.clone();
+        input.find_game = Some(Box::new(move || {
+            let probe = finder_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The first lookup misses, as it can while the process list catches up.
+            (probe > 0).then_some(game_pid)
+        }));
+        // The error is appended after the launch offset, and there is no crash
+        // artifact: the log line is the only evidence that this run failed.
+        input.from = std::fs::metadata(&input.log).unwrap().len();
+        let mut log = std::fs::read_to_string(&input.log).unwrap();
+        log.push_str("[  1.500] E fefw: runtime error: the game stopped after launch\n");
+        std::fs::write(&input.log, log).unwrap();
+
+        let result = watch_game(wrapper, input);
+        let _ = game.wait();
+
+        assert!(
+            probes.load(std::sync::atomic::Ordering::SeqCst) > 1,
+            "the watcher kept looking for the game during the grace period"
+        );
+        assert_eq!(
+            result.verdict.outcome,
+            crate::crash_report::Outcome::Unexpected
+        );
+        assert!(
+            result
+                .verdict
+                .reason
+                .contains("log has an error in the final lines"),
+            "{}",
+            result.verdict.reason
+        );
+        assert!(
+            !result.verdict.reason.contains("exited normally"),
+            "the wrapper's zero exit must not hide the log error: {}",
+            result.verdict.reason
+        );
+        let path = result
+            .written
+            .expect("the watcher wrote a report")
+            .expect("the report path exists");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("launcher followed a re-launched game process: yes"),
+            "{text}"
+        );
+        assert!(text.contains("exit code: (not available)"), "{text}");
+        assert!(
+            text.contains("runtime error: the game stopped after launch"),
+            "the only crash evidence must be in the report: {text}"
+        );
+        assert!(
+            !text.contains("the game exited normally with code 0"),
+            "{text}"
+        );
+    }
+
+    /// Without a game to adopt, the wrapper is the whole run: after the grace
+    /// period its own exit status is still what the report describes.
+    #[cfg(windows)]
+    #[test]
+    fn the_watcher_keeps_the_wrapper_exit_when_no_game_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "7"])
+            .spawn()
+            .unwrap();
+        let mut input = watched_child(dir.path());
+        input.follow_game = true;
+        input.follow_grace = std::time::Duration::from_millis(100);
+        input.find_game = Some(Box::new(|| None));
+
+        let result = watch_game(child, input);
+
+        assert_eq!(
+            result.verdict.outcome,
+            crate::crash_report::Outcome::Unexpected
+        );
+        assert!(
+            result.verdict.reason.contains("exited with code 7"),
+            "{}",
+            result.verdict.reason
+        );
+        let path = result
+            .written
+            .expect("the watcher wrote a report")
+            .expect("the report path exists");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("exited with code 7"), "{text}");
+        assert!(
+            text.contains("launcher followed a re-launched game process: no"),
+            "{text}"
+        );
+        assert_eq!(
+            crate::crash_report::reports_in(&dir.path().join("reports")).len(),
+            1
+        );
     }
 }

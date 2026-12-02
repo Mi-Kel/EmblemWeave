@@ -388,20 +388,124 @@ fn search_path() -> String {
     format!("{};{vcvars}", crate::toolchain::tool_path())
 }
 
-/// PATH-style lookup. `Command` resolves `cmake` to `cmake.exe` on its own;
-/// `Path::is_file` does not, so the extensions are tried here.
-fn which(exe: &str) -> Option<PathBuf> {
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.iter().any(|d| same_path(d, &dir)) {
+        dirs.push(dir);
+    }
+}
+
+/// The directories in the PATH the build uses, in lookup order and without
+/// duplicates. This is what [`ProgramSearch`] reports and what every detection
+/// checks; keeping one list means a diagnostic cannot say one thing while the
+/// detector does another.
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in search_path().split(';') {
+        let dir = dir.trim().trim_matches('"');
+        if !dir.is_empty() {
+            push_unique_dir(&mut dirs, PathBuf::from(dir));
+        }
+    }
+    dirs
+}
+
+/// The executable names Windows resolves through `PATHEXT`, in the order the
+/// Windows loader uses. On other platforms a program is named exactly.
+fn executable_names(exe: &str) -> Vec<String> {
     let mut names = vec![exe.to_string()];
-    if Path::new(exe).extension().is_none() {
-        for ext in ["exe", "cmd", "bat"] {
+    if Path::new(exe).extension().is_none() && cfg!(windows) {
+        for ext in ["com", "exe", "bat", "cmd"] {
             names.push(format!("{exe}.{ext}"));
         }
     }
-    search_path()
-        .split(';')
-        .filter(|d| !d.trim().is_empty())
-        .flat_map(|d| names.iter().map(move |n| Path::new(d).join(n)))
-        .find(|p| p.is_file())
+    names
+}
+
+/// One program lookup, with the exact directories and file names it tries.
+/// Keeping the list also lets `--check-toolchain` print the search instead of
+/// saying only "not found" (#147).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProgramSearch {
+    names: Vec<String>,
+    directories: Vec<PathBuf>,
+}
+
+impl ProgramSearch {
+    fn new(exe: &str, directories: Vec<PathBuf>) -> Self {
+        Self { names: executable_names(exe), directories }
+    }
+
+    fn find(&self) -> Option<PathBuf> {
+        for dir in &self.directories {
+            for name in &self.names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    fn describe(&self, label: &str) -> String {
+        let mut out = format!(
+            "{label} search:\n  executable names: {}\n  directories ({}):\n",
+            self.names.join(", "),
+            self.directories.len()
+        );
+        for dir in &self.directories {
+            out.push_str(&format!("    {}\n", dir.display()));
+        }
+        out
+    }
+}
+
+/// PATH-style lookup. `Command` resolves `cmake` to `cmake.exe` on its own;
+/// `Path::is_file` does not, so the extensions are tried here.
+fn which(exe: &str) -> Option<PathBuf> {
+    ProgramSearch::new(exe, search_dirs()).find()
+}
+
+/// The executable and every directory the NASM check tries. The directories
+/// are the build PATH plus the common installer layouts even when they do not
+/// exist yet, so installing NASM and pressing Check again does not require a
+/// launcher restart.
+fn nasm_search() -> ProgramSearch {
+    let mut dirs = search_dirs();
+    for dir in crate::toolchain::nasm_install_dirs() {
+        push_unique_dir(&mut dirs, dir);
+    }
+    ProgramSearch::new("nasm", dirs)
+}
+
+/// The full NASM diagnostic printed by `--check-toolchain`: every executable
+/// name, every directory in lookup order, and the result (or the install line
+/// to use when none of them contains NASM).
+pub fn nasm_search_report() -> String {
+    let search = nasm_search();
+    let mut out = search.describe("NASM");
+    match search.find() {
+        Some(path) => {
+            let version = run(&path, &["-v"]).and_then(|text| first_version(&text));
+            out.push_str(&format!(
+                "  result: found at {}{}\n",
+                path.display(),
+                version.map(|v| format!(" (version {v})")).unwrap_or_else(|| " (version could not be read)".into())
+            ));
+        }
+        None => out.push_str(
+            "  result: not found in any of those directories\n  install: winget install --id NASM.NASM --exact --accept-package-agreements --accept-source-agreements\n",
+        ),
+    }
+    out
 }
 
 fn run(program: &Path, args: &[&str]) -> Option<String> {
@@ -575,7 +679,15 @@ fn detect(dep: &'static Dep, bundled: Option<&Path>) -> Status {
         }
         Detect::Cmake => status_for(versioned("cmake", &["--version"]), dep.min_parts),
         Detect::Ninja => status_for(versioned("ninja", &["--version"]), dep.min_parts),
-        Detect::Nasm => status_for(versioned("nasm", &["-v"]), dep.min_parts),
+        Detect::Nasm => {
+            let search = nasm_search();
+            let found = search.find().and_then(|path| {
+                let text = run(&path, &["-v"])?;
+                let version = first_version(&text)?;
+                Some((version, Some(path)))
+            });
+            status_for(found, dep.min_parts)
+        }
         Detect::Git => status_for(versioned("git", &["--version"]), dep.min_parts),
         Detect::Pwsh => status_for(versioned("pwsh", &["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"]), dep.min_parts),
         Detect::Uv => status_for(versioned("uv", &["--version"]), dep.min_parts),
@@ -821,6 +933,33 @@ mod tests {
         assert!(!compare("1.9.9", &[2, 14]), "NASM 1 is older than 2.14");
         assert!(compare("anything", &[]), "no minimum means any version");
         assert!(!compare("not a version", &[1]));
+    }
+
+    /// #147 needs an answer that can be read from a report, not one that requires guessing which folders the
+    /// launcher tried. The test checks the same structure that drives detection: every name and every directory appears
+    /// in the report, and the first present candidate is the one returned.
+    #[test]
+    fn nasm_search_reports_every_directory_and_executable_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        let found_dir = temp.path().join("found");
+        std::fs::create_dir_all(&found_dir).unwrap();
+        let found = found_dir.join(if cfg!(windows) { "nasm.exe" } else { "nasm" });
+        std::fs::write(&found, b"").unwrap();
+
+        let search = ProgramSearch::new("nasm", vec![missing.clone(), found_dir.clone()]);
+        assert_eq!(search.find(), Some(found));
+        let report = search.describe("NASM");
+        for dir in [&missing, &found_dir] {
+            assert!(report.contains(&dir.display().to_string()), "{report}");
+        }
+        for name in &search.names {
+            assert!(report.contains(name), "{report}");
+        }
+        assert!(report.contains("directories (2)"), "{report}");
+
+        #[cfg(windows)]
+        assert_eq!(search.names, ["nasm", "nasm.com", "nasm.exe", "nasm.bat", "nasm.cmd"]);
     }
 
     #[test]

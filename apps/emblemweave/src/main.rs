@@ -2023,6 +2023,10 @@ fn check_toolchain_cli() -> i32 {
             row.status.detail()
         );
     }
+    // #147: a "not found" row without the lookup is not actionable. Print the
+    // exact names and directories NASM detection tried, including the common
+    // installer paths that are not on PATH.
+    println!("\n{}", crate::deps::nasm_search_report());
     let blocking = crate::deps::blocking(&rows);
     for row in &blocking {
         let install = match row.dep.install {

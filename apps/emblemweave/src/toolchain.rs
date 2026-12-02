@@ -269,7 +269,6 @@ fn build_tool_dirs() -> Vec<String> {
         dirs.push(root.join("dotnet").display().to_string());
         dirs.push(root.join("PowerShell").join("7").display().to_string());
         dirs.push(root.join("Git").join("cmd").display().to_string());
-        dirs.push(root.join("NASM").display().to_string());
     }
     // CMake bundled with Visual Studio lives here and reaches PATH only after `vcvars` runs. The dependency page runs it and the
     // build probe did not, so the page said "installed" while the build said "CMake was not found on PATH" (issue 30).
@@ -283,13 +282,117 @@ fn build_tool_dirs() -> Vec<String> {
         dirs.push(format!(r"{home}\scoop\shims"));
     }
     dirs.push(format!(r"{local}\Microsoft\WinGet\Links"));
-    dirs.push(format!(r"{local}\bin\NASM"));
     if let Ok(home) = std::env::var("USERPROFILE") {
         // `uv` and `uvx` install here, and nothing puts it on PATH for the
         // launcher's own process.
         dirs.push(format!(r"{home}\.local\bin"));
     }
-    dirs.into_iter().filter(|d| Path::new(d).is_dir()).collect()
+    let mut out: Vec<String> = Vec::new();
+    for dir in dirs.into_iter().filter(|d| Path::new(d).is_dir()) {
+        if !out.iter().any(|d| d.eq_ignore_ascii_case(&dir)) {
+            out.push(dir);
+        }
+    }
+    // NASM is commonly installed after the launcher starts. Keep every known
+    // NASM folder on the build PATH even when it does not exist yet, so a
+    // restart is not needed before Check again can find it. A nonexistent PATH
+    // entry is harmless to cmd and CMake.
+    for dir in nasm_install_dirs() {
+        let dir = dir.display().to_string();
+        if !out.iter().any(|d| d.eq_ignore_ascii_case(&dir)) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// Folders the usual NASM installers use on Windows. The caller decides which
+/// ones exist; [`build_tool_dirs`] keeps them all because a player can install
+/// NASM while the launcher is running, and [`crate::deps::nasm_search_report`]
+/// prints this exact list when NASM cannot be found.
+pub(crate) fn nasm_install_dirs() -> Vec<PathBuf> {
+    nasm_install_dirs_from(
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("USERPROFILE").map(PathBuf::from),
+        std::env::var_os("ProgramData").map(PathBuf::from),
+        std::env::var_os("SystemDrive").map(PathBuf::from).or_else(|| Some(PathBuf::from("C:"))),
+        &program_files_roots(),
+    )
+}
+
+fn push_nasm_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+fn nasm_install_dirs_from(
+    local: Option<PathBuf>,
+    home: Option<PathBuf>,
+    program_data: Option<PathBuf>,
+    system_drive: Option<PathBuf>,
+    program_files: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for root in program_files {
+        push_nasm_dir(&mut dirs, root.join("NASM"));
+        push_nasm_dir(&mut dirs, root.join("NASM").join("bin"));
+    }
+    if let Some(local) = local.filter(|p| !p.as_os_str().is_empty()) {
+        for dir in [
+            local.join("bin").join("NASM"),
+            local.join("bin"),
+            local.join("Programs").join("NASM"),
+            local.join("Programs").join("NASM").join("bin"),
+            local.join("NASM"),
+            local.join("NASM").join("bin"),
+            local.join("Microsoft").join("WinGet").join("Links"),
+        ] {
+            push_nasm_dir(&mut dirs, dir);
+        }
+    }
+    if let Some(home) = home.filter(|p| !p.as_os_str().is_empty()) {
+        for dir in [
+            home.join("NASM"),
+            home.join("NASM").join("bin"),
+            home.join("bin"),
+            home.join("scoop").join("shims"),
+            home.join("scoop").join("apps").join("nasm").join("current"),
+            home.join("scoop").join("apps").join("nasm").join("current").join("bin"),
+            home.join(".local").join("bin"),
+        ] {
+            push_nasm_dir(&mut dirs, dir);
+        }
+    }
+    if let Some(program_data) = program_data.filter(|p| !p.as_os_str().is_empty()) {
+        for dir in [
+            program_data.join("chocolatey").join("bin"),
+            program_data.join("chocolatey").join("lib").join("nasm").join("tools"),
+            program_data.join("NASM"),
+            program_data.join("NASM").join("bin"),
+        ] {
+            push_nasm_dir(&mut dirs, dir);
+        }
+    }
+    if let Some(drive) = system_drive.filter(|p| !p.as_os_str().is_empty()) {
+        let text = drive.to_string_lossy();
+        let root = if text.ends_with('\\') {
+            drive
+        } else {
+            PathBuf::from(format!("{text}\\"))
+        };
+        for dir in [
+            root.join("NASM"),
+            root.join("NASM").join("bin"),
+            root.join("tools").join("NASM"),
+            root.join("tools").join("NASM").join("bin"),
+            root.join("msys64").join("usr").join("bin"),
+            root.join("msys64").join("mingw64").join("bin"),
+        ] {
+            push_nasm_dir(&mut dirs, dir);
+        }
+    }
+    dirs
 }
 
 fn program_files_x86() -> PathBuf {
@@ -1438,5 +1541,37 @@ SOME_MISSING:STRING=value-NOTFOUND
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let said = String::from_utf8_lossy(&out.stdout).to_lowercase();
         assert!(said.contains("cmake version"), "{said}");
+    }
+
+    /// #147: the diagnostic must cover the folders NASM's own installer,
+    /// winget, Chocolatey, Scoop and the common manual layouts use. This is a
+    /// pure list test, so it does not depend on which of them exist on the
+    /// machine running the suite.
+    #[cfg(windows)]
+    #[test]
+    fn nasm_install_dirs_cover_common_windows_locations() {
+        let dirs = nasm_install_dirs_from(
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local")),
+            Some(PathBuf::from(r"C:\Users\me")),
+            Some(PathBuf::from(r"C:\ProgramData")),
+            Some(PathBuf::from(r"D:\")),
+            &[PathBuf::from(r"C:\Program Files"), PathBuf::from(r"C:\Program Files (x86)")],
+        );
+        for want in [
+            r"C:\Program Files\NASM",
+            r"C:\Program Files\NASM\bin",
+            r"C:\Program Files (x86)\NASM",
+            r"C:\Users\me\AppData\Local\bin\NASM",
+            r"C:\Users\me\AppData\Local\Programs\NASM",
+            r"C:\Users\me\NASM",
+            r"C:\Users\me\scoop\shims",
+            r"C:\ProgramData\chocolatey\bin",
+            r"C:\ProgramData\chocolatey\lib\nasm\tools",
+            r"D:\NASM",
+            r"D:\tools\NASM",
+            r"D:\msys64\mingw64\bin",
+        ] {
+            assert!(dirs.iter().any(|d| d == &PathBuf::from(want)), "missing {want:?} in {dirs:?}");
+        }
     }
 }

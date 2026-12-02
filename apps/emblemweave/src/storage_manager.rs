@@ -587,34 +587,79 @@ impl StorageManager {
 
 /// Get free disk space for a path
 fn get_free_space(path: &Path) -> Result<u64> {
+    disk_space(path).map(|(free, _)| free)
+}
+
+/// The nearest folder at or above `path` that exists. A first build's output folder, or a cache
+/// that has not been created yet, still belongs to a filesystem, and that is the one whose free
+/// space matters.
+fn existing_parent(path: &Path) -> Result<PathBuf> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return Err(anyhow::anyhow!("no existing folder above {}", path.display()));
+        }
+    }
+    Ok(probe)
+}
+
+/// Free and total bytes on the filesystem holding `path`.
+///
+/// Both platforms answer for real: Windows through `GetDiskFreeSpaceExW`, Unix through
+/// `statvfs`. An earlier Unix path returned `u64::MAX` as "we cannot tell", which silently
+/// disabled every low-space check on Linux.
+pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use std::ffi::OsStr;
-        let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+        use std::os::windows::ffi::OsStrExt;
+        let probe = existing_parent(path)?;
+        let wide: Vec<u16> = OsStr::new(&probe).encode_wide().chain(Some(0)).collect();
         let mut free_bytes: u64 = 0;
         let mut total_bytes: u64 = 0;
         let mut total_free_bytes: u64 = 0;
-        unsafe {
-            let success = windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+        let success = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
                 wide.as_ptr(),
                 &mut free_bytes,
                 &mut total_bytes,
                 &mut total_free_bytes,
-            );
-            if success == 0 {
-                return Err(anyhow::anyhow!("GetDiskFreeSpaceExW failed"));
-            }
+            )
+        };
+        if success == 0 {
+            return Err(anyhow::anyhow!(
+                "GetDiskFreeSpaceExW({}): {}",
+                probe.display(),
+                std::io::Error::last_os_error()
+            ));
         }
-        Ok(free_bytes)
+        Ok((free_bytes, total_bytes))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        use std::fs;
-        let metadata = fs::metadata(path)?;
-        // On Unix, we can't easily get free space for a specific path
-        // Return a large number to not trigger cleanup
-        Ok(u64::MAX)
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let probe = existing_parent(path)?;
+        let name = CString::new(probe.as_os_str().as_bytes())
+            .map_err(|_| anyhow::anyhow!("{} contains a NUL byte", probe.display()))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(name.as_ptr(), &mut stat) } != 0 {
+            return Err(anyhow::anyhow!(
+                "statvfs({}): {}",
+                probe.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let unit = if stat.f_frsize == 0 { stat.f_bsize } else { stat.f_frsize } as u64;
+        Ok((
+            (stat.f_bavail as u64).saturating_mul(unit),
+            (stat.f_blocks as u64).saturating_mul(unit),
+        ))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Err(anyhow::anyhow!("this platform does not report free space"))
     }
 }
 
@@ -1088,6 +1133,34 @@ mod phase_d_tests {
         assert!(result.dry_run);
         assert_eq!(result.bytes_freed, 0);
         // In dry run, no items should actually be removed
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_free_space_is_read_from_the_filesystem() {
+        let dir = tempdir().unwrap();
+        let (free, total) = disk_space(dir.path()).unwrap();
+        assert!(free > 0, "a real filesystem reports some free space");
+        assert!(total >= free, "total cannot be smaller than available");
+        assert_ne!(free, u64::MAX, "the old Unix stub is gone");
+        // Two statvfs calls, not one: another process can write to the filesystem between them (CI runs
+        // share a disk), so compare within a tolerance instead of for exact equality.
+        let again = get_free_space(dir.path()).unwrap();
+        assert_ne!(again, u64::MAX, "the wrapper must not fall back to the old stub");
+        let tolerance = (free / 100).max(16 * 1024 * 1024);
+        assert!(
+            again.abs_diff(free) <= tolerance,
+            "free space {again} and {free} differ by more than 1%"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_space_for_a_folder_that_does_not_exist_yet_uses_its_parent() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("build").join("not-created-yet");
+        let (free, _) = disk_space(&missing).unwrap();
+        assert!(free > 0);
     }
 
     #[test]

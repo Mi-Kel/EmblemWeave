@@ -6,9 +6,11 @@
 #include "nxrt/diag.h"
 
 #include <windows.h>
+#include <dbghelp.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <csignal>
 #include <cstdarg>
 #include <cstdint>
@@ -51,6 +53,34 @@ constexpr DWORD kInvalidCrtParamCode = 0xC0000417u;
 constexpr size_t kMaxHostFrames = 32;
 constexpr int kMaxGuestFrames = 24;
 constexpr DWORD kOverflowWaitMs = 30000;
+constexpr DWORD kMinidumpWaitMs = 5000;
+
+// The stable names in the report's structured-error line and `crash_error_name`.
+// Keep them lower-case and unchanged once published: support tooling keys on them.
+const char* error_name(DWORD code) {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION: return "access_violation";
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: return "array_bounds_exceeded";
+        case EXCEPTION_BREAKPOINT: return "breakpoint";
+        case EXCEPTION_DATATYPE_MISALIGNMENT: return "misaligned_access";
+        case EXCEPTION_FLT_DIVIDE_BY_ZERO: return "float_divide_by_zero";
+        case EXCEPTION_FLT_INVALID_OPERATION: return "float_invalid_operation";
+        case EXCEPTION_ILLEGAL_INSTRUCTION: return "illegal_instruction";
+        case EXCEPTION_IN_PAGE_ERROR: return "in_page_error";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO: return "integer_divide_by_zero";
+        case EXCEPTION_PRIV_INSTRUCTION: return "privileged_instruction";
+        case EXCEPTION_STACK_OVERFLOW: return "stack_overflow";
+        case kTrapCode: return "guest_trap";
+        case kUntranslatedCode: return "untranslated_instruction";
+        case kGuestBreakCode: return "guest_break";
+        case kHeapCorruptionCode: return "heap_corruption";
+        case kFailFastCode: return "fail_fast";
+        case kInvalidCrtParamCode: return "invalid_crt_parameter";
+        case 0xC0000135u: return "dll_not_found";
+        case 0xC0000142u: return "dll_init_failed";
+        default: return "unknown";
+    }
+}
 
 std::mutex g_install_mu;
 bool g_installed = false;
@@ -60,6 +90,8 @@ void* g_veh = nullptr;
 // Options copied at install time and read by the handler.
 bool g_path_given = false;  // false: default "<exe>_crash.txt" next to the exe; true with "" : no file
 std::string g_path;
+bool g_minidump = false;     // [diag] minidump and a path validated at install
+std::string g_minidump_path;
 bool g_terminate = true;
 uint32_t g_exit_code = 4;
 void (*g_on_report)(const char*, void*) = nullptr;
@@ -185,6 +217,9 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
                 static_cast<unsigned long>(tid));
     }
     appendf(out, "  in %s\n", symbols_describe(rip).c_str());
+    appendf(out, "  runtime session: %s\n", diag_session_id());
+    appendf(out, "structured error: error=windows_exception:0x%08lX name=%s\n",
+            static_cast<unsigned long>(rec->ExceptionCode), error_name(rec->ExceptionCode));
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
         const ULONG_PTR kind = rec->ExceptionInformation[0];
         const char* what = kind == 0 ? "reading" : kind == 1 ? "writing" : kind == 8 ? "executing" : "accessing";
@@ -268,6 +303,12 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
                 static_cast<unsigned long>(t.host_tid), static_cast<unsigned long long>(t.guest_tid), lrbuf);
     }
 
+    // Recent lifecycle events: the last subsystem that changed state, mods that loaded or declined, watchdog activity.
+    out += "recent runtime events (oldest first):\n";
+    const std::vector<std::string> events = diag_recent_events();
+    if (events.empty()) out += "  (none)\n";
+    for (const auto& e : events) appendf(out, "  %s\n", e.c_str());
+
     // Recent files, oldest first.
     const std::vector<std::string> files = diag_recent_files();
     out += "last files opened (oldest first):\n";
@@ -308,8 +349,87 @@ std::string likely_cause() {
     return out;
 }
 
-// Log block, report file, stderr, then the on_report callback. Terminating is the caller's decision.
-void emit(const std::string& report) {
+// <report>.dmp: replace a final .txt, otherwise append the suffix.
+std::string minidump_path_for(std::string report) {
+    if (report.size() >= 4) {
+        std::string tail = report.substr(report.size() - 4);
+        for (char& c : tail) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (tail == ".txt") report.resize(report.size() - 4);
+    }
+    return report + ".dmp";
+}
+
+bool minidump_folder_exists(const std::string& path) {
+    const size_t slash = path.find_last_of("\\/");
+    std::string folder = slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+    if (folder.empty()) folder = ".";
+    const DWORD attr = GetFileAttributesA(folder.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// One dump at a time: the crash handler serialises reports. The exception
+// record and context are copied here because MiniDumpWriteDump runs on a
+// helper thread while the faulting thread waits.
+struct MinidumpJob {
+    EXCEPTION_RECORD record{};
+    CONTEXT context{};
+    EXCEPTION_POINTERS pointers{};
+    DWORD thread_id = 0;   // the faulting thread, which MiniDumpWriteDump needs in its exception information
+    char path[1024] = {};
+    LONG ok = 0;
+};
+MinidumpJob g_minidump_job;
+
+DWORD WINAPI minidump_thread(LPVOID param) {
+    auto* job = static_cast<MinidumpJob*>(param);
+    HANDLE file = CreateFileA(job->path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        InterlockedExchange(&job->ok, 0);
+        return 0;
+    }
+    const auto type = static_cast<MINIDUMP_TYPE>(MiniDumpNormal | MiniDumpWithThreadInfo);
+    MINIDUMP_EXCEPTION_INFORMATION exception{};
+    exception.ThreadId = job->thread_id;
+    exception.ExceptionPointers = &job->pointers;
+    exception.ClientPointers = FALSE;
+    const BOOL written = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, type, &exception, nullptr, nullptr);
+    CloseHandle(file);
+    if (!written) DeleteFileA(job->path);   // never leave a partial dump that looks usable
+    InterlockedExchange(&job->ok, written ? 1 : 0);
+    return 0;
+}
+
+// Best effort: the text report is already on disk before this is called. A
+// failed or hung dump must not delay termination indefinitely or change the
+// exit code, so a helper thread is given a bounded time to finish.
+bool write_minidump(EXCEPTION_POINTERS* ep, DWORD thread_id) {
+    if (!g_minidump || g_minidump_path.empty() || !ep || !ep->ExceptionRecord || !ep->ContextRecord) return false;
+    g_minidump_job.record = *ep->ExceptionRecord;
+    g_minidump_job.context = *ep->ContextRecord;
+    g_minidump_job.pointers.ExceptionRecord = &g_minidump_job.record;
+    g_minidump_job.pointers.ContextRecord = &g_minidump_job.context;
+    g_minidump_job.thread_id = thread_id;
+    std::snprintf(g_minidump_job.path, sizeof g_minidump_job.path, "%s", g_minidump_path.c_str());
+    InterlockedExchange(&g_minidump_job.ok, 0);
+    HANDLE thread = CreateThread(nullptr, 256 * 1024, minidump_thread, &g_minidump_job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!thread) {
+        NXLOG_W("crash", "minidump could not start a writer thread; the text report is already written");
+        return false;
+    }
+    const DWORD waited = WaitForSingleObject(thread, kMinidumpWaitMs);
+    if (waited != WAIT_OBJECT_0) {
+        CloseHandle(thread);
+        NXLOG_W("crash", "minidump timed out after %lu ms; the text report is already written", static_cast<unsigned long>(kMinidumpWaitMs));
+        return false;
+    }
+    CloseHandle(thread);
+    const bool ok = InterlockedCompareExchange(&g_minidump_job.ok, 0, 0) != 0;
+    if (!ok) NXLOG_W("crash", "minidump could not be written; the text report is already written");
+    return ok;
+}
+
+// Log block, report file, optional minidump, stderr, then the on_report callback. Terminating is the caller's decision.
+void emit(const std::string& report, EXCEPTION_POINTERS* ep = nullptr, DWORD thread_id = 0) {
     const std::string cause = likely_cause();
     const std::string text = cause.empty() ? report : cause + "\n" + report;
     for (size_t pos = 0; pos < text.size();) {
@@ -318,9 +438,14 @@ void emit(const std::string& report) {
         NXLOG_E("crash", "%.*s", static_cast<int>(eol - pos), text.data() + pos);
         pos = eol + 1;
     }
+    if (ep && ep->ExceptionRecord) {
+        log_errorf(LogLevel::Error, "crash", "windows_exception", ep->ExceptionRecord->ExceptionCode,
+                   "structured error: name=%s session=%s", error_name(ep->ExceptionRecord->ExceptionCode), diag_session_id());
+    }
     log_flush();
     const std::string path = g_path_given ? g_path : default_report_path();
     if (!path.empty()) write_file(path, text);
+    write_minidump(ep, thread_id ? thread_id : GetCurrentThreadId());
     std::fwrite(text.data(), 1, text.size(), stderr);
     std::fflush(stderr);
     if (g_on_report) g_on_report(text.c_str(), g_user);
@@ -357,14 +482,15 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
         leave_handler();
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    emit(build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId()));
+    emit(build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId()), ep);
     if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
     leave_handler();
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 DWORD WINAPI overflow_thread(LPVOID) {
-    emit(build_report(&g_ov_rec, &g_ov_ctx, g_ov_tid));
+    EXCEPTION_POINTERS ep{&g_ov_rec, &g_ov_ctx};
+    emit(build_report(&g_ov_rec, &g_ov_ctx, g_ov_tid), &ep, g_ov_tid);
     if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
     return 0;
 }
@@ -377,11 +503,12 @@ void raw_heap_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx) {
     size_t n = 0;
     auto put = [&](int w) { if (w > 0) n = std::min(cap - 1, n + static_cast<size_t>(w)); };
     put(std::snprintf(buf, cap, "HOST EXCEPTION 0x%08lX (HEAP CORRUPTION) at host address 0x%llx on thread tid %lu\n"
+                      "structured error: error=windows_exception:0x%08lX name=heap_corruption\n"
                       "  the process heap was found damaged; this short report was written first, without the heap.\n"
                       "  The damage was done earlier, elsewhere: the frames below are where it was noticed.\n"
                       "host call stack (innermost first):\n",
                       static_cast<unsigned long>(rec->ExceptionCode), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rec->ExceptionAddress)),
-                      static_cast<unsigned long>(GetCurrentThreadId())));
+                      static_cast<unsigned long>(GetCurrentThreadId()), static_cast<unsigned long>(rec->ExceptionCode)));
     uint64_t frames[kMaxHostFrames] = {};
     const size_t nframes = detail::capture_stack(cx, frames, kMaxHostFrames);
     for (size_t i = 0; i < nframes && n < cap - 160; ++i) {
@@ -426,7 +553,7 @@ LONG heap_corruption(EXCEPTION_POINTERS* ep) {
     const std::string text = build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId());
     const std::string path = g_path_given ? g_path : default_report_path();
     if (!path.empty()) write_file(path, text);
-    emit(text);
+    emit(text, ep);
     if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
     leave_handler();
     return EXCEPTION_CONTINUE_SEARCH;
@@ -441,7 +568,8 @@ void report_runtime_failure(const char* what, DWORD code) {
     rec.ExceptionAddress = reinterpret_cast<void*>(static_cast<uintptr_t>(cx.Rip));
     enter_handler();
     g_failure_what = what;
-    emit(build_report(&rec, &cx, GetCurrentThreadId()));
+    EXCEPTION_POINTERS ep{&rec, &cx};
+    emit(build_report(&rec, &cx, GetCurrentThreadId()), &ep);
     if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
     g_failure_what = nullptr;
     leave_handler();
@@ -519,6 +647,7 @@ LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
 
 void crash_install(const CrashOptions& opt) {
     std::lock_guard<std::mutex> lk(g_install_mu);
+    (void)diag_session_id();   // generate the id now: the handler must not have to allocate it while the heap may be damaged
     g_path_given = opt.report_path != nullptr;
     g_path = opt.report_path ? opt.report_path : "";
     g_terminate = opt.terminate;
@@ -528,6 +657,20 @@ void crash_install(const CrashOptions& opt) {
     {
         const std::string p = g_path_given ? g_path : default_report_path();
         std::snprintf(g_raw_path, sizeof g_raw_path, "%s", p.size() < sizeof g_raw_path ? p.c_str() : "");
+    }
+    g_minidump = false;
+    g_minidump_path.clear();
+    if (config_get_bool("diag", "minidump", false)) {
+        const std::string report = g_path_given ? g_path : default_report_path();
+        const std::string dump = report.empty() ? std::string() : minidump_path_for(report);
+        if (report.empty() || dump.size() >= sizeof g_minidump_job.path || !minidump_folder_exists(dump)) {
+            NXLOG_W("crash", "[diag] minidump is on but %s is not a usable path; the text report is unaffected",
+                    dump.empty() ? "(no report path)" : dump.c_str());
+        } else {
+            g_minidump = true;
+            g_minidump_path = dump;
+            NXLOG_I("crash", "[diag] minidump enabled: %s", g_minidump_path.c_str());
+        }
     }
     if (g_installed) return;
     if (g_terminate && !g_heap_watch_event) {
@@ -567,6 +710,10 @@ std::string crash_build_report(void* exception_pointers) {
 }
 
 std::string crash_report_path() { return g_path_given ? g_path : default_report_path(); }
+
+std::string crash_minidump_path() { return g_minidump ? g_minidump_path : std::string(); }
+
+const char* crash_error_name(uint32_t code) { return error_name(static_cast<DWORD>(code)); }
 
 void crash_set_hint(const char* text) {
     std::lock_guard<std::mutex> lk(g_install_mu);

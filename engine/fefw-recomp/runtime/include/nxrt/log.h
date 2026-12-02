@@ -16,10 +16,14 @@ struct LogOptions {
     bool to_stderr = true;           // mirror lines at Warn and above to stderr (everything with stderr_all)
     bool stderr_all = false;
     bool keep_previous = true;       // rename an existing log to <path>.prev first
+    int max_mb = 64;                 // start a new file at this many MiB (0 = no size limit); [log] max_mb
+    int backups = 2;                 // keep <path>.1 .. <path>.N (0..32); [log] backups
 };
 
 // Initialise (or re-initialise: closes the old file). Reads NXRT_LOG (path) and NXRT_LOG_LEVEL (error|warn|info|debug|trace
-// or 0..4) from the environment over `opt`, then the [log] level/path keys of the config (see config.h) if loaded before.
+// or 0..4) from the environment over `opt`, then the [log] level/path/max_mb/backups keys of the config (see config.h) if
+// loaded before. Size rotation keeps the active file plus `backups` numbered files; `keep_previous` still moves the file
+// that existed at start-up to <path>.prev. With max_mb = 0 the log grows without a size limit.
 // Calling logf before log_init initialises with defaults.
 void log_init(const LogOptions& opt = {});
 void log_shutdown();                   // flush and close the file
@@ -43,6 +47,13 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap);
 void logf(LogLevel l, const char* tag, const char* fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 3, 4)))
+#endif
+    ;
+// Like logf, with a stable machine-readable field appended to the same line: ` error=<domain>:0x<8 hex>`.
+// The normal line prefix and any ordinary logf line are unchanged; the field is only added by this entry point.
+void log_errorf(LogLevel l, const char* tag, const char* domain, uint32_t code, const char* fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 5, 6)))
 #endif
     ;
 

@@ -15,8 +15,8 @@ Rules:
 |---|---|---|---|---|---|
 | `log` | `path` | `nxrt.log` | `NXRT_LOG_PATH` | `src/diag/log.cpp` | Log file. An empty value writes no file. |
 | `log` | `level` | `info` | `NXRT_LOG_LEVEL` | `src/diag/log.cpp` | Lowest level written: `error`, `warn`, `info`, `debug`, `trace`, or `0` to `4`. An unrecognised value keeps the level set in code. |
-| `NXRT_MENUMOUSE_LOG` | `src/gfx/play/menu_mouse.cpp` | Menu pointer debugging: `1` logs what the pointer hits and does, `2` also every widget it looks at, `3` also the parts of each button's box. |
-| `NXRT_MENUMOUSE_DUMP` | `src/gfx/play/menu_mouse.cpp` | Logs every widget of each older GUI frame (pause screen, options, map) once: type, name, position, size and where the frame's camera puts it. |
+| `log` | `max_mb` | `64` | `NXRT_LOG_MAX_MB` | `src/diag/log.cpp` | Size cap for one log file in MiB. When the next line would pass it, the log rotates: `<path>.<backups>` ... `<path>.1` are shifted and the active file restarts. `0` disables size rotation (the log grows without limit). Values are clamped to 0..1048576. The cap is checked before a line, so one line can carry the file just past it. |
+| `log` | `backups` | `2` | `NXRT_LOG_BACKUPS` | `src/diag/log.cpp` | Number of numbered rotated files kept beside the active log (`<path>.1` is the newest). `0` discards the rotated data; the value is clamped to 0..32. The separate `<path>.prev` file, written at the previous start, is not one of these and is replaced at the next start. |
 | `memory` | `heap_gb` | `6` | `NXRT_MEMORY_HEAP_GB` | `src/mem/memory.cpp` | Heap section reserve in GiB, from 1 to 1024. Out of range: a warning is logged and 6 is used. Read only when `mem::Config.heap_reserve` is 0. |
 | `memory` | `heap_section` | `auto` | `NXRT_MEMORY_HEAP_SECTION` | `src/mem/memory.cpp` | `auto`: the heap is a pagefile-backed section, except under Wine (Proton, SteamOS), where it is private memory: Wine backs sections with shared files and Linux GPU drivers import only anonymous memory, so with a section no memory pool reached the GPU (every draw read the dummy buffer: a black picture). `1`, `true`, `on`, `yes`: always a section. `0`, `false`, `off`, `no`: always private memory (to try the Wine path on Windows). Any other value logs a warning and uses `auto`. Case-insensitive. Without a section there are no alias views and no private views: pools import at their own address and `pool_mirror` is off. |
 | `memory` | `app_memory_mb` | `0` (= 3285, 0xCD500000 bytes) | `NXRT_MEMORY_APP_MEMORY_MB` | `src/kernel/svc_info.cpp`, `svc_memory.cpp` | Physical memory the process is told it has: GetInfo TotalMemorySize, and the ceiling of SetHeapSize together with the module images and 64 MiB. |
@@ -73,6 +73,7 @@ Rules:
 | `nvn` | `astc_gpu_fail_test` | `false` | `NXRT_NVN_ASTC_GPU_FAIL_TEST` | `src/gfx/nvn/nvn_astc_gpu.cpp` | Test aid: the self-test of `[gfx] astc_gpu` fails, so the run takes the fallback of a device that cannot use it (the CPU transcoder). |
 | `nvn` | `astc_gpu_slow` | `1` | `NXRT_NVN_ASTC_GPU_SLOW` | `src/gfx/nvn/nvn_astc_gpu.cpp` | Test aid: the budget, the bands and the `auto` cache choice of `[gfx] astc_gpu` see a GPU this many times slower than the one measured (20: nearly every texture is queued, cut into 64 KiB-texel bands and stored). |
 | `diag` | `watchdog_seconds` | `10` | `NXRT_DIAG_WATCHDOG_SECONDS` | `src/diag/watchdog.cpp` | Freeze threshold in seconds. Zero or negative disables the watchdog. Read only when the start call passes no value. |
+| `diag` | `minidump` | `false` | `NXRT_DIAG_MINIDUMP` | `src/diag/crash.cpp` | Write an optional Windows minidump beside the text crash report: `report.txt` becomes `report.dmp` (a non-`.txt` report gets `.dmp` appended). The folder is checked when the handler is installed; the dump is written after the text report and before termination, on a helper thread with a 5 s bound. A failed or timed-out write only logs a warning: the text report and exit code are unchanged. Ignored on Linux and other non-Windows builds. |
 | `diag` | `freeze_resample_s` | `0` | `NXRT_DIAG_FREEZE_RESAMPLE_S` | `src/diag/watchdog.cpp` | When the watchdog fires, wait this many seconds and dump every thread again if there is still no frame tick (a second sample tells a stalled thread from a busy one). 0 = one dump. The sweep sets 4. |
 | `diag` | `soak_csv` | empty | `NXRT_DIAG_SOAK_CSV` | `src/diag/gauge.cpp` | Path of a file that receives one JSON line every `soak_interval_s` seconds for long-session monitoring: working set, private bytes, handles, threads, frame times of the window, and every gauge the runtime registers (live Vulkan objects, NVN objects, cache sizes, kernel tables, audio and movie queues). Empty: off, nothing runs. While it is set, every submission of the game also writes two GPU timestamps: `nvn.cnt.gpu_us` is the GPU time of its submissions (overlaps counted once; per frame = delta / frames), with the `nvn.cnt.*` work counts the way to tell video memory paging from GPU work that grows. Read the file with `soak_report.py` (local test script). |
 | `diag` | `load_census` | `1` | `NXRT_DIAG_LOAD_CENSUS` | `src/gfx/nvn/nvn_replay.cpp`, `nvn_objects.cpp`, `nvn_gpu_pool.cpp`, `nvn_gpu_texture.cpp` | `nvn.census` log lines when a load starts (the frame limiter's loading detection) and 20 s after it ends: the live game memory pools by kind and the bytes where two of them overlap; their host imports, copy buffers and device-local copies; the texture images by kind, by when a pool descriptor or binding last asked for them, whether they sit in a texture pool and when they were last registered there, and images the game no longer holds (orphans, storage in no pool, storage reused by a newer texture); video memory by images and buffers. Each value with its change since the last census. One walk of the live textures and pools on the render thread per load (a few ms). `2`: also hashes the stored bytes of each CPU-filled texture to count duplicate copies (about a second per census). `0`: off. Read once. |
@@ -668,6 +669,8 @@ These variables are read with `getenv`, outside the key lookup.
 | `NXRT_INI` | `src/core/runtime.cpp` | Ini file path. Used only when `InitOptions.ini_path` is null. |
 | `NXRT_LOG` | `src/diag/log.cpp` | Log file path. Overrides `[log] path`, `NXRT_LOG_PATH` and the path set in code. |
 | `NXRT_LOG_LEVEL` | `src/diag/log.cpp` | Log level. Overrides `[log] level`. It is also the variable for that key, listed above. |
+| `NXRT_MENUMOUSE_LOG` | `src/gfx/play/menu_mouse.cpp` | Menu pointer debugging: `1` logs what the pointer hits and does, `2` also every widget it looks at, `3` also the parts of each button's box. |
+| `NXRT_MENUMOUSE_DUMP` | `src/gfx/play/menu_mouse.cpp` | Logs every widget of each older GUI frame (pause screen, options, map) once: type, name, position, size and where the frame's camera puts it. |
 
 ## Sample nxrt.ini
 
@@ -680,6 +683,8 @@ Every key at its default value. Lines starting with `;` are comments.
 [log]
 path = nxrt.log
 level = info
+max_mb = 64
+backups = 2
 
 [memory]
 heap_gb = 6
@@ -688,6 +693,7 @@ poll_ms = 250
 
 [diag]
 watchdog_seconds = 10
+minidump = false
 
 [sched]
 console_cores = true

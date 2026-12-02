@@ -12,6 +12,7 @@
 #include "nxrt/platform.h"
 
 #include <atomic>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +42,9 @@ bool g_stderr_all = false;
 uint64_t g_counts[kLevelCount] = {};
 unsigned g_since_flush = 0;
 int64_t g_t0 = 0;           // platform::now_ns() at log_init
+uint64_t g_bytes = 0;       // bytes written to the active file (CRLF counted conservatively)
+uint64_t g_max_bytes = 0;   // 0 = no size rotation
+int g_backups = 0;          // numbered files kept by size rotation
 
 thread_local char t_name[64] = {};
 
@@ -50,6 +54,8 @@ struct Resolved {
     bool to_stderr;
     bool stderr_all;
     bool keep_previous;
+    int max_mb;
+    int backups;
 };
 
 // Final settings: env > [log] config keys > options. Reads config, so it must be called without g_mu held.
@@ -60,6 +66,8 @@ Resolved resolve(const LogOptions& opt) {
     r.to_stderr = opt.to_stderr;
     r.stderr_all = opt.stderr_all;
     r.keep_previous = opt.keep_previous;
+    r.max_mb = std::clamp(opt.max_mb, 0, 1048576);
+    r.backups = std::clamp(opt.backups, 0, 32);
     if (const char* e = std::getenv("NXRT_LOG")) {
         r.path = e;
     } else if (config_has("log", "path")) {
@@ -71,6 +79,9 @@ Resolved resolve(const LogOptions& opt) {
         std::string lv = config_get_str("log", "level");
         r.level = log_parse_level(lv.c_str(), r.level);
     }
+    // max_mb/backups have no direct getenv branch: config_get_int already applies NXRT_LOG_MAX_MB / NXRT_LOG_BACKUPS.
+    r.max_mb = static_cast<int>(std::clamp<int64_t>(config_get_int("log", "max_mb", r.max_mb), 0, 1048576));
+    r.backups = static_cast<int>(std::clamp<int64_t>(config_get_int("log", "backups", r.backups), 0, 32));
     return r;
 }
 
@@ -82,6 +93,28 @@ void rotate_previous(const std::string& path) {
     std::string prev = path + ".prev";
     std::remove(prev.c_str());
     std::rename(path.c_str(), prev.c_str());
+}
+
+std::string backup_path(const std::string& path, int index) {
+    return path + "." + std::to_string(index);
+}
+
+// Bounded size rotation: <path> -> <path>.1 -> ... -> <path>.N. A .prev left by keep_previous is outside this chain (it is
+// the log from the previous start, so it is kept even when the current run rotates many times).
+void rotate_size(const std::string& path, int backups) {
+    if (backups <= 0) {
+        std::remove(path.c_str());
+        return;
+    }
+    std::remove(backup_path(path, backups).c_str());
+    for (int i = backups - 1; i >= 1; --i) {
+        const std::string from = backup_path(path, i);
+        const std::string to = backup_path(path, i + 1);
+        std::remove(to.c_str());
+        std::rename(from.c_str(), to.c_str());  // absent files are fine
+    }
+    std::remove(backup_path(path, 1).c_str());
+    std::rename(path.c_str(), backup_path(path, 1).c_str());
 }
 
 // Applies resolved settings: closes the old file, resets counters, opens the new file.
@@ -98,6 +131,9 @@ void apply(const Resolved& r, bool only_if_uninit) {
     g_stderr_all = r.stderr_all;
     std::memset(g_counts, 0, sizeof g_counts);
     g_since_flush = 0;
+    g_bytes = 0;
+    g_max_bytes = static_cast<uint64_t>(r.max_mb) * 1024ull * 1024ull;
+    g_backups = r.backups;
 
     g_t0 = platform::now_ns();
 
@@ -132,6 +168,7 @@ void log_shutdown() {
         g_file = nullptr;
     }
     g_path.clear();
+    g_bytes = 0;
     // g_inited stays set: later logf calls do not re-open anything until log_init is called again.
 }
 
@@ -251,9 +288,25 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
     line += msg;
 
     g_counts[li]++;
+    // The line is written as text mode, so Windows turns the newline into CRLF. Counting two bytes everywhere is a small
+    // over-estimate on POSIX and keeps the file under the configured limit in both builds.
+    const uint64_t line_bytes = line.size() + 2;
+    if (g_file && g_max_bytes && g_bytes && g_bytes + line_bytes > g_max_bytes) {
+        std::fflush(g_file);
+        std::fclose(g_file);
+        g_file = nullptr;
+        rotate_size(g_path, g_backups);
+        if (std::FILE* f = std::fopen(g_path.c_str(), "w")) {
+            g_file = f;
+            g_bytes = 0;
+        } else {
+            std::fprintf(stderr, "nxrt: cannot reopen log file '%s' after rotation\n", g_path.c_str());
+        }
+    }
     if (g_file) {
         std::fwrite(line.data(), 1, line.size(), g_file);
         std::fputc('\n', g_file);
+        g_bytes += line_bytes;
         if (li <= static_cast<int>(LogLevel::Warn) || ++g_since_flush >= kFlushEvery) {
             std::fflush(g_file);
             g_since_flush = 0;
@@ -270,6 +323,42 @@ void logf(LogLevel l, const char* tag, const char* fmt, ...) {
     va_start(ap, fmt);
     logv(l, tag, fmt, ap);
     va_end(ap);
+}
+
+void log_errorf(LogLevel l, const char* tag, const char* domain, uint32_t code, const char* fmt, ...) {
+    char body[kFormatBuffer];
+    body[0] = '\0';
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(body, sizeof body, fmt, ap);
+        va_end(ap);
+    }
+
+    std::string safe_domain;
+    for (const char* p = domain ? domain : "unknown"; *p && safe_domain.size() < 24; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+            safe_domain.push_back(static_cast<char>(c));
+        } else if (c >= 'A' && c <= 'Z') {
+            safe_domain.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            safe_domain.push_back('_');
+        }
+    }
+    if (safe_domain.empty()) safe_domain = "unknown";
+
+    char code_text[16];
+    std::snprintf(code_text, sizeof code_text, "0x%08X", code);
+    const std::string field = " error=" + safe_domain + ":" + code_text;
+    std::string message = body;
+    // Keep the structured field even when the message itself has to be cut.
+    if (message.size() + field.size() > kMaxMessage) {
+        const size_t room = field.size() < kMaxMessage ? kMaxMessage - field.size() : 0;
+        message.resize(std::min(message.size(), room));
+    }
+    message += field;
+    logf(l, tag, "%s", message.c_str());
 }
 
 }  // namespace nxrt

@@ -47,6 +47,7 @@ MemorySnapshot diag_memory_snapshot() {
     out << "Timestamp: "
         << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()
         << " ms since process start\n\n";
+    out << "Runtime session: " << diag_session_id() << "\n\n";
 
     // 1. Process memory.
     out << "--- Process Memory ---\n";
@@ -125,12 +126,21 @@ MemorySnapshot diag_memory_snapshot() {
         for (const auto& f : recent_files) out << "  " << f << "\n";
     }
 
-    // 7. Last zstd error.
+    // 7. Recent lifecycle events: the same breadcrumb ring the crash and freeze reports print.
+    out << "\n--- Recent Runtime Events (oldest first) ---\n";
+    const auto events = diag_recent_events();
+    if (events.empty()) {
+        out << "  (none)\n";
+    } else {
+        for (const auto& e : events) out << "  " << e << "\n";
+    }
+
+    // 8. Last zstd error.
     out << "\n--- Last ZSTD Error ---\n";
     const std::string zstd_err = diag_last_zstd_error();
     out << "  " << (zstd_err.empty() ? "(none)" : zstd_err) << "\n";
 
-    // 8. Frame timing over the last 30 s.
+    // 9. Frame timing over the last 30 s.
     out << "\n--- Frame Timing (last 30s) ---\n";
     out << frame_times_summary(30.0) << "\n";
 

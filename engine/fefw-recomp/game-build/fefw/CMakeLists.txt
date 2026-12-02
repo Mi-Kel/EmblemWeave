@@ -54,17 +54,16 @@ set(FEFW_RUNTIME_DIR "${FEFW_ROOT}/runtime" CACHE PATH "runtime source tree comp
 set(NXRT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NXRT_GAMES "fefw" CACHE STRING "" FORCE)            # runtime/games/fefw only
 set(NXRT_RECOMP_INCLUDE "${FEFW_ROOT}/recomp/include" CACHE PATH "")
-# The ASTC transcoder: the ISPC build of tools/textures when it exists, else built from its sources (cmake/gfx.cmake). Only without
-# either is the runtime built with its stand-in. An OFF that an earlier configure cached for want of the ISPC build is dropped once.
-if(DEFINED CACHE{NXRT_ASTC2BC7})
+# Drop OFF values that older game builds cached automatically when the sources were missing.
+if(DEFINED CACHE{NXRT_ASTC2BC7} AND NOT NXRT_ASTC2BC7)
     get_property(_fefw_a2b_doc CACHE NXRT_ASTC2BC7 PROPERTY HELPSTRING)
-    if(_fefw_a2b_doc STREQUAL "Link the ASTC -> BC7 transcoder of tools/textures")
+    if(_fefw_a2b_doc STREQUAL "Link the ASTC -> BC7 transcoder of tools/textures" OR
+       _fefw_a2b_doc STREQUAL "Link the ASTC -> BC7 transcoder of tools/textures (OFF: no ISPC build and no sources)")
         unset(NXRT_ASTC2BC7 CACHE)
     endif()
 endif()
-if(NOT DEFINED NXRT_ASTC2BC7 AND NOT EXISTS "${FEFW_ROOT}/tools/textures/build/release/astc2bc7.lib" AND
-   NOT EXISTS "${FEFW_ROOT}/tools/textures/third_party/astc-encoder/Source/astcenc.h")
-    set(NXRT_ASTC2BC7 OFF CACHE BOOL "Link the ASTC -> BC7 transcoder of tools/textures (OFF: no ISPC build and no sources)")
+if(DEFINED NXRT_ASTC2BC7 AND NOT NXRT_ASTC2BC7)
+    message(FATAL_ERROR "FEFW needs the ASTC transcoder for first-use texture uploads. Reconfigure with -DNXRT_ASTC2BC7=ON. If the sources are missing, run tools/textures/scripts/fetch_third_party.ps1.")
 endif()
 # Release package (FEFW_RT_DLL=ON): no game code in anything built here. The runtime and the boot code become fefw_rt.dll (+ its import
 # library fefw_rt.lib); fefw.exe is linked on the player's PC from the libraries lifted out of their own dump and src/fefw_stub.cpp
@@ -78,9 +77,6 @@ if(FEFW_RT_DLL)
 endif()
 add_subdirectory("${FEFW_RUNTIME_DIR}" runtime)
 
-if(FEFW_RT_DLL AND NOT NXRT_ASTC2BC7)
-    message(FATAL_ERROR "FEFW_RT_DLL=ON needs the ASTC transcoder (NXRT_ASTC2BC7=ON): without it desktop GPUs render most textures black")
-endif()
 if(FEFW_RT_DLL)
     add_library(fefw_rt SHARED src/fefw_main.cpp src/fefw_rt.def)
     target_include_directories(fefw_rt PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" src)

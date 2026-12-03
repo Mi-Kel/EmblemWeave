@@ -141,8 +141,8 @@ jobs:
           #include <cstdint>
           #include "nxrecomp/ctx.h"
           extern "C" {
-          const NxModule nxmod_main = {}, nxmod_sdk = {}, nxmod_subsdk0 = {}, nxmod_subsdk1 = {}, nxmod_subsdk2 = {}, nxmod_rtld = {};
-          const uint32_t nxmod_main_abi = 3, nxmod_sdk_abi = 3, nxmod_subsdk0_abi = 3, nxmod_subsdk1_abi = 3, nxmod_subsdk2_abi = 3, nxmod_rtld_abi = 3;
+          extern const NxModule nxmod_main = {}, nxmod_sdk = {}, nxmod_subsdk0 = {}, nxmod_subsdk1 = {}, nxmod_subsdk2 = {}, nxmod_rtld = {};
+          extern const uint32_t nxmod_main_abi = 3, nxmod_sdk_abi = 3, nxmod_subsdk0_abi = 3, nxmod_subsdk1_abi = 3, nxmod_subsdk2_abi = 3, nxmod_rtld_abi = 3;
           }
           EOF
           clang++ -std=c++20 -fno-exceptions -fno-rtti -I engine/fefw-recomp/recomp/include \

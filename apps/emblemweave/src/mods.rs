@@ -307,13 +307,43 @@ pub fn exefs_dirs(path: &Path) -> Vec<PathBuf> {
 }
 
 /// The extras the launcher installed in a mod folder (`Info::extras`), read from its manifest.
-/// Content is never looked for in them.
+/// Content is never looked for in them. A copy installed before extras were recorded has no
+/// `extras` list: its other top-level entries beside `romfs` and `exefs` are its data, so an
+/// update can still keep them. A bare RomFS folder has neither at its top and keeps none.
 fn extras_of(folder: &Path) -> Vec<String> {
-    std::fs::read_to_string(folder.join("emblemweave.json"))
+    let manifest = std::fs::read_to_string(folder.join("emblemweave.json"))
         .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("extras").and_then(|e| e.as_array()).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
-        .unwrap_or_default()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let Some(manifest) = manifest else { return Vec::new() };
+    if let Some(extras) = manifest.get("extras").and_then(|e| e.as_array()) {
+        return extras.iter().filter_map(|n| n.as_str().map(str::to_string)).collect();
+    }
+    // An installed copy always has the launcher's manifest; an unzipped folder without one is
+    // looked through as before, even when it has a `romfs` folder.
+    if !folder.join("romfs").is_dir() && !folder.join("exefs").is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let Some(t) = kind(&e) else { continue };
+        let n = e.file_name().to_string_lossy().into_owned();
+        let low = n.to_lowercase();
+        if n.starts_with('.')
+            || low == "__macosx"
+            || low == "romfs"
+            || low == "exefs"
+            || low == "plugin.json"
+            || low == "emblemweave.json"
+        {
+            continue;
+        }
+        if t.is_dir() || t.is_file() {
+            out.push(n);
+        }
+    }
+    out.sort();
+    out
 }
 
 fn exefs_has(dir: &Path, exts: &[&str]) -> bool {
@@ -1573,29 +1603,73 @@ fn carry_extras(old: &Path, new: &Path, shipped: Option<&std::collections::BTree
         }
         std::fs::copy(from, to).map(|_| ()).map_err(failed)
     }
-    fn walk(from: &Path, to: &Path, old: &Path, shipped: Shipped) -> Result<(), String> {
-        let entries = std::fs::read_dir(from).map_err(|e| format!("keeping {}: {e}", from.display()))?;
+    // A name or path the launcher itself wrote into a manifest is a top-level file or folder of
+    // the mod, never `..` or a path: an edited manifest must not read or write outside it.
+    fn safe(n: &str) -> bool {
+        portable_name(n)
+    }
+    // The entries of `dir`, by lower-case name, so a name that differs only in case uses the
+    // spelling already there. Without that, Linux would get both `data` and `Data` where Windows
+    // has one folder. Built once per directory: a mod may bring thousands of files.
+    fn target_names(dir: &Path) -> Result<std::collections::HashMap<String, PathBuf>, String> {
+        let mut out = std::collections::HashMap::new();
+        let entries = std::fs::read_dir(dir).map_err(|e| format!("keeping {}: {e}", dir.display()))?;
         for e in entries {
-            let e = e.map_err(|e| format!("keeping {}: {e}", from.display()))?;
+            let e = e.map_err(|e| format!("keeping {}: {e}", dir.display()))?;
+            out.insert(e.file_name().to_string_lossy().to_lowercase(), e.path());
+        }
+        Ok(out)
+    }
+    fn target(dir: &Path, name: &str) -> Result<PathBuf, String> {
+        let exact = dir.join(name);
+        if std::fs::symlink_metadata(&exact).is_ok() {
+            return Ok(exact);
+        }
+        Ok(target_names(dir)?.get(&name.to_lowercase()).cloned().unwrap_or(exact))
+    }
+    fn walk(from: &Path, to: &Path, old: &Path, shipped: Shipped) -> Result<(), String> {
+        let failed = |e: std::io::Error| format!("keeping {}: {e}", from.display());
+        // An empty folder is part of the mod too: make it even when it holds no file.
+        std::fs::create_dir_all(to).map_err(failed)?;
+        let mut known = target_names(to)?;
+        let entries = std::fs::read_dir(from).map_err(failed)?;
+        for e in entries {
+            let e = e.map_err(failed)?;
             let Some(t) = kind(&e) else { continue };
-            let d = to.join(e.file_name());
+            let name = e.file_name().to_string_lossy().into_owned();
+            let d = known.get(&name.to_lowercase()).cloned().unwrap_or_else(|| to.join(&name));
             if t.is_dir() {
-                if d.is_dir() || !d.exists() {
-                    walk(&e.path(), &d, old, shipped)?;
+                walk(&e.path(), &d, old, shipped)?;
+            } else if t.is_file() {
+                if d.is_dir() {
+                    return Err(format!("keeping {}: the new copy has a folder where the old copy has a file", e.path().display()));
                 }
-            } else if t.is_file() && !d.exists() && !stale(&e.path(), old, shipped) {
-                keep(&e.path(), &d)?;
+                if std::fs::symlink_metadata(&d).is_err() && !stale(&e.path(), old, shipped) {
+                    keep(&e.path(), &d)?;
+                }
             }
+            known.insert(name.to_lowercase(), d);
         }
         Ok(())
     }
     let names = extras_of(old);
     for n in &names {
+        if !safe(n) {
+            return Err(format!("emblemweave.json lists {n:?}, which is not a file or folder name in the mod folder"));
+        }
         let from = old.join(n);
+        let to = target(new, n)?;
         match std::fs::symlink_metadata(&from) {
-            Ok(m) if m.is_dir() => walk(&from, &new.join(n), old, shipped)?,
-            Ok(m) if m.is_file() && !new.join(n).exists() && !stale(&from, old, shipped) => keep(&from, &new.join(n))?,
-            _ => {}
+            Ok(m) if m.file_type().is_symlink() => {}
+            Ok(m) if m.is_dir() => walk(&from, &to, old, shipped)?,
+            Ok(m) if m.is_file() && std::fs::symlink_metadata(&to).is_ok() && to.is_dir() => {
+                return Err(format!("keeping {}: the new copy has a folder where the old copy has a file", from.display()));
+            }
+            Ok(m) if m.is_file() && std::fs::symlink_metadata(&to).is_err() && !stale(&from, old, shipped) => keep(&from, &to)?,
+            Ok(_) => {}
+            // The user removed it, or the mod never installed it: nothing to keep.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("keeping {}: {e}", from.display())),
         }
     }
     Ok(names)
@@ -2949,6 +3023,96 @@ mod tests {
         assert_eq!(v["extras"], serde_json::json!(["README.md", "charloader"]), "the launcher's record wins over the download's");
         assert!(v.get("no_updates").is_none(), "so do its other fields");
         assert!(list(&mods)[0].info.extras.contains(&"charloader".to_string()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A manifest's `extras` names are file or folder names, not paths: an edited one cannot
+    /// reach a file outside the mod folder when an update carries its extras.
+    #[test]
+    fn a_manifest_extra_cannot_escape_the_mod_folder() {
+        let root = temp("extraescape");
+        let old = root.join("old");
+        let new = root.join("new");
+        write(&old.join("romfs/Msg/a"));
+        write(&root.join("outside/secret.txt"));
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("emblemweave.json"), r#"{"extras":["../outside"]}"#).unwrap();
+        let e = carry_extras(&old, &new, None).unwrap_err();
+        assert!(e.contains("not a file or folder name"), "{e}");
+        assert!(!new.join("outside").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A copy installed before `Info::extras` was recorded has no list. Its other top-level
+    /// entries beside `romfs` and `exefs` are the mod's data, so an update keeps them.
+    #[test]
+    fn an_update_keeps_extras_of_a_copy_installed_before_they_were_recorded() {
+        let root = temp("legacyextras");
+        let mods = root.join("mods");
+        let installed = mods.join("Chars");
+        write(&installed.join("romfs/Msg/a"));
+        write(&installed.join("charloader/state.dat"));
+        std::fs::write(installed.join("emblemweave.json"), r#"{"title":"Chars","version":"1.0.0"}"#).unwrap();
+        let old = list(&mods).remove(0);
+        assert!(old.info.extras.is_empty(), "the old manifest records no extras");
+        let n = root.join("n");
+        write(&n.join("Chars/romfs/Msg/a"));
+        std::fs::write(n.join("Chars/emblemweave.json"), r#"{"title":"Chars","version":"2.0.0"}"#).unwrap();
+        let p = prepare_dir(&n, None, Info { title: "Chars".into(), version: "2.0.0".into(), ..Info::default() }).unwrap();
+        finish_update_into(&p, 0, &old, &root.join("bin")).unwrap();
+        assert!(installed.join("charloader/state.dat").is_file(), "the run-time file is kept");
+        assert!(list(&mods)[0].info.extras.contains(&"charloader".to_string()), "the new manifest records it");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An update keeps empty extra folders, and merges an old extra whose spelling differs only in
+    /// case into the new version's folder instead of creating two folders on Linux.
+    #[test]
+    fn an_update_keeps_empty_extra_folders_and_folds_a_case_variant() {
+        let root = temp("extracase");
+        let mods = root.join("mods");
+        let a = root.join("a");
+        write(&a.join("Gift/romfs/Msg/a"));
+        std::fs::create_dir_all(a.join("Gift/charloader/cache")).unwrap();
+        std::fs::write(a.join("Gift/emblemweave.json"), r#"{"title":"Gift"}"#).unwrap();
+        install_from(&a, &mods, &Info { title: "Gift".into(), ..Info::default() }).unwrap();
+        let old = list(&mods).remove(0);
+        let n = root.join("n");
+        write(&n.join("Gift/romfs/Msg/a"));
+        write(&n.join("Gift/CharLoader/new.bin"));
+        std::fs::write(n.join("Gift/emblemweave.json"), r#"{"title":"Gift"}"#).unwrap();
+        let p = prepare_dir(&n, None, Info { title: "Gift".into(), ..Info::default() }).unwrap();
+        finish_update_into(&p, 0, &old, &root.join("bin")).unwrap();
+        let f = mods.join("Gift");
+        let names = entries(&f);
+        let extra = names.iter().find(|n| n.eq_ignore_ascii_case("charloader")).expect("the extra folder");
+        assert_eq!(names.iter().filter(|n| n.eq_ignore_ascii_case("charloader")).count(), 1, "{names:?}");
+        assert!(f.join(extra).join("cache").is_dir(), "the empty old folder is kept");
+        assert!(f.join(extra).join("new.bin").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An extra that is a file in the old copy and a folder in the new one cannot be merged
+    /// silently: the update fails before the old copy is moved aside.
+    #[test]
+    fn an_update_stops_when_an_extra_changes_between_file_and_folder() {
+        let root = temp("extraconflict");
+        let mods = root.join("mods");
+        let a = root.join("a");
+        write(&a.join("Gift/romfs/Msg/a"));
+        write(&a.join("Gift/data"));
+        std::fs::write(a.join("Gift/emblemweave.json"), r#"{"title":"Gift"}"#).unwrap();
+        install_from(&a, &mods, &Info { title: "Gift".into(), ..Info::default() }).unwrap();
+        let old = list(&mods).remove(0);
+        let n = root.join("n");
+        write(&n.join("Gift/romfs/Msg/a"));
+        write(&n.join("Gift/data/new.bin"));
+        std::fs::write(n.join("Gift/emblemweave.json"), r#"{"title":"Gift"}"#).unwrap();
+        let p = prepare_dir(&n, None, Info { title: "Gift".into(), ..Info::default() }).unwrap();
+        let e = finish_update_into(&p, 0, &old, &root.join("bin")).unwrap_err();
+        assert!(e.contains("folder where the old copy has a file"), "{e}");
+        let f = mods.join("Gift");
+        assert!(f.join("data").is_file() && !f.join("data/new.bin").exists(), "the old copy is still in place");
         let _ = std::fs::remove_dir_all(root);
     }
 

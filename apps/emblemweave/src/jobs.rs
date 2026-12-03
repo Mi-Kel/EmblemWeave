@@ -222,7 +222,7 @@ fn stamp() -> String {
 }
 
 /// Open a fresh log file for one job, with what a bug report needs first.
-fn open_log(dir: &Path, kind: JobKind) -> std::io::Result<(PathBuf, std::fs::File)> {
+pub(crate) fn open_log(dir: &Path, kind: JobKind) -> std::io::Result<(PathBuf, std::fs::File)> {
     std::fs::create_dir_all(dir)?;
     let mut path = dir.join(format!("{}-{}.log", kind.slug(), stamp()));
     let mut n = 2;

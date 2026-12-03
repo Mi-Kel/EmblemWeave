@@ -2183,12 +2183,100 @@ fn attach_parent_console() {
 #[cfg(not(windows))]
 fn attach_parent_console() {}
 
+/// Print the folders the launcher resolves for this process and exit. Used by
+/// the integration test that starts the real executable with
+/// `RECOMPLAUNCHER_DATA` set; it also gives support a one-line answer when a
+/// storage question depends on the environment RecompLauncher supplied.
+fn print_storage_paths() -> ! {
+    let mode = match platform::storage_mode() {
+        platform::StorageMode::Launcher(_) => "launcher",
+        platform::StorageMode::Portable(_) => "portable",
+        platform::StorageMode::Profile(_) => "profile",
+    };
+    println!("mode={mode}");
+    for (name, path) in [
+        ("data", Config::dir()),
+        ("settings", Config::path()),
+        ("saves", Config::save_dir()),
+        ("mods", mods::dir()),
+        ("logs", jobs::log_dir()),
+    ] {
+        println!(
+            "{name}={}",
+            path.map(|p| p.display().to_string()).unwrap_or_default()
+        );
+    }
+    std::process::exit(0)
+}
+
+/// Write the settings file, a save profile, a switched-off mod and a job log
+/// through the same code paths the launcher uses, print each file and exit.
+/// Used by the integration test that starts the real executable with
+/// `RECOMPLAUNCHER_DATA` set; it also answers a support question about where
+/// this build writes. No preference is changed: the settings are saved exactly
+/// as they load. The mod folder starts with `_`, the prefix that makes the
+/// engine and the Mods page treat it as switched off.
+fn write_storage_probe() -> ! {
+    let probe = (|| -> Result<(), String> {
+        use std::io::Write;
+
+        let (config, _) = Config::load();
+        config.save()?;
+        println!(
+            "settings_file={}",
+            Config::path().ok_or(crate::platform::NO_DATA_DIR)?.display()
+        );
+
+        let save_dir = Config::save_dir().ok_or(crate::platform::NO_DATA_DIR)?;
+        let profile = saves::create_empty_profile(&save_dir, "RecompLauncher probe")?;
+        println!(
+            "save_file={}",
+            profile.path.join(saves::EMPTY_PROFILE_MARKER).display()
+        );
+
+        let mods_dir = mods::dir().ok_or(crate::platform::NO_DATA_DIR)?;
+        let folder = mods_dir.join("_RecompLauncher probe");
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("creating {}: {e}", folder.display()))?;
+        mods::write_info(
+            &folder,
+            &mods::Info {
+                title: "RecompLauncher probe".into(),
+                ..mods::Info::default()
+            },
+        )?;
+        println!("mod_file={}", folder.join("emblemweave.json").display());
+
+        let log_dir = jobs::log_dir().ok_or(crate::platform::NO_DATA_DIR)?;
+        let (log_path, mut log) = jobs::open_log(&log_dir, jobs::JobKind::Detect)
+            .map_err(|e| format!("opening a log in {}: {e}", log_dir.display()))?;
+        writeln!(log, "storage probe: setting, save, mod and log written")
+            .and_then(|()| log.flush())
+            .map_err(|e| format!("writing {}: {e}", log_path.display()))?;
+        println!("log_file={}", log_path.display());
+        Ok(())
+    })();
+    match probe {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("storage-probe: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     if std::env::args_os().len() > 1 {
         attach_parent_console();
     }
     crash::install();
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--print-storage-paths") {
+        print_storage_paths();
+    }
+    if args.iter().any(|a| a == "--write-storage-probe") {
+        write_storage_probe();
+    }
     // Read-only evidence for issue #70: hash the effective ExeFS and RomFS from
     // a `.nup` and from an extracted folder, write both manifests and the
     // per-path differences as JSON, and exit 2 when they differ. This does not

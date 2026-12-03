@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: XiONDiGiTaL/Trinity
-          ref: ee2046327ee1dde5a1cfe4fb1e8ee9a92544d3b3
+          ref: 4c1cf1937e31de7103baddf234ef00a83fe6c810
           path: Trinity
       - uses: dtolnay/rust-toolchain@stable
 

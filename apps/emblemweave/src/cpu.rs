@@ -1,9 +1,13 @@
 //! What this PC's processor can run, and which build of the lifted game code
 //! that calls for.
 //!
-//! fefw-recomp compiles the guest code in one of two variants (the engine's
+//! fefw-recomp compiles the guest code in one of three variants (the engine's
 //! `game-build/release/fefw_build.py` CPU_VARIANTS):
 //!
+//! - `v3`: the `fma` set plus AVX2 and BMI2 (x86-64-v3). Guest vector work and
+//!   16-byte copies may use 256-bit AVX2, and variable shifts and bit tests
+//!   use BMI2. Needs AVX2 and BMI2 as well: Intel Haswell (2013), AMD
+//!   Excavator (2015) and newer.
 //! - `fma`: `-mfma`, so the guest's FMADD / FMLA family is one fused
 //!   multiply-add. Needs FMA3 and AVX (which implies SSE4.2 and POPCNT on
 //!   every processor that has it) and CMPXCHG16B. Intel Haswell (2013) and
@@ -36,14 +40,21 @@ pub struct Features {
     pub popcnt: bool,
     /// AVX with the YMM state enabled by the operating system.
     pub avx: bool,
+    /// AVX2, only ever set together with AVX.
+    pub avx2: bool,
     /// FMA3, only ever set together with AVX.
     pub fma: bool,
+    /// BMI2 (`shlx` / `shrx` / `bzhi` / `pdep` / `pext`).
+    pub bmi2: bool,
 }
 
 /// Which build of the lifted code this processor needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
-    /// FMA3 + AVX, the default and faster build.
+    /// AVX2 + BMI2 + FMA3 (x86-64-v3), the fastest build.
+    V3,
+    /// FMA3 + AVX, for Piledriver / Steamroller and Haswell-era parts without
+    /// a usable AVX2 path.
     Fma,
     /// No FMA3: SSE4.2 + POPCNT, for Sandy Bridge, Ivy Bridge and older Xeons.
     Compat,
@@ -53,6 +64,7 @@ impl Variant {
     /// The value the build reads from `FEFW_CPU_VARIANT`.
     pub fn key(self) -> &'static str {
         match self {
+            Variant::V3 => "v3",
             Variant::Fma => "fma",
             Variant::Compat => "compat",
         }
@@ -61,9 +73,34 @@ impl Variant {
     /// What the build requires, for the screen and the log.
     pub fn label(self) -> &'static str {
         match self {
+            Variant::V3 => "AVX2 + BMI2 + FMA3",
             Variant::Fma => "FMA3 + AVX",
             Variant::Compat => "SSE4.2 + POPCNT (no FMA3)",
         }
+    }
+}
+
+/// A build the player can force from the launcher's build settings. `auto` is
+/// deliberately not a variant: it means "use `choose`" and is represented by
+/// `None` where the build reads the setting.
+pub fn forced(key: &str) -> Option<Variant> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "v3" => Some(Variant::V3),
+        "fma" => Some(Variant::Fma),
+        _ => None,
+    }
+}
+
+/// Whether a processor whose best build is `chosen` can run `forced`. The
+/// variants are ordered by what they require, so a v3 processor can run every
+/// target while an fma-only or compat processor cannot run a higher one. The
+/// build refuses an unsupported force instead of writing an executable that
+/// faults on its first AVX2 or FMA instruction.
+pub fn supports(chosen: Variant, forced: Variant) -> bool {
+    match forced {
+        Variant::V3 => chosen == Variant::V3,
+        Variant::Fma => matches!(chosen, Variant::V3 | Variant::Fma),
+        Variant::Compat => true,
     }
 }
 
@@ -82,14 +119,18 @@ pub fn choose(f: &Features) -> Result<Variant, String> {
     if !missing.is_empty() {
         let brand = if f.brand.is_empty() { "this processor".to_string() } else { f.brand.clone() };
         return Err(format!(
-            "{brand} lacks {}, which both builds of the game code need. The game cannot run on it: the engine needs an Intel Nehalem (2008) or AMD Bulldozer (2011) or newer processor.",
+            "{brand} lacks {}, which every build of the game code needs. The game cannot run on it: the engine needs an Intel Nehalem (2008) or AMD Bulldozer (2011) or newer processor.",
             missing.join(", ")
         ));
     }
     // FMA3 needs AVX, and the engine's own check treats them together; a
     // processor that reports FMA3 without a usable YMM state is not one of
-    // those either.
-    if f.fma && f.avx {
+    // those either. v3 is only chosen when every feature it compiles for is
+    // present, so a partial set falls back instead of faulting on the first
+    // AVX2 or BMI2 instruction.
+    if f.avx && f.avx2 && f.fma && f.bmi2 {
+        Ok(Variant::V3)
+    } else if f.fma && f.avx {
         Ok(Variant::Fma)
     } else {
         Ok(Variant::Compat)
@@ -99,7 +140,7 @@ pub fn choose(f: &Features) -> Result<Variant, String> {
 /// Reads the features of the processor this launcher runs on.
 #[cfg(target_arch = "x86_64")]
 pub fn probe() -> Features {
-    use std::arch::x86_64::{__cpuid, _xgetbv};
+    use std::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
 
     let mut f = Features::default();
     // SAFETY: CPUID and XGETBV are available on every x86-64 processor (CPUID
@@ -119,7 +160,7 @@ pub fn probe() -> Features {
             }
         }
         f.brand = String::from_utf8_lossy(&brand).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
-        let _ = leaf0;
+        let max_leaf = leaf0.eax;
 
         let leaf1 = __cpuid(1);
         let ecx = leaf1.ecx;
@@ -138,6 +179,11 @@ pub fn probe() -> Features {
         }
         f.avx = ecx & (1 << 28) != 0 && ymm;
         f.fma = ecx & (1 << 12) != 0 && f.avx;
+        if max_leaf >= 7 {
+            let leaf7 = __cpuid_count(7, 0);
+            f.avx2 = leaf7.ebx & (1 << 5) != 0 && f.avx;
+            f.bmi2 = leaf7.ebx & (1 << 8) != 0;
+        }
     }
     f
 }
@@ -157,12 +203,14 @@ pub fn summary(f: &Features, chosen: &Result<Variant, String>) -> String {
         Err(_) => "no supported build".to_string(),
     };
     format!(
-        "{brand}: SSE4.2 {}, POPCNT {}, CMPXCHG16B {}, AVX {}, FMA3 {} -> {build}",
+        "{brand}: SSE4.2 {}, POPCNT {}, CMPXCHG16B {}, AVX {}, FMA3 {}, AVX2 {}, BMI2 {} -> {build}",
         yes(f.sse42),
         yes(f.popcnt),
         yes(f.cx16),
         yes(f.avx),
-        yes(f.fma)
+        yes(f.fma),
+        yes(f.avx2),
+        yes(f.bmi2)
     )
 }
 
@@ -171,17 +219,48 @@ mod tests {
     use super::*;
 
     fn sandy() -> Features {
-        Features { brand: "Intel(R) Core(TM) i5-2500K".into(), cx16: true, sse42: true, popcnt: true, avx: true, fma: false }
+        Features {
+            brand: "Intel(R) Core(TM) i5-2500K".into(),
+            cx16: true,
+            sse42: true,
+            popcnt: true,
+            avx: true,
+            avx2: false,
+            fma: false,
+            bmi2: false,
+        }
     }
 
-    fn haswell() -> Features {
+    fn piledriver() -> Features {
         Features { fma: true, ..sandy() }
     }
 
+    fn haswell() -> Features {
+        Features { avx2: true, bmi2: true, fma: true, ..sandy() }
+    }
+
     #[test]
-    fn a_processor_with_fma3_and_avx_gets_the_fast_build() {
-        assert_eq!(choose(&haswell()), Ok(Variant::Fma));
+    fn avx2_bmi2_and_fma3_get_the_v3_build() {
+        assert_eq!(choose(&haswell()), Ok(Variant::V3));
+        assert_eq!(Variant::V3.key(), "v3");
+    }
+
+    #[test]
+    fn fma3_without_avx2_gets_the_fma_build() {
+        assert_eq!(choose(&piledriver()), Ok(Variant::Fma));
         assert_eq!(Variant::Fma.key(), "fma");
+    }
+
+    #[test]
+    fn a_missing_bmi2_falls_back_to_fma() {
+        let f = Features { bmi2: false, ..haswell() };
+        assert_eq!(choose(&f), Ok(Variant::Fma));
+    }
+
+    #[test]
+    fn a_missing_avx2_falls_back_to_fma() {
+        let f = Features { avx2: false, ..haswell() };
+        assert_eq!(choose(&f), Ok(Variant::Fma));
     }
 
     #[test]
@@ -197,7 +276,7 @@ mod tests {
 
     #[test]
     fn core2_is_refused_and_named() {
-        let f = Features { brand: "Intel(R) Core(TM)2 Duo".into(), cx16: false, sse42: false, popcnt: false, avx: false, fma: false };
+        let f = Features { brand: "Intel(R) Core(TM)2 Duo".into(), cx16: false, sse42: false, popcnt: false, avx: false, avx2: false, fma: false, bmi2: false };
         let why = choose(&f).unwrap_err();
         assert!(why.contains("Core(TM)2 Duo"), "{why}");
         assert!(why.contains("SSE4.2") && why.contains("POPCNT") && why.contains("CMPXCHG16B"), "{why}");
@@ -211,10 +290,32 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_target_is_limited_to_the_variants_the_build_offers() {
+        assert_eq!(forced("v3"), Some(Variant::V3));
+        assert_eq!(forced(" FMA "), Some(Variant::Fma));
+        assert_eq!(forced("auto"), None);
+        assert_eq!(forced("compat"), None);
+        assert_eq!(forced("anything"), None);
+    }
+
+    #[test]
+    fn a_forced_target_cannot_exceed_the_processor() {
+        assert!(supports(Variant::V3, Variant::V3));
+        assert!(supports(Variant::V3, Variant::Fma));
+        assert!(supports(Variant::Fma, Variant::Fma));
+        assert!(!supports(Variant::Fma, Variant::V3));
+        assert!(!supports(Variant::Compat, Variant::Fma));
+        assert!(!supports(Variant::Compat, Variant::V3));
+    }
+
+    #[test]
     fn the_summary_names_the_features_and_the_build() {
-        let s = summary(&haswell(), &choose(&haswell()));
-        assert!(s.contains("FMA3 yes"), "{s}");
-        assert!(s.contains("fma build"), "{s}");
+        let v = summary(&haswell(), &choose(&haswell()));
+        assert!(v.contains("AVX2 yes") && v.contains("BMI2 yes"), "{v}");
+        assert!(v.contains("v3 build"), "{v}");
+        let f = summary(&piledriver(), &choose(&piledriver()));
+        assert!(f.contains("FMA3 yes"), "{f}");
+        assert!(f.contains("fma build"), "{f}");
         let c = summary(&sandy(), &choose(&sandy()));
         assert!(c.contains("FMA3 no"), "{c}");
         assert!(c.contains("compat build"), "{c}");
@@ -226,7 +327,7 @@ mod tests {
         // has to answer with a build or a reason, never a panic.
         let f = probe();
         match choose(&f) {
-            Ok(v) => assert!(matches!(v, Variant::Fma | Variant::Compat)),
+            Ok(v) => assert!(matches!(v, Variant::V3 | Variant::Fma | Variant::Compat)),
             Err(why) => assert!(!why.is_empty()),
         }
     }

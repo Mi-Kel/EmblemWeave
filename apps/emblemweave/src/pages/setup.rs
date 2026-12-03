@@ -415,6 +415,59 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     });
 
+    widgets::section(ui, &p, "Build settings", |ui| {
+        let detected = crate::cpu::probe();
+        let automatic = crate::cpu::choose(&detected);
+        let automatic_best = automatic.as_ref().ok().copied();
+        let automatic_label = automatic_best
+            .map(|v| format!("Automatic ({})", v.key()))
+            .unwrap_or_else(|| "Automatic (no supported build)".into());
+        let selected_text = match app.config.build.cpu_variant.as_str() {
+            "v3" => "v3 — AVX2 + BMI2 + FMA3".to_string(),
+            "fma" => "fma — FMA3 + AVX".to_string(),
+            _ => automatic_label.clone(),
+        };
+        widgets::setting_row(
+            ui,
+            &p,
+            "CPU target",
+            "The processor target of the lifted game code. Automatic follows this PC; force v3 or fma to A/B the two builds. Changing it takes effect on the next Build, which recompiles the lifted code.",
+            |ui| {
+                egui::ComboBox::from_id_salt("build-cpu-target")
+                    .selected_text(selected_text)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut app.config.build.cpu_variant, "auto".into(), automatic_label);
+                        ui.selectable_value(
+                            &mut app.config.build.cpu_variant,
+                            "v3".into(),
+                            "v3 — AVX2 + BMI2 + FMA3",
+                        );
+                        ui.selectable_value(
+                            &mut app.config.build.cpu_variant,
+                            "fma".into(),
+                            "fma — FMA3 + AVX",
+                        );
+                    });
+            },
+        );
+        if let (Some(forced), Some(best)) =
+            (crate::cpu::forced(&app.config.build.cpu_variant), automatic_best)
+        {
+            if !crate::cpu::supports(best, forced) {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "This processor's best build is {}; the {} target will be refused when the build starts.",
+                        best.key(),
+                        forced.key()
+                    ))
+                    .size(12.5)
+                    .color(p.warn),
+                );
+            }
+        }
+    });
+
     widgets::section(ui, &p, "Launcher", |ui| {
         widgets::setting_row(
             ui,

@@ -80,12 +80,23 @@ pub fn install_unsupported_reason() -> String {
 
 /// Whether this platform can build the game.
 ///
-/// The engine is compiled by MSVC's clang-cl through `vcvars64.bat` and links
-/// the lifted libraries built the same way. That toolchain exists on Windows
-/// only, so this is the single place that says so; `engine::build` asks here
-/// before it starts a job that would fail 90 steps in.
+/// Windows builds with MSVC's clang-cl through `vcvars64.bat`. Linux builds with
+/// the distribution's clang, CMake and Ninja, then links the native executable;
+/// `native_toolchain_available` checks those tools instead of assuming they are
+/// installed. `engine::build` asks here before it starts a job that would fail
+/// 90 steps in.
 pub fn build_supported() -> bool {
-    WINDOWS
+    if WINDOWS {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return crate::linux::native_toolchain_available();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// Whether a Windows compatibility runner (Steam's Proton, `umu-run` or Wine) is present.
@@ -112,9 +123,9 @@ pub fn forget_compat_runner() {
 /// Why `build_supported` said no.
 pub fn build_unsupported_reason() -> String {
     if cfg!(target_os = "linux") {
-        "EmblemWeave's Linux release runs a prebuilt fefw.exe through Proton, umu-run or Wine; it does not compile \
-         the Windows engine on the Linux machine. The native Linux engine is Milestone B and is not advertised \
-         until it builds and plays; docs/LINUX_PORT_STATUS.md has the current state."
+        "A native Linux build needs clang, CMake, Ninja and Python 3 on PATH. Install them with your distribution's \
+         package manager (docs/LINUX_BUILD.md), then press Build the game again. The Proton path still runs a \
+         prebuilt fefw.exe when one is installed."
             .into()
     } else {
         format!(

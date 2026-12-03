@@ -68,12 +68,14 @@ fn profile_tab(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
             p,
             "Instruction sets",
             &format!(
-                "SSE4.2 {} · POPCNT {} · CMPXCHG16B {} · AVX {} · FMA3 {}",
+                "SSE4.2 {} · POPCNT {} · CMPXCHG16B {} · AVX {} · FMA3 {} · AVX2 {} · BMI2 {}",
                 yes(cpu.sse42),
                 yes(cpu.popcnt),
                 yes(cpu.cx16),
                 yes(cpu.avx),
-                yes(cpu.fma)
+                yes(cpu.fma),
+                yes(cpu.avx2),
+                yes(cpu.bmi2)
             ),
         );
         widgets::kv(ui, p, "Game build", &cpu.build);

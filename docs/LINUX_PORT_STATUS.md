@@ -1,7 +1,7 @@
 # Linux and Steam Deck port status
 
 **Branch:** `main` (integrated from `linux/steam-deck`)
-**Last updated:** 2026-12-03 (native runtime, native six-module lift and link check verified)
+**Last updated:** 2026-12-03 (native `fefw` executable linked and started headlessly; launcher native mode type-checked)
 **Windows status:** unchanged production target; this branch does not alter the
 Windows launch command line.
 
@@ -24,13 +24,38 @@ compilation and unit tests; it is not a runtime verification.
 | Steam Deck Game Mode path | Implemented, not verified | shortcut targets `fefw.exe`; Steam supplies Proton; no Deck hardware run |
 | Linux `.tar.gz` packaging | Release verified | 213 files in 29 folders, 110 MB, `verify_archive.py` clean, `sha256sum -c` OK, two runs gave one digest; an engine-backed archive carries the required `tools/proton_validation.sh` |
 | Linux launcher on a desktop | Runtime verified (WSLg) | 1440x900 window, `WM_DELETE_WINDOW` close exits 0, `data/config.json` with 24 keys |
-| Linux CI job | Launcher, platform and runtime | `.github/workflows/linux.yml` builds/tests the release launcher and packages it; a new runtime job builds the full portable runtime, runs its link/start ELF and all portable tests. It does not build a game executable |
+| Linux CI job | Launcher, platform, runtime and native game link | `.github/workflows/linux.yml` builds/tests the release launcher and packages it, builds the full portable runtime and its tests, and now configures/links/runs the native `fefw` with stub module tables (no dump in public CI) |
 | Native Linux runtime base | Build, link and tests verified | clang 21.1.8, CMake 4.2.3, Ninja 1.13.2: 118-step runtime build, 6.3 MB `libnxrt.a`, 3.9 MB `nxrt_linux_link_check` that initialised ABI 3 and shut down cleanly; 59/59 CTest groups passed. [Pipeline map](LINUX_BUILD_PIPELINE.md) |
-| Native lifted modules | Build and link verified | All six modules lifted natively with 0 untranslated instructions; six ELF static archives built by `build_game.sh`; `fefw_link_check` reports every `NxModule` table and ABI 3 `ok`. This is not a game executable |
-| Native Linux graphics/audio/game | Not implemented | `NXRT_BUILD_GFX=OFF`; no native audio sink or portable game entry point; no `fefw` executable. Lifted ELF archives exist, but they are not a game |
-| Native game executable | Not produced | `apps/emblemweave/src/platform.rs` still reports `build_supported = false`; no native build path is advertised |
+| Native lifted modules | Build and link verified | All six modules lifted natively with 0 untranslated instructions; six ELF static archives built by `build_game.sh`; `fefw_link_check` reports every `NxModule` table and ABI 3 `ok` |
+| Native Linux graphics | Build and start verified | `nxrt_gfx` and the ASTC-to-BC7 transcoder compile from source with Vulkan; `fefw --list-gpus` enumerates llvmpipe through lavapipe. No real-GPU presentation or frame test |
+| Native game executable | Build, link and headless start verified | `fefw` is a 186 MB unstripped ELF PIE; `ldd` has no unresolved library. A headless boot reaches ABI 3, registers 57 SVC handlers and stops at the missing RomFS (no dump on this host). Not a gameplay test |
+| Launcher native build mode | Implemented, type-checked | `platform::build_supported()` detects Linux tools; `linux::build_native` runs `build_game.sh`, writes POSIX `fefw.ini`, and `game_exe`/`exe_defect` accept ELF. `cargo check` and 7 focused Linux tests pass; the GUI path was not run |
 | Linux desktop gameplay | Not verified | No Steam installation with Proton and a game dump was used; WSLg has no GPU and no Proton |
 | Steam Deck gameplay | Not verified | No Deck hardware was available |
+
+## 2026-12-03 — native fefw executable, launcher native mode and CI link gate
+
+* **The native executable now links and starts.** `game-build/fefw` was ported (`fefw_main.cpp`, `fefw_cpu.h`),
+  `nxrt_gfx` built, and the six native archives linked into `fefw`: 186 MB, ELF 64-bit PIE, not stripped.
+  `ldd` lists only `libc`, `libm`, `libstdc++`, `libgcc_s` and the loader. `./fefw --list-gpus` exits 0 and prints
+  `GPU 0 llvmpipe (LLVM 21.1.8, 256 bits) cpu ...`.
+* **Headless boot reaches the runtime.** The log records ABI 3, `svc: 57 SVC handlers registered`, the Switch 2
+  platform boot and an FMA3 build. It then stops at `boot: RomFS folder 'game/dump/romfs' cannot be read` because this
+  host has no RomFS. That is a missing-input result, not a linker or startup failure.
+* **The launcher has a real native mode.** `platform::build_supported()` checks clang, CMake, Ninja, bash and Python;
+  `engine::build_steps` returns to `linux::build_native` before the MSVC/carried-toolchain path. The native build
+  runs `recomp/scripts/build_game.sh fefw`, prefers the documented `tools/.venv` that contains `lz4`/`capstone`, and
+  writes `fefw.ini` with real paths. `game_exe_at` prefers the ELF, `exe_defect` validates ELF64/x86-64, and `play`
+  starts it directly. The Proton branch remains for a Windows `fefw.exe`.
+* **CI now links the deliverable.** The `game` job creates empty `libfefw_*.a` fixtures (the lifted code is the user's
+  dump and is not public), configures `NXRT_BUILD_GFX=ON` with the ASTC transcoder, links `fefw`, validates the ELF
+  and run `--list-gpus`. It is a link/start gate, not a gameplay or dump test. The workflow was not executed on GitHub
+  in this session.
+* **Linux launcher checks:** `cargo check` exits 0 with 199 warnings; `cargo test --bin EmblemWeave linux::tests::`
+  reports 7 passed, 0 failed. Windows `cargo check` also exits 0 after the shared `engine.rs`/`exe_defect` changes.
+* **Still not verified:** real GPU presentation, windowing, audio (no native sink), controller, saves in the game,
+  Steam/Proton, Deck hardware, and a full GUI native build. The headless run proves linking, ELF loading, Vulkan
+  enumeration and runtime initialisation only.
 
 ## 2026-12-03 — native recompiler wrapper and ELF guest code
 

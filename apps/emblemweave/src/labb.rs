@@ -224,7 +224,9 @@ pub struct CpuFacts {
     pub popcnt: bool,
     pub cx16: bool,
     pub avx: bool,
+    pub avx2: bool,
     pub fma: bool,
+    pub bmi2: bool,
     pub build: String,
 }
 
@@ -240,7 +242,9 @@ pub fn probe_cpu() -> CpuFacts {
         popcnt: f.popcnt,
         cx16: f.cx16,
         avx: f.avx,
+        avx2: f.avx2,
         fma: f.fma,
+        bmi2: f.bmi2,
         build: match chosen {
             Ok(v) => format!("{} ({})", v.label(), v.key()),
             Err(e) => e,
@@ -1907,7 +1911,7 @@ mod tests {
     fn assessment_profile(kind: &'static str, vram_mb: u64) -> SystemProfile {
         SystemProfile {
             captured_ms: 0,
-            cpu: CpuFacts { brand: "CPU".into(), architecture: "x86_64".into(), physical: Some(4), logical: 8, sse42: true, popcnt: true, cx16: true, avx: true, fma: true, build: "test".into() },
+            cpu: CpuFacts { brand: "CPU".into(), architecture: "x86_64".into(), physical: Some(4), logical: 8, sse42: true, popcnt: true, cx16: true, avx: true, avx2: false, fma: true, bmi2: false, build: "test".into() },
             memory: host(16384, 8192, 32768, 16000),
             gpus: vec![crate::gpu::Profile {
                 device: crate::gpu::Device { name: "Test GPU".into(), kind, vram_mb, av1_decode: true },
@@ -2186,7 +2190,7 @@ mod tests {
         let mut config = Config::default();
         let profile = SystemProfile {
             captured_ms: 0,
-            cpu: CpuFacts { brand: "CPU".into(), architecture: "x86_64".into(), physical: Some(4), logical: 8, sse42: true, popcnt: true, cx16: true, avx: false, fma: false, build: "compat".into() },
+            cpu: CpuFacts { brand: "CPU".into(), architecture: "x86_64".into(), physical: Some(4), logical: 8, sse42: true, popcnt: true, cx16: true, avx: false, avx2: false, fma: false, bmi2: false, build: "compat".into() },
             memory: host(16384, 8000, 32768, 16000),
             gpus: Vec::new(),
             active_gpu: None,

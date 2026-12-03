@@ -382,6 +382,25 @@ fn build_paths_with(root: &Path, launcher: bool, data: Option<&Path>) -> BuildPa
 }
 
 fn game_exe_at(paths: &BuildPaths) -> PathBuf {
+    // A native Linux build is the same game and needs no compatibility runner;
+    // when it exists it wins over the Windows executable. The `.exe` remains the
+    // fallback so a shipped Proton build and older launcher builds still play.
+    #[cfg(target_os = "linux")]
+    {
+        // The launcher's native build keeps CMake's output folder intact under
+        // `native-fefw`; a release layout may also carry `release/fefw`.
+        if paths.launcher {
+            if let Some(native) = crate::linux::native_exe() {
+                if native.is_file() {
+                    return native;
+                }
+            }
+        }
+        let native = paths.fefw.join("release").join("fefw");
+        if native.is_file() {
+            return native;
+        }
+    }
     paths.fefw.join("release").join("fefw.exe")
 }
 
@@ -441,9 +460,9 @@ pub fn game_folder() -> Option<PathBuf> {
 /// and the old code then marked stage 5 done, wrote `fefw.ini`, reported "the game is built and ready to play" and left Play
 /// disabled for ever with no reason given (issue #120).
 ///
-/// The artifact is a Windows PE on every platform that produces it, so the header checks below need no platform gate: the build
-/// uses the Windows toolchain and says so off Windows (`platform::build_supported`), while the Linux release ships that same
-/// `fefw.exe` and runs it through Proton, umu-run or Wine. `game_exe()` names it `.exe` everywhere for that reason.
+/// Windows builds a PE image. Linux builds a native ELF when the native toolchain is present, and falls back to a shipped
+/// `fefw.exe` for the Proton path. `exe_defect` accepts both headers under the platform's own `cfg`, so a truncated or
+/// foreign file is still refused before Play.
 fn verify_game_exe(root: &Path) -> Result<(), String> {
     let exe = game_exe(root);
     let Some(defect) = exe_defect(&exe) else {
@@ -523,7 +542,7 @@ fn finish_build(root: &Path, completion: &mut BuildCompletion<'_>) -> Result<(),
     Ok(())
 }
 
-/// What keeps Windows from starting `path`, phrased as the rest of a sentence; `None` when the file
+/// What keeps the host from starting `path`, phrased as the rest of a sentence; `None` when the file
 /// looks like a linked executable. Existence alone is not enough: a build script can create `fefw.exe`
 /// and exit 0 before the linker writes anything (0 bytes), and a full disk or an interrupted antivirus
 /// scan leaves a header cut in half. Only the headers are read, never the image itself.
@@ -544,7 +563,28 @@ fn exe_defect(path: &Path) -> Option<String> {
     };
     let mut dos = [0u8; 64];
     if file.read_exact(&mut dos).is_err() {
-        return Some(format!("is truncated at {len} bytes: it has no complete DOS header"));
+        return Some(format!("is truncated at {len} bytes: it has no complete executable header"));
+    }
+    // The native Linux build is an ELF file, so the Windows-only checks below do
+    // not apply to it. Accept a complete 64-bit little-endian x86-64 executable
+    // and reject anything else with a reason the build page can show.
+    #[cfg(target_os = "linux")]
+    if &dos[0..4] == b"\x7fELF" {
+        if dos[4] != 2 {
+            return Some("is not a 64-bit ELF executable".to_string());
+        }
+        if dos[5] != 1 {
+            return Some("is not a little-endian ELF executable".to_string());
+        }
+        let e_type = u16::from_le_bytes([dos[16], dos[17]]);
+        if e_type != 2 && e_type != 3 {
+            return Some(format!("is an ELF file of type {e_type}, not a linked executable"));
+        }
+        let machine = u16::from_le_bytes([dos[18], dos[19]]);
+        if machine != 0x3e {
+            return Some(format!("is an ELF executable for machine {machine:#06x}, not x86-64"));
+        }
+        return None;
     }
     if &dos[0..2] != b"MZ" {
         return Some("is not a Windows executable: it has no MZ header".to_string());
@@ -4118,8 +4158,9 @@ pub fn build(
     exefs: PathBuf,
     romfs: PathBuf,
     dlc: Option<PathBuf>,
+    forced_cpu: Option<crate::cpu::Variant>,
 ) -> Result<JobResult, String> {
-    build_steps(ctx, exefs, romfs, dlc).map_err(|e| {
+    build_steps(ctx, exefs, romfs, dlc, forced_cpu).map_err(|e| {
         let line = (cfg!(windows) && launcher_build())
             .then(root)
             .flatten()
@@ -4142,6 +4183,7 @@ fn build_steps(
     exefs: PathBuf,
     romfs: PathBuf,
     dlc: Option<PathBuf>,
+    forced_cpu: Option<crate::cpu::Variant>,
 ) -> Result<JobResult, String> {
     // The engine is compiled by the Windows toolchain; a platform without it gets a sentence, not
     // ninety steps that fail at CMake configure.
@@ -4149,6 +4191,14 @@ fn build_steps(
         return Err(crate::platform::build_unsupported_reason());
     }
     let root = root().ok_or("the engine folder engine/fefw-recomp is missing beside the launcher; unpack the repository whole, or set EW_ENGINE to its path")?;
+    // The native path does not use the carried Windows toolchain or its build
+    // folders. Keep it before the damage probe and the MSVC steps so a Linux
+    // build cannot accidentally execute a Windows helper through Wine.
+    #[cfg(target_os = "linux")]
+    if crate::linux::native_toolchain_available() {
+        ctx.log(format!("native Linux build: {}", root.display()));
+        return crate::linux::build_native(ctx, &root, &exefs, &romfs, dlc.as_deref(), forced_cpu);
+    }
     let paths = build_paths(&root);
     if paths.launcher {
         ctx.log(format!(
@@ -4560,13 +4610,38 @@ fn build_steps(
     let cpu = crate::cpu::probe();
     let chosen = crate::cpu::choose(&cpu);
     ctx.log(format!("cpu: {}", crate::cpu::summary(&cpu, &chosen)));
-    let variant =
-        chosen.map_err(|why| format!("{why}\n\nThe game cannot be built for this processor."))?;
-    ctx.log(format!(
-        "cpu build: {} ({})",
-        variant.key(),
-        variant.label()
-    ));
+    let variant = match chosen {
+        Ok(best) => match forced_cpu {
+            Some(forced) => {
+                if !crate::cpu::supports(best, forced) {
+                    return Err(format!(
+                        "The forced {} build needs {}, but this processor's best supported build is {}. Set CPU target to Automatic on Game Setup and build again.",
+                        forced.key(),
+                        forced.label(),
+                        best.key()
+                    ));
+                }
+                ctx.log(format!(
+                    "cpu build: {} ({}) forced by the build settings; automatic would use {}",
+                    forced.key(),
+                    forced.label(),
+                    best.key()
+                ));
+                forced
+            }
+            None => {
+                ctx.log(format!(
+                    "cpu build: {} ({})",
+                    best.key(),
+                    best.label()
+                ));
+                best
+            }
+        },
+        Err(why) => {
+            return Err(format!("{why}\n\nThe game cannot be built for this processor."));
+        }
+    };
     event_emitter.stage_progress("recompile", 0.1, "preparing build environment").ok();
     // The scripts must not run vcvars64 again: run_env passes the environment toolchain::init already ran it for
     // (INCLUDE, LIB and PATH), and a second run costs about 2 s per nx_env.cmd call, expands a long PATH past cmd's
@@ -4800,6 +4875,7 @@ fn build_steps(
                 let mut envs: Vec<(&str, &str)> = vec![
                     ("NX_ENV_READY", "1"),
                     ("NX_JOBS", &jobs),
+                    ("FEFW_CPU_VARIANT", variant.key()),
                     ("SCCACHE_DIR", sccache_dir.as_str()),
                 ];
                 if let Some(vc) = &vc_env {
@@ -7747,11 +7823,18 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     if let Some(problem) = launch_problem(&exe) {
         return Err(problem);
     }
-    // Linux has no Windows build toolchain in the release path. When a
-    // prebuilt fefw.exe is present, lay out the run folder from the dump the
-    // player chose, then rewrite its paths for the Proton filesystem.
+    // Linux has two launch paths. A native `fefw` reads real Linux paths; a
+    // shipped or rebuilt `fefw.exe` runs under Proton and needs `Z:` paths. The
+    // executable header decides which configuration and which launch command
+    // this call uses.
     #[cfg(target_os = "linux")]
-    crate::linux::ensure_run_config(&root, &dir, config)?;
+    let native_exe = crate::linux::is_native_exe(&exe);
+    #[cfg(target_os = "linux")]
+    if native_exe {
+        crate::linux::ensure_run_config_native(&root, &dir, config)?;
+    } else {
+        crate::linux::ensure_run_config(&root, &dir, config)?;
+    }
     if !dir.join("fefw.ini").is_file() {
         return Err("the game is not built yet: run Build the game on Game Setup".into());
     }
@@ -7761,7 +7844,11 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
     // could not be put where the game reads it: starting anyway opens an empty game and looks like data loss.
     sync_save_dir(&dir)?;
     #[cfg(target_os = "linux")]
-    crate::linux::rewrite_ini_paths(&root, &dir, config)?;
+    if native_exe {
+        crate::linux::rewrite_ini_paths_native(&root, &dir, config)?;
+    } else {
+        crate::linux::rewrite_ini_paths(&root, &dir, config)?;
+    }
     // A damaged Auto file is opened at boot and can make the game copy the
     // zstd error code as a length (#77). Check it before the game starts and
     // move it to backups unchanged, so the next Play can reach the title
@@ -7917,11 +8004,27 @@ pub fn play(config: &crate::config::Config, allow_empty: bool) -> Result<(), Str
         .unwrap_or(0);
     #[cfg(not(target_os = "linux"))]
     let ini_path = dir.join("fefw.ini");
-    // Linux starts the Windows engine through Proton/umu/Wine. Keep the
-    // Windows command line below byte-for-byte as it was: the compatibility
-    // path is a separate branch, not a change to production Windows launch.
+    // A native Linux executable starts directly. A Windows `fefw.exe` keeps the
+    // existing Proton/umu/Wine path; the two commands are separate branches so a
+    // native build never inherits Wine path translation or a prefix.
     #[cfg(target_os = "linux")]
-    let child = crate::linux::start(&exe, &dir, &root, config)?;
+    let child = if crate::linux::is_native_exe(&exe) {
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(&dir)
+            .arg("--ini")
+            .arg(dir.join("fefw.ini"))
+            .env("NXRT_LAUNCHER_DIR", &root)
+            .env("NXRT_DIAG_WATCHDOG_SECONDS", "30")
+            .env("NXRT_GFX_LOG_FPS", "1");
+        if !graphics.re_shade {
+            cmd.env("DISABLE_VK_LAYER_reshade_1", "1")
+                .env("DISABLE_VK_LAYER_reshade", "1");
+        }
+        cmd.spawn()
+            .map_err(|e| format!("starting {}: {e}", exe.display()))?
+    } else {
+        crate::linux::start(&exe, &dir, &root, config)?
+    };
     #[cfg(not(target_os = "linux"))]
     let child = {
         let mut cmd = Command::new(&exe);

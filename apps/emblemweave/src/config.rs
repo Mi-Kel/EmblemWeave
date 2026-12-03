@@ -68,6 +68,37 @@ impl Default for Runtime {
     }
 }
 
+/// Choices that change how the game build is produced, rather than how it
+/// runs. These are read when a build starts; changing one does not touch the
+/// CPU feature detection that chooses the default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Build {
+    /// The lifted game code's processor target: `auto` uses the best variant
+    /// this PC supports, while `v3` or `fma` force that target for an A/B build.
+    pub cpu_variant: String,
+}
+
+impl Default for Build {
+    fn default() -> Self {
+        Build {
+            cpu_variant: "auto".into(),
+        }
+    }
+}
+
+impl Build {
+    /// Keep hand-edited or older values inside the three targets the build
+    /// understands. `auto` is the safe default for anything else.
+    pub fn normalize(&mut self) {
+        self.cpu_variant = match self.cpu_variant.trim().to_ascii_lowercase().as_str() {
+            "v3" => "v3".into(),
+            "fma" => "fma".into(),
+            _ => "auto".into(),
+        };
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Graphics {
@@ -889,6 +920,7 @@ pub struct Config {
     pub paths: Paths,
     pub system: System,
     pub runtime: Runtime,
+    pub build: Build,
     pub graphics: Graphics,
     pub performance: Performance,
     pub lab: Lab,
@@ -989,6 +1021,7 @@ impl Config {
                         apply_saved_mode(&text, &mut cfg);
                         cfg.audio.normalize();
                         cfg.performance.normalize();
+                        cfg.build.normalize();
                         cfg.graphics.normalize();
                         // The DLSS replacement's FidelityFX entry was called "FSR 3" before it named the provider it runs.
                         if cfg.graphics.dlss_upscaler == "FSR 3" {
@@ -1173,11 +1206,31 @@ mod tests {
         cfg.graphics.frame_limit = 120;
         cfg.interface_mode = InterfaceMode::Advanced;
         cfg.ui_language = Language::Japanese;
+        cfg.build.cpu_variant = "fma".into();
         let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back.system.user_name, "XiØN");
         assert_eq!(back.graphics.frame_limit, 120);
         assert_eq!(back.interface_mode, InterfaceMode::Advanced);
         assert_eq!(back.ui_language, Language::Japanese);
+        assert_eq!(back.build.cpu_variant, "fma");
+    }
+
+    #[test]
+    fn build_cpu_target_defaults_to_auto_and_normalizes_hand_edited_values() {
+        let cfg: Config = serde_json::from_str(r#"{"theme":"emblem"}"#).unwrap();
+        assert_eq!(cfg.build.cpu_variant, "auto");
+
+        let mut build = Build { cpu_variant: " V3 ".into() };
+        build.normalize();
+        assert_eq!(build.cpu_variant, "v3");
+
+        build.cpu_variant = "FMA".into();
+        build.normalize();
+        assert_eq!(build.cpu_variant, "fma");
+
+        build.cpu_variant = "compat".into();
+        build.normalize();
+        assert_eq!(build.cpu_variant, "auto");
     }
 
     #[test]

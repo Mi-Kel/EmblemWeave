@@ -19,6 +19,168 @@ use std::time::{Duration, Instant};
 pub const APP_NAME: &str = "Fire Emblem: Fortune's Weave (EmblemWeave)";
 
 // ---------------------------------------------------------------------------
+// Native Linux build and executable
+// ---------------------------------------------------------------------------
+
+/// The native build needs the same tools the shell script does. Checking them
+/// here keeps the launcher from offering a build that would fail at the first
+/// `cmake` call; the reason names what is missing.
+pub fn native_toolchain_available() -> bool {
+    ["clang", "clang++", "cmake", "ninja", "bash"]
+        .iter()
+        .all(|t| find_on_path(t).is_some())
+        && find_on_path("python3").or_else(|| find_on_path("python")).is_some()
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH")?
+        .to_string_lossy()
+        .split(':') // Linux only; this module is cfg(target_os = "linux").
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.is_file())
+}
+
+fn python_for(root: &Path) -> Result<PathBuf, String> {
+    // The lifter has its own dependencies (lz4, capstone). Prefer the venv the
+    // documented setup creates; a system python without them fails during the
+    // first lift, long after the build looked healthy.
+    for candidate in ["tools/.venv/bin/python", "recomp/.venv/bin/python"] {
+        let p = root.join(candidate);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    find_on_path("python3")
+        .or_else(|| find_on_path("python"))
+        .ok_or_else(|| "Python 3 is not on PATH; install it and try again.".into())
+}
+
+/// Where the native build leaves its executable. Kept under the launcher's data
+/// folder so a launcher update does not delete a build the user just made.
+pub fn native_exe() -> Option<PathBuf> {
+    Some(crate::config::Config::dir()?.join("build/native-fefw/game/fefw"))
+}
+
+/// Whether a path is a Linux executable rather than the Windows `fefw.exe`.
+/// The first four bytes are enough to keep the two launch paths apart.
+pub fn is_native_exe(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"\x7fELF"
+}
+
+fn run_logged(ctx: &crate::jobs::Ctx, label: &str, cmd: &mut Command) -> Result<(), String> {
+    ctx.log(format!("{label}: {cmd:?}"));
+    let out = cmd.output().map_err(|e| format!("{label}: {e}"))?;
+    for line in String::from_utf8_lossy(&out.stdout).lines().chain(String::from_utf8_lossy(&out.stderr).lines()) {
+        if !line.trim().is_empty() {
+            ctx.log(line);
+        }
+    }
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("{label} failed with {}", out.status))
+    }
+}
+
+/// Compile the lifted modules and the native executable, then write the paths
+/// the executable reads. This is the launcher equivalent of
+/// `recomp/scripts/build_game.sh`; the script is reused rather than copied so a
+/// change to the build has one owner.
+pub fn build_native(
+    ctx: &crate::jobs::Ctx,
+    root: &Path,
+    exefs: &Path,
+    romfs: &Path,
+    dlc: Option<&Path>,
+    forced_cpu: Option<crate::cpu::Variant>,
+) -> Result<crate::jobs::JobResult, String> {
+    use crate::jobs::StageStatus;
+    let data = crate::config::Config::dir().ok_or(crate::platform::NO_DATA_DIR)?;
+    let build = data.join("build/native-fefw");
+    let game_build = build.join("game");
+    std::fs::create_dir_all(&game_build).map_err(|e| format!("creating {}: {e}", game_build.display()))?;
+    let python = python_for(root)?;
+    let script = root.join("recomp/scripts/build_game.sh");
+    if !script.is_file() {
+        return Err(format!("The engine build script is missing: {}", script.display()));
+    }
+    if !exefs.is_dir() || !romfs.is_dir() {
+        return Err("Choose the ExeFS and RomFS folders on Game Setup before building.".into());
+    }
+
+    ctx.start(0);
+    ctx.end(0, StageStatus::Done, format!("python3: {}", python.display()));
+
+    ctx.start(1);
+    let prepare = root.join("tools/nso/prepare_exefs.py");
+    // The lifter reads the launcher-owned copy at game/dump/exefs. Never write
+    // the prepared main over the user's dump: that would replace their NSO with
+    // an uncompressed image and make the next prepare fail.
+    let prepared_exefs = root.join("game/dump/exefs");
+    if prepare.is_file() {
+        std::fs::create_dir_all(&prepared_exefs)
+            .map_err(|e| format!("creating {}: {e}", prepared_exefs.display()))?;
+        let mut cmd = Command::new(&python);
+        cmd.current_dir(root)
+            .arg(&prepare)
+            .arg("--exefs")
+            .arg(exefs)
+            .arg("--out")
+            .arg(&prepared_exefs);
+        run_logged(ctx, "prepare ExeFS", &mut cmd)?;
+        ctx.end(1, StageStatus::Done, "ExeFS prepared");
+    } else {
+        return Err(format!("The ExeFS preparation tool is missing: {}", prepare.display()));
+    }
+
+    ctx.start(2);
+    let mut cmd = Command::new("bash");
+    cmd.current_dir(root)
+        .arg(&script)
+        .arg("fefw")
+        .env("NX_BUILD", &build)
+        .env("NX_GAME_BUILD", &game_build)
+        .env("NX_PYTHON", &python)
+        .env("FEFW_CPU_VARIANT", forced_cpu.map(|c| c.key()).unwrap_or("fma"));
+    run_logged(ctx, "native build", &mut cmd)?;
+    if ctx.cancelled() {
+        return Err("Build cancelled.".into());
+    }
+    ctx.end(2, StageStatus::Done, "lifted modules compiled");
+
+    ctx.start(3);
+    ctx.end(3, StageStatus::Done, "ASTC to BC7 transcoder built from source");
+    ctx.start(4);
+    let exe = game_build.join("fefw");
+    if !exe.is_file() {
+        return Err(format!("The native build finished without producing {}", exe.display()));
+    }
+    ctx.end(4, StageStatus::Done, format!("{}", exe.display()));
+
+    ctx.start(5);
+    ctx.end(5, StageStatus::Done, "uses the shared SPIR-V cache; no Windows shader tool runs");
+    ctx.start(6);
+    ctx.end(6, StageStatus::Skipped, "shader cache is read at run time");
+
+    ctx.start(7);
+    let run_dir = data.join("play");
+    let mut config = crate::config::Config::default();
+    config.paths.exefs = prepared_exefs.display().to_string();
+    config.paths.romfs = romfs.display().to_string();
+    if let Some(dlc) = dlc {
+        config.paths.dlc = dlc.display().to_string();
+    }
+    ensure_run_config_native(root, &run_dir, &config)?;
+    ctx.end(7, StageStatus::Done, format!("{}", run_dir.join("fefw.ini").display()));
+    Ok(crate::jobs::JobResult::Engine(run_dir))
+}
+
+// ---------------------------------------------------------------------------
 // Runner discovery
 // ---------------------------------------------------------------------------
 
@@ -366,10 +528,36 @@ pub fn ensure_run_config(
     dir: &Path,
     config: &crate::config::Config,
 ) -> Result<(), String> {
+    ensure_run_config_with(root, dir, config, wine_path, "The Windows engine reads these paths inside Proton.")
+}
+
+/// The native executable reads Linux paths directly, so no `Z:` translation is
+/// involved. The file layout is otherwise identical to the Proton one.
+pub fn ensure_run_config_native(
+    root: &Path,
+    dir: &Path,
+    config: &crate::config::Config,
+) -> Result<(), String> {
+    ensure_run_config_with(
+        root,
+        dir,
+        config,
+        |p| p.display().to_string(),
+        "Written by EmblemWeave for the native Linux engine.",
+    )
+}
+
+fn ensure_run_config_with(
+    root: &Path,
+    dir: &Path,
+    config: &crate::config::Config,
+    style: fn(&Path) -> String,
+    note: &str,
+) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let ini = dir.join("fefw.ini");
     if ini.is_file() {
-        return rewrite_ini_paths(root, dir, config);
+        return rewrite_ini_paths_with(root, dir, config, style);
     }
     let exefs = PathBuf::from(config.paths.exefs.trim());
     let romfs = PathBuf::from(config.paths.romfs.trim());
@@ -383,10 +571,10 @@ pub fn ensure_run_config(
     std::fs::create_dir_all(&mods).map_err(|e| format!("creating {}: {e}", mods.display()))?;
     let dlc = {
         let p = PathBuf::from(config.paths.dlc.trim());
-        p.is_dir().then(|| wine_path(&p)).unwrap_or_default()
+        p.is_dir().then(|| style(&p)).unwrap_or_default()
     };
     let text = format!(
-        "; Written by EmblemWeave on Linux. The Windows engine reads these paths inside Proton.\n\
+        "; Written by EmblemWeave on Linux. {note}\n\
          [log]\npath = fefw.log\n\
          [fs]\nexefs = {}\nromfs = {}\nsave_dir = {}\nmods = {}\n\
          [aoc]\ndir = {}\n\
@@ -396,13 +584,13 @@ pub fn ensure_run_config(
          [diag]\nwatchdog_seconds = 30\n\
          [fefw]\nfps60 = 1\n\
          [engine]\nbuilt_by = {}\n",
-        wine_path(&exefs),
-        wine_path(&romfs),
-        wine_path(&save),
-        wine_path(&mods),
+        style(&exefs),
+        style(&romfs),
+        style(&save),
+        style(&mods),
         dlc,
-        wine_path(&root.join("work").join("shaders").join("spirv")),
-        wine_path(&root.join("work").join("bc7_cache")),
+        style(&root.join("work").join("shaders").join("spirv")),
+        style(&root.join("work").join("bc7_cache")),
         env!("CARGO_PKG_VERSION"),
     );
     let tmp = dir.join("fefw.ini.tmp");
@@ -419,6 +607,25 @@ pub fn rewrite_ini_paths(
     dir: &Path,
     config: &crate::config::Config,
 ) -> Result<(), String> {
+    rewrite_ini_paths_with(root, dir, config, wine_path)
+}
+
+/// The native build writes real Linux paths. It shares the key handling with
+/// the Proton rewrite so both modes agree on which settings the launcher owns.
+pub fn rewrite_ini_paths_native(
+    root: &Path,
+    dir: &Path,
+    config: &crate::config::Config,
+) -> Result<(), String> {
+    rewrite_ini_paths_with(root, dir, config, |p| p.display().to_string())
+}
+
+fn rewrite_ini_paths_with(
+    root: &Path,
+    dir: &Path,
+    config: &crate::config::Config,
+    style: fn(&Path) -> String,
+) -> Result<(), String> {
     let ini = dir.join("fefw.ini");
     let Ok(mut text) = std::fs::read_to_string(&ini) else {
         return Ok(());
@@ -426,33 +633,33 @@ pub fn rewrite_ini_paths(
     let exefs = PathBuf::from(config.paths.exefs.trim());
     let romfs = PathBuf::from(config.paths.romfs.trim());
     if exefs.is_dir() {
-        text = set_ini_key(&text, "fs", "exefs", &wine_path(&exefs));
+        text = set_ini_key(&text, "fs", "exefs", &style(&exefs));
     }
     if romfs.is_dir() {
-        text = set_ini_key(&text, "fs", "romfs", &wine_path(&romfs));
+        text = set_ini_key(&text, "fs", "romfs", &style(&romfs));
     }
     let dlc = PathBuf::from(config.paths.dlc.trim());
     if dlc.is_dir() {
-        text = set_ini_key(&text, "aoc", "dir", &wine_path(&dlc));
+        text = set_ini_key(&text, "aoc", "dir", &style(&dlc));
     }
     if let Some(save) = crate::config::Config::save_dir() {
         std::fs::create_dir_all(&save).ok();
-        text = set_ini_key(&text, "fs", "save_dir", &wine_path(&save));
+        text = set_ini_key(&text, "fs", "save_dir", &style(&save));
     }
     let mods = dir.join("mods");
     std::fs::create_dir_all(&mods).ok();
-    text = set_ini_key(&text, "fs", "mods", &wine_path(&mods));
+    text = set_ini_key(&text, "fs", "mods", &style(&mods));
     text = set_ini_key(
         &text,
         "nvn",
         "shader_cache",
-        &wine_path(&root.join("work").join("shaders").join("spirv")),
+        &style(&root.join("work").join("shaders").join("spirv")),
     );
     text = set_ini_key(
         &text,
         "nvn",
         "bc7_cache",
-        &wine_path(&root.join("work").join("bc7_cache")),
+        &style(&root.join("work").join("bc7_cache")),
     );
     std::fs::write(&ini, text).map_err(|e| format!("writing {}: {e}", ini.display()))
 }

@@ -35,10 +35,11 @@ Requirements are listed under [System requirements](REQUIREMENTS.md); failures a
 - The lifter, the generated C++ and the runtime are compiled with LLVM clang-cl and lld-link through CMake and Ninja. The
   launcher validates the exact executables and the Visual Studio environment before a build starts, records their
   fingerprint, and refuses to mix builds from different compilers.
-- **Two processor targets.** The lifted code is built as `fma` (FMA3 + AVX) or `compat` (SSE4.2 + POPCNT, no FMA3).
-  `apps/emblemweave/src/cpu.rs` probes the processor and passes `FEFW_CPU_VARIANT`; the engine re-checks at start and
-  writes `fefw_fatal.txt` and exit code 4 naming anything missing. Both configure paths are verified: the `compat` tree
-  contains no `-mfma`, and its stub compiles with `FEFW_CPU_NEEDS_COMPAT_BUILD`.
+- **Three processor targets.** The lifted code is built as `v3` (AVX2 + BMI2 + FMA3), `fma` (FMA3 + AVX) or `compat`
+  (SSE4.2 + POPCNT, no FMA3). `apps/emblemweave/src/cpu.rs` probes the processor and passes `FEFW_CPU_VARIANT`; the engine
+  re-checks at start and writes `fefw_fatal.txt` and exit code 4 naming anything missing. Each tree contains only its own
+  flags (`-mavx2 -mbmi2 -mfma -msse4.2 -mpopcnt`, `-mfma`, or neither) and compiles the stub with the matching
+  `FEFW_CPU_NEEDS_*_BUILD`.
 - Build folders are reused when the compiler, generator and toolchain file match, including a toolchain path spelled
   with `..`; a folder that lost its compiler is reset instead of failing.
 - An optional `sccache` is used when present. The build takes a lock so two builds cannot write the same objects.

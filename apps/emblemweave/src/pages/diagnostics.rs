@@ -242,12 +242,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     &p,
                     "Instruction sets",
                     &format!(
-                        "SSE4.2 {} · POPCNT {} · CMPXCHG16B {} · AVX {} · FMA3 {}",
+                        "SSE4.2 {} · POPCNT {} · CMPXCHG16B {} · AVX {} · FMA3 {} · AVX2 {} · BMI2 {}",
                         if f.sse42 { "yes" } else { "no" },
                         if f.popcnt { "yes" } else { "no" },
                         if f.cx16 { "yes" } else { "no" },
                         if f.avx { "yes" } else { "no" },
-                        if f.fma { "yes" } else { "no" }
+                        if f.fma { "yes" } else { "no" },
+                        if f.avx2 { "yes" } else { "no" },
+                        if f.bmi2 { "yes" } else { "no" }
                     ),
                 );
                 match &chosen {

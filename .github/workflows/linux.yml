@@ -115,6 +115,75 @@ jobs:
           if-no-files-found: error
           path: engine/fefw-recomp/runtime/build/linux-native/nxrt_linux_link_check
 
+  game:
+    name: Native game executable (stub lifted modules)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the native game toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld cmake ninja-build python3 \
+            libvulkan-dev mesa-vulkan-drivers libx11-dev libxext-dev libxrandr-dev \
+            libxi-dev libxcursor-dev libxinerama-dev libxkbcommon-dev libwayland-dev \
+            wayland-protocols libegl1-mesa-dev libgles2-mesa-dev
+      # The lifted modules come from the player's own dump and are not in this
+      # repository. Empty archives let this job compile, link and start the real
+      # native executable; they do not stand in for a playable game. A local run
+      # with a dump builds the six archives through build_game.sh instead.
+      - name: Create the lifted-module fixture
+        run: |
+          set -euo pipefail
+          libs="$RUNNER_TEMP/fefw-libs"
+          mkdir -p "$libs"
+          cat > "$RUNNER_TEMP/stub.cpp" <<'EOF'
+          #include <cstdint>
+          #include "nxrecomp/ctx.h"
+          extern "C" {
+          const NxModule nxmod_main = {}, nxmod_sdk = {}, nxmod_subsdk0 = {}, nxmod_subsdk1 = {}, nxmod_subsdk2 = {}, nxmod_rtld = {};
+          const uint32_t nxmod_main_abi = 3, nxmod_sdk_abi = 3, nxmod_subsdk0_abi = 3, nxmod_subsdk1_abi = 3, nxmod_subsdk2_abi = 3, nxmod_rtld_abi = 3;
+          }
+          EOF
+          clang++ -std=c++20 -fno-exceptions -fno-rtti -I engine/fefw-recomp/recomp/include \
+            -c "$RUNNER_TEMP/stub.cpp" -o "$RUNNER_TEMP/stub.o"
+          for m in main sdk subsdk0 subsdk1 subsdk2 rtld; do
+            ar rcs "$libs/libfefw_$m.a" "$RUNNER_TEMP/stub.o"
+          done
+          printf '# CI fixture: no lifted sites\n' > "$libs/main.sites"
+      - name: Configure and link the native executable
+        run: |
+          set -euo pipefail
+          cmake -S engine/fefw-recomp/game-build/fefw -B "$RUNNER_TEMP/fefw-game" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DFEFW_LIB_DIR="$RUNNER_TEMP/fefw-libs" \
+            -DFEFW_CPU_VARIANT=fma \
+            -DNXRT_PLATFORM_ONLY=OFF -DNXRT_BUILD_GFX=ON -DNXRT_BUILD_TESTS=OFF \
+            -DNXRT_ASTC2BC7=ON -DNXRT_UPSCALER_FSR=OFF -DNXRT_UPSCALER_DLSS=OFF \
+            -DNXRT_UPSCALER_XESS=OFF -DNXRT_UPSCALER_NIS=OFF -DNXRT_UPSCALER_MAKO=OFF \
+            -DNXRT_DAV1D=OFF -DNXRT_LIBVPX=OFF \
+            -DNXRT_DEPS_DIR="$RUNNER_TEMP/nxrt-deps" \
+            -DSDL_X11_XSCRNSAVER=OFF
+          cmake --build "$RUNNER_TEMP/fefw-game" --target fefw -j 4
+      - name: Verify the native executable starts
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/fefw-game/fefw"
+          file "$bin"
+          readelf -h "$bin" | grep 'Class:[[:space:]]*ELF64' >/dev/null
+          readelf -h "$bin" | grep 'Machine:[[:space:]]*Advanced Micro Devices X86-64' >/dev/null
+          if ldd "$bin" | grep 'not found'; then
+            echo "the native game has unresolved shared libraries"
+            exit 1
+          fi
+          "$bin" --list-gpus
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-native-game
+          if-no-files-found: error
+          path: ${{ runner.temp }}/fefw-game/fefw
+
   packaging:
     name: Linux archive checks
     runs-on: ubuntu-latest

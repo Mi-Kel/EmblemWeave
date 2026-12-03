@@ -636,8 +636,12 @@ impl App {
             ) {
                 (Some(exefs), Some(romfs)) => {
                     let dlc = self.game.dlc.clone();
+                    // The setting is read when the build starts, so an A/B
+                    // switch applies to this build even if auto-detection
+                    // would choose a different target.
+                    let forced_cpu = crate::cpu::forced(&self.config.build.cpu_variant);
                     jobs::spawn(JobKind::Engine, &engine::STAGES, move |ctx| {
-                        engine::build(ctx, exefs, romfs, dlc)
+                        engine::build(ctx, exefs, romfs, dlc, forced_cpu)
                     })
                 }
                 _ => {

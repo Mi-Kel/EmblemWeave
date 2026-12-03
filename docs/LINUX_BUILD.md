@@ -1,8 +1,9 @@
 # Building and running the Linux prototype
 
 This page is command-first: what to install, how to build and test the platform layer and the runtime, how to build
-and test the launcher, and how the optional Proton path is launched. It describes the code on `main`. No native game
-executable exists yet; [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md) is the evidence log.
+and test the launcher, how to produce the native `fefw` executable from a user's own dump, and how the Proton path is
+launched. [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md) is the evidence log; it separates what has been built from what
+has only been compiled.
 
 ## 1. Host requirements
 
@@ -87,10 +88,11 @@ the remaining graphics/audio/game stages are in
 ### 3.2 Native lifted modules and link check
 
 The recompiler is the same Python lifter the Windows build uses. On Linux,
-`recomp/scripts/build_game.sh` configures CMake/Ninja with native clang, lifts
-the user's own NSOs into `work/lift/fefw`, and compiles the generated C++ into
-ELF static archives. It is the POSIX counterpart of `build_game.cmd`; it does
-not call `vcvars64.bat`, PowerShell, clang-cl, Wine or Proton.
+`recomp/scripts/build_game.sh fefw` configures CMake/Ninja with native clang,
+lifts the user's own NSOs into `work/lift/fefw`, compiles the generated C++ into
+ELF static archives, then builds and links the native `fefw` executable. It is
+the POSIX counterpart of `build_game.cmd`; it does not call `vcvars64.bat`,
+PowerShell, clang-cl, Wine or Proton.
 
 Install the lifter dependencies once in the repository's ignored tools venv:
 
@@ -106,15 +108,23 @@ With the user's dump at `engine/fefw-recomp/game/dump/exefs/{main,sdk,subsdk0,su
 engine/fefw-recomp/recomp/scripts/build_game.sh fefw
 ```
 
-The script defaults to `work/build/fefw-linux`, builds all six module libraries
-and then `fefw_link_check`. The link check prints each `NxModule` descriptor;
-it does **not** run game code. Use `--no-link-check` for only the libraries, or
-set `NX_PYTHON`, `NX_BUILD`, `NX_JOBS`, `FEFW_GEN` or `FEFW_LIFT_JOBS` to
+The script defaults to `work/build/fefw-linux`, builds all six module libraries,
+runs `fefw_link_check`, and then builds the native executable at
+`work/build/fefw-linux/game/fefw`. The link check prints each `NxModule`
+descriptor; it does **not** run game code. Use `--no-link-check` for only the
+libraries, `--no-game` for the libraries and link check, or set `NX_PYTHON`,
+`NX_BUILD`, `NX_GAME_BUILD`, `NX_JOBS`, `FEFW_GEN` or `FEFW_LIFT_JOBS` to
 override the defaults.
 
-That still does not produce `fefw`: the graphics shell, native audio sink and
-portable game entry point are separate stages in the pipeline map. The Windows
-build remains unchanged.
+The launcher uses this same script. On Linux, **Build the game** detects clang,
+CMake, Ninja and Python; it runs the script and then writes a native run
+configuration with real Linux paths. It prefers `tools/.venv/bin/python` so the
+lifter's `lz4` and `capstone` dependencies come from the documented venv. With
+no such venv it falls back to `python3` on `PATH`, which must already have
+`recomp/requirements.txt` installed. Without a dump the build cannot start; CI
+exercises the executable link and `--list-gpus` with empty fixture archives.
+
+The Windows build and the Proton path are unchanged.
 
 Run the diagnostic:
 
@@ -168,9 +178,11 @@ LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe ./EmblemWeave   # l
 unset WAYLAND_DISPLAY DISPLAY=:0 ./EmblemWeave                              # force X11
 ```
 
-The launch test opened the first window only; it did not click through the UI. On Linux the launcher's Game Setup
-**refuses Build the game** by design: the engine build path does not exist yet. That refusal is the correct current
-behaviour, not a bug to work around.
+The launch test opened the first window only; it did not click through the UI. On Linux, Game Setup's **Build the
+game** is now offered when the native toolchain and a dump are present; it runs `build_game.sh` and writes a native
+run configuration. A machine without clang/CMake/Ninja/Python gets the install hint from `platform.rs` and can still
+play a shipped `fefw.exe` through Proton. The native build path has been type-checked and unit-tested on Linux, but the
+full GUI build has not been run end-to-end in this workstream.
 
 ## 5. Release archive: build, package, verify
 
@@ -190,8 +202,9 @@ python3 tools/package_linux.py \
 (cd target/pkg-linux && sha256sum -c SHA256SUMS)
 ```
 
-`--engine` is optional. Without it the archive is launcher-only, its README says the Windows engine has to be built
-on Windows, and CI uses that form because no Linux runner can compile the engine. The archive always carries the
+`--engine` is optional. Without it the archive is launcher-only, and CI uses that form because a public runner has no
+user dump, lifted modules or translated shader cache to package. A native `fefw` can be built on Linux from those
+inputs, but the result is not distributable. The archive always carries the
 native launcher, `LICENSE`, `README-LINUX.txt`, the docs and the upscaler presets; a `--engine` archive also carries
 the Proton Play test at `tools/proton_validation.sh` (mode `0755`, and `verify_archive.py` requires it).
 
@@ -260,10 +273,12 @@ Notes:
 | Probe reports llvmpipe only | The host has no GPU driver; software Vulkan is not a gameplay target |
 | `cargo check` fails on a system library | Install the desktop `-dev` packages above; check `pkg-config --modversion xkbcommon` |
 | Proton prefix hangs | Expected outside Steam; use a real Steam installation |
-| CMake picks up Windows flags | You are on the full runtime path; the Linux prototype builds only the platform layer today |
+| CMake reports Windows-only flags | Use `recomp/scripts/build_game.sh` or the launcher's native build; the game CMake selects ELF archives and Linux link flags when `WIN32` is false |
+| Native build stops on `No module named 'lz4'` | Create `engine/fefw-recomp/tools/.venv` and install `recomp/requirements.txt` (section 3.2), or install the requirements for the `python3` on `PATH` |
 
 ## 8. What is deliberately not here
 
 No Proton fork, no bundled Wine, no DXVK/VKD3D dependency, no second engine, no launch script that hides a failure.
-The prototype is the platform layer, its test, the probe, and the launcher compile; everything else is in
-`docs/LINUX_IMPLEMENTATION_PLAN.md`.
+The native path builds from the user's dump; no game code, NSO, RomFS or shader corpus is committed or uploaded. The
+remaining runtime gaps (native audio sink, code-mod DLL loading, test tooling, typewriter probe, guest SEH) are listed
+in [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md).

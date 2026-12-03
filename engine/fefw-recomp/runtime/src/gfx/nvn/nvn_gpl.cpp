@@ -738,7 +738,11 @@ void pace_shader_work() {
         return;
     }
     const int64_t ms = std::min<int64_t>(cap, 1 + static_cast<int64_t>(late / 2));
+#ifdef _WIN32
     Sleep(static_cast<DWORD>(ms));
+#else
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+#endif
     const uint64_t n = g_paced_n.fetch_add(1, std::memory_order_relaxed) + 1;
     g_paced_ms.fetch_add(static_cast<uint64_t>(ms), std::memory_order_relaxed);
     if (n == 1) NXLOG_I(kTag, "compile threads step aside for late frames: up to %lld ms after a frame over %.0f ms ([nvn] compile_pace_ms)", static_cast<long long>(cap), after);

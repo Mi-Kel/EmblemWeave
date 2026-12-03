@@ -65,17 +65,23 @@ endforeach()
 add_custom_target(fefw_modules DEPENDS ${FEFW_MODULES})
 # FMA3 code generation: the lifted FMADD / FMLA family is std::fma, which without it is a call into the CRT's fmaf (16 % of the game's
 # job workers in Dagsion, notes/pacing.md). A fused result is exactly rounded either way; -ffp-contract=off still keeps separate
-# multiplies and adds apart. Needs an x64 CPU with FMA3 (2013 on).
+# multiplies and adds apart. Needs an x64 CPU with FMA3 (2013 on). AVX2 and BMI2 on top (the v3 variant) let the compiler use 256-bit
+# vector work and copies and BMI2's variable shifts and bit tests.
 #
-# The compat variant (game-build/release/fefw_build.py CPU_VARIANTS): the launcher names the one this processor runs in
-# FEFW_CPU_VARIANT (apps/emblemweave/src/cpu.rs), so a Sandy Bridge, Ivy Bridge or Xeon E5 v1/v2 gets lifted code without FMA3 and
-# does not die on an illegal instruction. Without -mfma, std::fma stays a correctly rounded call.
-set(FEFW_CPU_VARIANT "fma" CACHE STRING "processor target of the lifted code: fma (FMA3 + AVX) or compat (SSE4.2 + POPCNT)")
+# The variants (game-build/release/fefw_build.py CPU_VARIANTS): the launcher names the one this processor runs in FEFW_CPU_VARIANT
+# (apps/emblemweave/src/cpu.rs), so a Sandy Bridge, Ivy Bridge or Xeon E5 v1/v2 gets lifted code without FMA3, and a Haswell / Ryzen
+# gets the v3 build. Neither dies on an illegal instruction. Without -mfma, std::fma stays a correctly rounded call.
+set(FEFW_CPU_VARIANT "fma" CACHE STRING "processor target of the lifted code: v3 (AVX2 + BMI2 + FMA3), fma (FMA3 + AVX) or compat (SSE4.2 + POPCNT)")
 if(DEFINED ENV{FEFW_CPU_VARIANT} AND NOT "$ENV{FEFW_CPU_VARIANT}" STREQUAL "")
     set(FEFW_CPU_VARIANT "$ENV{FEFW_CPU_VARIANT}" CACHE STRING "processor target of the lifted code" FORCE)
 endif()
 if(FEFW_CPU_VARIANT STREQUAL "compat")
     message(STATUS "lifted code: compat build (SSE4.2 + POPCNT, no FMA3)")
+elseif(FEFW_CPU_VARIANT STREQUAL "v3")
+    message(STATUS "lifted code: v3 build (AVX2 + BMI2 + FMA3)")
+    foreach(t ${FEFW_MODULES})
+        target_compile_options(${t} PRIVATE -mavx2 -mbmi2 -mfma -msse4.2 -mpopcnt)
+    endforeach()
 else()
     message(STATUS "lifted code: fma build (FMA3 + AVX)")
     foreach(t ${FEFW_MODULES})

@@ -30,8 +30,11 @@ extern "C" void (*dav1d_nxrt_thread_hook)(int) = nullptr;
 
 namespace nxrt::nvn::be::gpu {
 
+#ifndef NXRT_HAS_GFX
+// The graphics shell (nvn_gpu.cpp) owns these when it is part of the build.
 uint64_t last_serial() { return 0; }
 bool serial_done(uint64_t) { return true; }
+#endif
 
 }  // namespace nxrt::nvn::be::gpu
 

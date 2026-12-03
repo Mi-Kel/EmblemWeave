@@ -181,6 +181,10 @@ if(NXRT_PCH)
 endif()
 
 add_library(nxrt STATIC ${NXRT_SOURCES})
+if(NXRT_BUILD_GFX)
+    # The graphics shell owns the NVN GPU fence in nvn_gpu.cpp; the POSIX movie stub must not also define it.
+    target_compile_definitions(nxrt PRIVATE NXRT_HAS_GFX=1)
+endif()
 if(NXRT_PCH)
     target_precompile_headers(nxrt PRIVATE "${NXRT_PCH_HEADER}")
 endif()

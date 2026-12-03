@@ -4,8 +4,13 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
+#else
+#include <cstdlib>
+#include <x86intrin.h>   // _mm_pause / __rdtsc
+#endif
 
 #include <volk.h>
 
@@ -24,7 +29,9 @@
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
 
+#ifdef _MSC_VER
 #pragma comment(lib, "synchronization.lib")   // WaitOnAddress / WakeByAddressSingle
+#endif
 
 namespace nxrt::nvn::be::cmdq {
 namespace {
@@ -70,7 +77,11 @@ thread_local bool t_q = false;               // this thread's calls are queued (
 inline size_t align16(size_t n) { return (n + 15) & ~size_t{15}; }
 
 void wake_worker() {
+#ifdef _WIN32
     if (g_q->sleeping.load(std::memory_order_seq_cst)) WakeByAddressSingle(&g_q->pub);
+#else
+    g_q->pub.notify_all();
+#endif
 }
 
 // Room for a record of `payload` bytes; returns where the payload goes. q_commit() publishes it.
@@ -88,7 +99,14 @@ uint8_t* q_begin(Exec exec, size_t payload) {
             q.unpublished = 0;
             q.pub.store(q.head, std::memory_order_seq_cst);
             wake_worker();
-            while (q.head + pad + total - (q.tail_seen = q.tail.load(std::memory_order_acquire)) > kRingBytes) { _mm_pause(); SwitchToThread(); }
+            while (q.head + pad + total - (q.tail_seen = q.tail.load(std::memory_order_acquire)) > kRingBytes) {
+                _mm_pause();
+#ifdef _WIN32
+                SwitchToThread();
+#else
+                std::this_thread::yield();
+#endif
+            }
         }
     }
     if (pad) {
@@ -123,6 +141,7 @@ inline void q_commit() {
 void worker_main() {
     log_set_thread_name("nvn-rec");
     diag_register_thread("nvn-rec", nullptr);
+#ifdef _WIN32
     {   // the same priority as the render thread ([sched] render_priority): the render thread waits for it at the end of each submission
         std::string v = config_get_str("sched", "render_priority", "normal");
         for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -132,6 +151,7 @@ void worker_main() {
         else if (v == "time_critical") p = THREAD_PRIORITY_TIME_CRITICAL;
         if (p != THREAD_PRIORITY_NORMAL) SetThreadPriority(GetCurrentThread(), p);
     }
+#endif
     Queue& q = *g_q;
     uint64_t t = 0;
     for (;;) {
@@ -144,7 +164,12 @@ void worker_main() {
             while ((p = q.pub.load(std::memory_order_acquire)) == t && __rdtsc() - t0 < spin) _mm_pause();
             if (p == t) {
                 q.sleeping.store(1, std::memory_order_seq_cst);
+#ifdef _WIN32
                 if (q.pub.load(std::memory_order_seq_cst) == t && !q.stop.load()) WaitOnAddress(&q.pub, &t, sizeof t, 5);
+#else
+                // The portable C++20 atomic wait has no timeout form in C++20; a short sleep keeps the stop flag responsive.
+                if (q.pub.load(std::memory_order_seq_cst) == t && !q.stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
                 q.sleeping.store(0, std::memory_order_relaxed);
                 continue;
             }
@@ -172,7 +197,11 @@ void do_sync() {
         if (i < 4000) _mm_pause();
         else {
             wake_worker();
+#ifdef _WIN32
             SwitchToThread();
+#else
+            std::this_thread::yield();
+#endif
         }
     }
     ++q.syncs;
@@ -683,7 +712,13 @@ void install() {
     }
     if (!g_q) {
         Queue* q = new Queue();
+#ifdef _WIN32
         q->mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, kRingBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+#else
+        // VirtualAlloc's equivalent here is a zero-filled allocation the process keeps for its lifetime (the queue has no
+        // destructor: it lives as long as the replay backend does).
+        q->mem = static_cast<uint8_t*>(std::calloc(kRingBytes, 1));
+#endif
         if (!q->mem) {
             delete q;
             NXLOG_W(kTag, "[nvn] replay_threads = 2: no memory for the command queue; recording stays on the render thread");
@@ -720,7 +755,11 @@ void shutdown() {
     if (!g_q || !g_running) return;
     Queue& q = *g_q;
     q.stop.store(true);
+#ifdef _WIN32
     WakeByAddressSingle(&q.pub);
+#else
+    q.pub.notify_all();
+#endif
     if (q.th.joinable()) q.th.join();
     g_running = false;
     // the wrappers stay: with no Scope open every call passes through
@@ -731,7 +770,11 @@ Scope::Scope() {
     on_ = true;
     t_q = true;
     g_q->active.store(1, std::memory_order_relaxed);
+#ifdef _WIN32
     if (g_q->sleeping.load(std::memory_order_seq_cst)) WakeByAddressSingle(&g_q->pub);
+#else
+    g_q->pub.notify_all();
+#endif
 }
 
 Scope::~Scope() {

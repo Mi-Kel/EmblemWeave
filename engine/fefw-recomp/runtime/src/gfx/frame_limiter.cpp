@@ -5,18 +5,29 @@
 
 #include "nxrt/log.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <emmintrin.h>  // _mm_pause
+#define NXRT_HAVE_MM_PAUSE 1
+#else
+#include <thread>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
+#include <ctime>
 #include <mutex>
 #include <vector>
 
+#ifdef _WIN32
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 #endif
 
 namespace nxrt {
@@ -37,7 +48,9 @@ struct FrameLimiter::Impl {
     std::atomic<double> game_fps{0.0};
     std::atomic<FrameLimiter::PreFrameFn> pre_fn{nullptr};
     std::atomic<void*> pre_user{nullptr};
+#ifdef _WIN32
     HANDLE timer = nullptr;  // high-resolution waitable timer; null means the Sleep(1) coarse wait
+#endif
 
     // Guards the state below. begin_frame holds it only for bookkeeping, never during the wait.
     std::mutex mu;
@@ -74,6 +87,7 @@ struct FrameLimiter::Impl {
     // Sleeps on the timer for coarse_ns (relative), then updates the overshoot average. False if the timer call failed.
     // The timer is per thread: the main and render threads can both pace on one limiter, and a shared auto-reset timer wakes only one
     // waiter, leaving the other blocked for good (the window-play hang at frame 4). The wait is also bounded so a lost signal can't hang.
+#ifdef _WIN32
     bool coarse_wait_timer(uint64_t coarse_ns) {
         thread_local HANDLE tl_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!tl_timer) return false;
@@ -89,6 +103,7 @@ struct FrameLimiter::Impl {
         overshoot_ema_ns = overshoot_ema_ns * 0.875 + over * 0.125;
         return true;
     }
+#endif
 
     // Returns once the monotonic clock has reached target (absolute ns).
     void wait_until(uint64_t target) {
@@ -97,6 +112,7 @@ struct FrameLimiter::Impl {
             if (t >= target) return;
             const uint64_t remaining = target - t;
             if (remaining > margin_ns()) {
+#ifdef _WIN32
                 if (timer) {
                     if (coarse_wait_timer(remaining - margin_ns())) continue;
                     // The timer call failed: spin the rest.
@@ -104,19 +120,47 @@ struct FrameLimiter::Impl {
                     Sleep(1);  // fallback when no high-resolution timer exists; no timeBeginPeriod
                     continue;
                 }
+#else
+                // clock_nanosleep with TIMER_ABSTIME avoids the drift a relative sleep would add and does not need a timer
+                // object; EINTR is the only expected failure and simply resumes the same absolute deadline.
+                struct timespec until {};
+                until.tv_sec = static_cast<time_t>(target / 1000000000ull);
+                until.tv_nsec = static_cast<long>(target % 1000000000ull);
+                const uint64_t requested = target;
+                if (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr) == 0) {
+                    const uint64_t woke = FrameLimiter::now_ns();
+                    const double over = woke > requested ? static_cast<double>(woke - requested) : 0.0;
+                    overshoot_ema_ns = overshoot_ema_ns * 0.875 + over * 0.125;
+                    continue;
+                }
+                if (errno != EINTR) {
+                    // Same fallback as Windows when the timer cannot be used: sleep in short slices, then spin.
+                    struct timespec slice {0, 1000000};
+                    nanosleep(&slice, nullptr);
+                }
+                continue;
+#endif
             }
+#ifdef NXRT_HAVE_MM_PAUSE
             while (FrameLimiter::now_ns() < target) _mm_pause();
+#else
+            while (FrameLimiter::now_ns() < target) std::this_thread::yield();
+#endif
             return;
         }
     }
 };
 
 FrameLimiter::FrameLimiter() : impl_(new Impl) {
+#ifdef _WIN32
     impl_->timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
 }
 
 FrameLimiter::~FrameLimiter() {
+#ifdef _WIN32
     if (impl_->timer) CloseHandle(impl_->timer);
+#endif
     delete impl_;
 }
 
@@ -284,6 +328,7 @@ uint64_t FrameLimiter::last_late_ns() const {
 }
 
 uint64_t FrameLimiter::now_ns() {
+#ifdef _WIN32
     static const uint64_t freq = [] {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
@@ -294,6 +339,11 @@ uint64_t FrameLimiter::now_ns() {
     const uint64_t q = static_cast<uint64_t>(c.QuadPart);
     // Split so the multiplication cannot overflow: (q % freq) < freq, so the product stays below 1e9 * freq.
     return (q / freq) * 1000000000ull + ((q % freq) * 1000000000ull) / freq;
+#else
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#endif
 }
 
 double suggest_vrr_cap(double refresh_hz) {

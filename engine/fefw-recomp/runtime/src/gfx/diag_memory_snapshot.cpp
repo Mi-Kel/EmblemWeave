@@ -6,8 +6,15 @@
 // percentage, the deferred-destruction gauge) belongs to the graphics library, and the core library must not link
 // against it. `diag_memory_snapshot_text()` is appended to the GPU device-lost report and can be called from any
 // thread: every part takes its own lock briefly and allocates only its own text.
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <fstream>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +44,47 @@ std::string format_bytes(uint64_t bytes) {
     return o.str();
 }
 
+#ifndef _WIN32
+struct ProcMemory {
+    uint64_t rss = 0, peak_rss = 0, virt = 0, peak_virt = 0;
+};
+
+ProcMemory read_proc_memory() {
+    ProcMemory m;
+    std::ifstream in("/proc/self/status");
+    std::string key;
+    uint64_t value = 0;
+    std::string unit;
+    while (in >> key >> value >> unit) {
+        auto bytes = [&] { return value * 1024ull; };
+        if (key == "VmRSS:") m.rss = bytes();
+        else if (key == "VmHWM:") m.peak_rss = bytes();
+        else if (key == "VmSize:") m.virt = bytes();
+        else if (key == "VmPeak:") m.peak_virt = bytes();
+    }
+    return m;
+}
+
+struct SystemMemory {
+    uint64_t total = 0, available = 0, swap_total = 0, swap_free = 0;
+};
+
+SystemMemory read_system_memory() {
+    SystemMemory m;
+    std::ifstream in("/proc/meminfo");
+    std::string key, unit;
+    uint64_t value = 0;
+    while (in >> key >> value >> unit) {
+        auto bytes = [&] { return value * 1024ull; };
+        if (key == "MemTotal:") m.total = bytes();
+        else if (key == "MemAvailable:") m.available = bytes();
+        else if (key == "SwapTotal:") m.swap_total = bytes();
+        else if (key == "SwapFree:") m.swap_free = bytes();
+    }
+    return m;
+}
+#endif
+
 }  // namespace
 
 MemorySnapshot diag_memory_snapshot() {
@@ -51,6 +99,7 @@ MemorySnapshot diag_memory_snapshot() {
 
     // 1. Process memory.
     out << "--- Process Memory ---\n";
+#ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof pmc;   // required by the API: a zero cb made every snapshot report a failed query
     if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
@@ -68,9 +117,23 @@ MemorySnapshot diag_memory_snapshot() {
     } else {
         out << "  (failed to query process memory)\n";
     }
+#else
+    const ProcMemory pm = read_proc_memory();
+    struct rusage ru {};
+    const bool have_rusage = getrusage(RUSAGE_SELF, &ru) == 0;
+    if (pm.rss != 0) {
+        out << "  Resident Set:         " << format_bytes(pm.rss) << " (peak " << format_bytes(pm.peak_rss) << ")\n";
+        out << "  Virtual Size:         " << format_bytes(pm.virt) << " (peak " << format_bytes(pm.peak_virt) << ")\n";
+        out << "  Private Bytes:        (unavailable: Linux reports mappings, not a WDDM private commit)\n";
+        out << "  Page Fault Count:     " << (have_rusage ? ru.ru_majflt + ru.ru_minflt : 0) << "\n";
+    } else {
+        out << "  (failed to read /proc/self/status)\n";
+    }
+#endif
 
     // 2. System memory.
     out << "\n--- System Memory ---\n";
+#ifdef _WIN32
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
@@ -84,6 +147,18 @@ MemorySnapshot diag_memory_snapshot() {
     } else {
         out << "  (failed to query system memory)\n";
     }
+#else
+    const SystemMemory sm = read_system_memory();
+    if (sm.total != 0) {
+        out << "  Total Physical:       " << format_bytes(sm.total) << "\n";
+        out << "  Available Physical:   " << format_bytes(sm.available) << "\n";
+        out << "  Total Swap:           " << format_bytes(sm.swap_total) << "\n";
+        out << "  Available Swap:       " << format_bytes(sm.swap_free) << "\n";
+        out << "  Memory Load:          " << (sm.total > sm.available ? 100ull - sm.available * 100ull / sm.total : 0ull) << "%\n";
+    } else {
+        out << "  (failed to read /proc/meminfo)\n";
+    }
+#endif
 
     // 3. Every gauge reading: the NVN pool, texture, pipeline and deferred-destruction counters are all here.
     out << "\n--- Gauges ---\n";

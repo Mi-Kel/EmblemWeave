@@ -7,20 +7,62 @@
 #endif
 #include "bc7e_cpp.h"
 
+#ifdef _WIN32
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 #include <stdlib.h>
 
 namespace bc7e_cpp {
 namespace {
 
+void cpu_id(int r[4], int leaf) {
+#ifdef _WIN32
+    __cpuid(r, leaf);
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(static_cast<unsigned>(leaf), 0, a, b, c, d);
+    r[0] = static_cast<int>(a);
+    r[1] = static_cast<int>(b);
+    r[2] = static_cast<int>(c);
+    r[3] = static_cast<int>(d);
+#endif
+}
+
+#ifndef _WIN32
+static uint64_t read_xcr0() {
+    uint32_t eax = 0, edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return (static_cast<uint64_t>(edx) << 32) | eax;
+}
+#define BC7E_XGETBV0() read_xcr0()
+#else
+#define BC7E_XGETBV0() _xgetbv(0)
+#endif
+
+void cpu_id_count(int r[4], int leaf, int subleaf) {
+#ifdef _WIN32
+    __cpuidex(r, leaf, subleaf);
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(static_cast<unsigned>(leaf), static_cast<unsigned>(subleaf), a, b, c, d);
+    r[0] = static_cast<int>(a);
+    r[1] = static_cast<int>(b);
+    r[2] = static_cast<int>(c);
+    r[3] = static_cast<int>(d);
+#endif
+}
+
 bool cpu_has_avx2_fma() {
     int r[4];
-    __cpuid(r, 0);
+    cpu_id(r, 0);
     if (r[0] < 7) return false;
-    __cpuid(r, 1);
+    cpu_id(r, 1);
     const bool fma = (r[2] >> 12) & 1, osxsave = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1;
-    if (!(fma && osxsave && avx) || (_xgetbv(0) & 6) != 6) return false;   // the OS saves the YMM state
-    __cpuidex(r, 7, 0);
+    if (!(fma && osxsave && avx) || (BC7E_XGETBV0() & 6) != 6) return false;   // the OS saves the YMM state
+    cpu_id_count(r, 7, 0);
     return (r[1] >> 5) & 1;
 }
 

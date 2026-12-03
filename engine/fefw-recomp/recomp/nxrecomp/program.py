@@ -145,8 +145,9 @@ class Env:
         self.catchers = set()         # entries of functions entered through nx_catch_call
         self.eh_starts = set()        # entries of functions that have an LSDA
         self._syms = None
-        # function-level optimisation of the output (opt.py): the game config's `opt`, or NXRECOMP_OPT (comma-separated: flags, xregs,
-        # vregs; 'none' for none). Functions whose flags are live at their entry or after a call keep the context flags (noted here).
+        # function-level optimisation of the output (opt.py): the game config's `opt`, or NXRECOMP_OPT (comma-separated: flags, vstore,
+        # fuse, xregs, vregs; 'none' for none). Functions whose flags are live at their entry or after a call keep the context flags
+        # (noted here).
         o = os.environ.get('NXRECOMP_OPT')
         self.opt = frozenset(x for x in (o.split(',') if o is not None else self.cfg.opt) if x and x != 'none')
         self.opt_flag_notes = []
@@ -413,8 +414,9 @@ def lift_function(env, entry):
     out.append('}')
     text = '\n'.join(out)
     if env.opt:
-        text, info = opt.optimize(text, flags_abi='flags' in env.opt, xregs='xregs' in env.opt, vregs='vregs' in env.opt,
-                                  vstore='vstore' in env.opt)
+        # 'fuse' removes the writer of a compare whose branch is its only reader, so the flags at a later return are dead too.
+        text, info = opt.optimize(text, flags_abi=('flags' in env.opt or 'fuse' in env.opt), xregs='xregs' in env.opt,
+                                  vregs='vregs' in env.opt, vstore='vstore' in env.opt, fuse='fuse' in env.opt)
         if info.get('flag_entry') or info.get('flag_after_call'):
             env.opt_flag_notes.append((entry, bool(info.get('flag_entry')), bool(info.get('flag_after_call'))))
         if 'tregs' in env.opt and not info.get('skipped'):

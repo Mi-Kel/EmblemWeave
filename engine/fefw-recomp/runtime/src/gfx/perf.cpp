@@ -336,6 +336,13 @@ const char* bottleneck_name(Bottleneck b) {
     }
 }
 
+#ifdef _WIN32
+#define nxrt_stricmp _stricmp
+#else
+#include <strings.h>
+#define nxrt_stricmp strcasecmp
+#endif
+
 const char* scene_name(Scene s) {
     switch (s) {
         case Scene::Crowded: return "Crowded";
@@ -349,20 +356,20 @@ const char* scene_name(Scene s) {
 
 Mode mode_from_word(const char* word) {
     if (!word) return Mode::Automatic;
-    if (!_stricmp(word, "conservative")) return Mode::Conservative;
-    if (!_stricmp(word, "balanced")) return Mode::Balanced;
-    if (!_stricmp(word, "aggressive")) return Mode::Aggressive;
-    if (!_stricmp(word, "manual")) return Mode::Manual;
+    if (!nxrt_stricmp(word, "conservative")) return Mode::Conservative;
+    if (!nxrt_stricmp(word, "balanced")) return Mode::Balanced;
+    if (!nxrt_stricmp(word, "aggressive")) return Mode::Aggressive;
+    if (!nxrt_stricmp(word, "manual")) return Mode::Manual;
     return Mode::Automatic;
 }
 
 Scene scene_from_word(const char* word) {
     if (!word) return Scene::Exploration;
-    if (!_stricmp(word, "crowded")) return Scene::Crowded;
-    if (!_stricmp(word, "combat")) return Scene::Combat;
-    if (!_stricmp(word, "cinematic")) return Scene::Cinematic;
-    if (!_stricmp(word, "menu")) return Scene::Menu;
-    if (!_stricmp(word, "loading")) return Scene::Loading;
+    if (!nxrt_stricmp(word, "crowded")) return Scene::Crowded;
+    if (!nxrt_stricmp(word, "combat")) return Scene::Combat;
+    if (!nxrt_stricmp(word, "cinematic")) return Scene::Cinematic;
+    if (!nxrt_stricmp(word, "menu")) return Scene::Menu;
+    if (!nxrt_stricmp(word, "loading")) return Scene::Loading;
     return Scene::Exploration;
 }
 

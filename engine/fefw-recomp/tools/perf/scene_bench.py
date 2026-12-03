@@ -24,9 +24,8 @@ What is measured:
 The frame CSV's time zero is the log line `frame csv ...: its time 0 is the time of this line`; the tool uses
 that line's log timestamp to align frame_csv with the marker times.
 
-This is intentionally only a measurement tool.  It does not change `nvn_replay.cpp`, does not use
-`render_prep` (thread-safety unproven) and leaves `rt_check` off because it is a correctness check, not a
-benchmark setting.
+This is intentionally only a measurement tool.  It does not change `nvn_replay.cpp` and leaves `rt_check` off
+because it is a correctness check, not a benchmark setting.
 """
 from __future__ import annotations
 

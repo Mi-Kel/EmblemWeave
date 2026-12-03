@@ -24,6 +24,7 @@
 #include "nxrt/config.h"
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 
 namespace nxrt::games::fefw {
 
@@ -91,13 +92,9 @@ std::unordered_map<uint64_t, int> g_state;     // character -> last mode
 int g_diag_lines = 0;
 
 bool safe_read(uint64_t addr, void* out, size_t n) {   // a guest read through a pointer that is not verified
-    if (addr < 0x10000 || addr > 0x7fffffffffffULL) return false;
-    __try {
-        std::memcpy(out, reinterpret_cast<const void*>(addr), n);
-        return true;
-    } __except (1) {
-        return false;
-    }
+    if (addr < 0x10000 || addr > 0x7fffffffffffULL || !mem::is_mapped(addr, n)) return false;
+    std::memcpy(out, reinterpret_cast<const void*>(addr), n);
+    return true;
 }
 
 void hook_crowd_ref(::Ctx* c, uint64_t, void*) {

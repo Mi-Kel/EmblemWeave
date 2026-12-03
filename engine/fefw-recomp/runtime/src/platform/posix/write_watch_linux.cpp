@@ -123,6 +123,7 @@ std::atomic<int> g_busy{0};
 std::atomic<int> g_live{0};
 std::atomic<uint64_t> g_generation{0};
 std::atomic<uint64_t> g_faults{0};
+std::atomic<uint64_t> g_write_seq{0};   // bumped by every handled write fault (mem::ww::write_seq)
 std::atomic<uint64_t> g_waits{0};
 std::atomic<uint64_t> g_guard_faults{0};
 std::atomic<GuardHandler> g_guard_fn{nullptr};
@@ -629,6 +630,7 @@ bool on_fault_handler(uint64_t addr, int kind) {
     g_busy.fetch_sub(1, std::memory_order_seq_cst);
     if (!ours) return false;
     g_faults.fetch_add(1, std::memory_order_relaxed);
+    g_write_seq.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1184,6 +1186,8 @@ void forget(uint64_t addr, uint64_t size, bool ban) {
 void ban_section(uint64_t offset, uint64_t size) { forget(kHeapBase + offset, size, true); }
 
 uint64_t faults() { return g_faults.load(std::memory_order_relaxed); }
+uint64_t write_seq() { return g_write_seq.load(std::memory_order_relaxed); }
+const std::atomic<uint64_t>* valid_bitmap(const Region* r) { return r ? r->valid.get() : nullptr; }
 uint64_t fault_waits() { return g_waits.load(std::memory_order_relaxed); }
 
 bool is_retired_page(uint64_t addr) {

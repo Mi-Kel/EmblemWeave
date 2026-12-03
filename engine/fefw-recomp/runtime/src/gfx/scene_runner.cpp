@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The frame loop of the graphics shell (scene.h: run_scene). The order inside one frame is the low-latency design: wait for the
 // frame's scheduled start (FrameLimiter), THEN pump the platform and read input, then record and present.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 
@@ -93,6 +95,7 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
             overlay->install_on_renderer();
         }
 
+#ifdef _WIN32
         DWORD old_class = 0;
         int old_prio = 0;
         if (d.boost_priority) {
@@ -101,6 +104,7 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
             SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         }
+#endif
 
         input::queue_clear();
         dev->validation_reset();
@@ -150,10 +154,12 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         const uint64_t t1 = FrameLimiter::now_ns();
         rend->wait_idle();
 
+#ifdef _WIN32
         if (d.boost_priority) {
             SetThreadPriority(GetCurrentThread(), old_prio);
             SetPriorityClass(GetCurrentProcess(), old_class);
         }
+#endif
         res.frames = rendered;
         res.input_to_submit_mean_ms = lat_n ? lat_sum / static_cast<double>(lat_n) : 0;
         res.input_to_submit_max_ms = lat_max;

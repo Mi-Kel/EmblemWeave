@@ -4,6 +4,7 @@
 // astcenc decoder linked into the program instead of loading the DLLs (cmake/a2b_cpp.cmake sets both).
 #include "astc2bc7.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -12,6 +13,7 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -35,7 +37,7 @@ namespace {
 
 // ---------------------------------------------------------------- astcenc DLL dispatch
 struct AstcApi {
-    HMODULE module = nullptr;
+    void* module = nullptr;
     const char* isa = nullptr;
     decltype(&astcenc_config_init) config_init = nullptr;
     decltype(&astcenc_context_alloc) context_alloc = nullptr;

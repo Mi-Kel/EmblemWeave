@@ -36,10 +36,13 @@ struct Json {
     enum Type { Other, Str, Arr, Obj } type = Other;
     std::string str;
     std::vector<Json> arr;
-    std::vector<std::pair<std::string, Json>> obj;
+    // Parallel keys/values instead of vector<pair<string, Json>>: libstdc++ cannot instantiate pair's traits while Json is still
+    // incomplete (MSVC accepts it). The arrays are kept in lockstep by the parser.
+    std::vector<std::string> obj_keys;
+    std::vector<Json> obj_values;
     const Json* find(const char* key) const {
-        for (const auto& kv : obj)
-            if (kv.first == key) return &kv.second;
+        for (size_t i = 0; i < obj_keys.size(); ++i)
+            if (obj_keys[i] == key) return &obj_values[i];
         return nullptr;
     }
 };
@@ -106,7 +109,8 @@ struct Reader {
                 if (i >= s.size() || s[i] != ':') { ok = false; break; }
                 ++i;
                 Json v = value(depth + 1);
-                j.obj.emplace_back(std::move(key), std::move(v));
+                j.obj_keys.push_back(std::move(key));
+                j.obj_values.push_back(std::move(v));
                 ws();
                 if (i < s.size() && s[i] == ',') { ++i; continue; }
                 if (i < s.size() && s[i] == '}') { ++i; break; }
@@ -153,9 +157,12 @@ void collect_layer(const Json& layer, bool path_matches, std::set<std::string>& 
     if (name && name->type == Json::Str && !name->str.empty()) names.insert(name->str);
     const Json* disable = layer.find("disable_environment");
     if (!disable || disable->type != Json::Obj) return;
-    for (const auto& kv : disable->obj)
-        if (!kv.first.empty() && kv.first.find('=') == std::string::npos && kv.second.type == Json::Str)
-            environment[kv.first] = kv.second.str.empty() ? "1" : kv.second.str;   // the loader needs a non-empty value
+    for (size_t i = 0; i < disable->obj_keys.size(); ++i) {
+        const std::string& key = disable->obj_keys[i];
+        const Json& value = disable->obj_values[i];
+        if (!key.empty() && key.find('=') == std::string::npos && value.type == Json::Str)
+            environment[key] = value.str.empty() ? "1" : value.str;   // the loader needs a non-empty value
+    }
 }
 
 #ifdef _WIN32

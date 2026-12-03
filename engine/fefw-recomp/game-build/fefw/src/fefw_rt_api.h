@@ -15,6 +15,9 @@
 #define FEFW_CPU_POPCNT 0x04u
 #define FEFW_CPU_AVX    0x08u   // with the YMM state enabled by the operating system
 #define FEFW_CPU_FMA    0x10u   // FMA3
+#define FEFW_CPU_AVX2   0x20u   // AVX2 (only ever set together with AVX)
+#define FEFW_CPU_BMI2   0x40u   // BMI2
+#define FEFW_CPU_NEEDS_V3_BUILD     (FEFW_CPU_CX16 | FEFW_CPU_SSE42 | FEFW_CPU_POPCNT | FEFW_CPU_AVX | FEFW_CPU_FMA | FEFW_CPU_AVX2 | FEFW_CPU_BMI2)
 #define FEFW_CPU_NEEDS_FMA_BUILD    (FEFW_CPU_CX16 | FEFW_CPU_SSE42 | FEFW_CPU_AVX | FEFW_CPU_FMA)   // -mcpu=x86_64+cx16+fma
 #define FEFW_CPU_NEEDS_COMPAT_BUILD (FEFW_CPU_CX16 | FEFW_CPU_SSE42 | FEFW_CPU_POPCNT)               // -mcpu=x86_64+cx16+sse4_2+popcnt
 

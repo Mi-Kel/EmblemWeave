@@ -3,8 +3,10 @@
 #include "pad_diag.h"
 
 #include <SDL3/SDL.h>
+#ifdef _WIN32
 #include <windows.h>
 #include <xinput.h>
+#endif
 
 #include <cstdio>
 #include <string>
@@ -12,6 +14,7 @@
 
 #include "nxrt/log.h"
 
+#ifdef _WIN32
 namespace nxrt::platform::pad_diag {
 namespace {
 
@@ -137,3 +140,48 @@ void log_snapshot(const char* when) {
 }
 
 }  // namespace nxrt::platform::pad_diag
+
+#else
+
+#include "nxrt/log.h"
+
+namespace nxrt::platform::pad_diag {
+namespace {
+constexpr const char* kTag = "pad";
+
+void log_sdl_joysticks() {
+    int n = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&n);
+    NXLOG_I(kTag, "SDL lists %d joystick(s)", ids ? n : 0);
+    for (int i = 0; ids && i < n; ++i) {
+        const char* name = SDL_GetJoystickNameForID(ids[i]);
+        NXLOG_I(kTag, "  SDL %u: \"%s\" %04x:%04x gamepad=%d", static_cast<unsigned>(ids[i]), name ? name : "unknown",
+                SDL_GetJoystickVendorForID(ids[i]), SDL_GetJoystickProductForID(ids[i]), SDL_IsGamepad(ids[i]) ? 1 : 0);
+    }
+    SDL_free(ids);
+}
+}  // namespace
+
+int xinput_slots() { return -1; }   // XInput is a Windows API
+
+void log_environment() {
+    static constexpr const char* kNames[] = {
+        "SDL_GAMECONTROLLER_IGNORE_DEVICES", "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD",
+        "SDL_HIDAPI_IGNORE_DEVICES", "SDL_JOYSTICK_HIDAPI", "SDL_JOYSTICK_HIDAPI_STEAMDECK", "SteamVirtualGamepadInfo",
+        "SteamDeck", "SteamGamepadUI", "PROTON_ENABLE_HIDRAW", "PROTON_DISABLE_HIDRAW", "PROTON_PREFER_SDL", "PROTON_USE_SDL",
+    };
+    for (const char* name : kNames) {
+        const char* v = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), name);
+        if (v) NXLOG_I(kTag, "env %s=%s", name, v);
+    }
+}
+
+void log_snapshot(const char* when) {
+    NXLOG_I(kTag, "controllers %s:", when);
+    log_sdl_joysticks();
+    NXLOG_I(kTag, "XInput is a Windows API and is not queried on this host");
+}
+
+}  // namespace nxrt::platform::pad_diag
+
+#endif

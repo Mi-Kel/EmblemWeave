@@ -136,6 +136,7 @@ void ensure_cache() {
     if (g_cache_tried) return;
     g_cache_tried = true;
     const auto cache_t0 = std::chrono::steady_clock::now();
+    const auto read_t0 = cache_t0;
     g_cache_path = config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin");
     std::vector<char> data;
     if (!g_cache_path.empty()) {
@@ -151,6 +152,7 @@ void ensure_cache() {
         }
     }
     g_cache_big = data.size() >= (64u << 20);
+    const auto create_t0 = std::chrono::steady_clock::now();
     VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     ci.initialDataSize = data.size();
     ci.pInitialData = data.empty() ? nullptr : data.data();
@@ -160,14 +162,20 @@ void ensure_cache() {
         ci.pInitialData = nullptr;
         vkCreatePipelineCache(vkdev(), &ci, nullptr, &g_cache);
     }
-    const double cache_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cache_t0).count();
+    const auto create_t1 = std::chrono::steady_clock::now();
+    const double read_ms = std::chrono::duration<double, std::milli>(create_t0 - read_t0).count();
+    const double create_ms = std::chrono::duration<double, std::milli>(create_t1 - create_t0).count();
+    const double cache_ms = std::chrono::duration<double, std::milli>(create_t1 - cache_t0).count();
     if (!data.empty()) {
         if (loaded)
-            NXLOG_I(kTag, "pipeline cache loaded: %zu bytes from %s in %.1f ms", data.size(), g_cache_path.c_str(), cache_ms);
+            NXLOG_I(kTag, "pipeline cache loaded: %zu bytes from %s in %.1f ms (read %.1f ms, vkCreatePipelineCache %.1f ms)",
+                    data.size(), g_cache_path.c_str(), cache_ms, read_ms, create_ms);
         else
-            NXLOG_W(kTag, "pipeline cache rejected the %zu bytes from %s (%.1f ms): starting empty", data.size(), g_cache_path.c_str(), cache_ms);
+            NXLOG_W(kTag, "pipeline cache rejected the %zu bytes from %s (%.1f ms); read %.1f ms, vkCreatePipelineCache %.1f ms: starting empty",
+                    data.size(), g_cache_path.c_str(), cache_ms, read_ms, create_ms);
     } else if (cache_ms >= 1.0) {
-        NXLOG_I(kTag, "pipeline cache: empty, created in %.1f ms (%s)", cache_ms, g_cache_path.c_str());
+        NXLOG_I(kTag, "pipeline cache: empty, created in %.1f ms (%s); vkCreatePipelineCache %.1f ms",
+                cache_ms, g_cache_path.c_str(), create_ms);
     }
     g_cache_ready.store(true, std::memory_order_release);
 }

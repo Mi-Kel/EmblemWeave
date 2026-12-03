@@ -4,10 +4,12 @@
 // Design follows smo-recomp (record on game threads, replay on one render thread) and SuperMarioWonderRecomp docs/nvn (a submit
 // is replayed under one lock and never overlaps the next); the code is new.
 #include "nxrt/nvn_backend.h"
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -43,7 +45,6 @@
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
 #include "nvn_present_pass.h"
-#include "nvn_render_prep.h"
 #include "extras/output_pass.h"
 
 namespace nxrt::nvn::be::gpu {
@@ -236,6 +237,7 @@ template <class Fn> struct OnExit { Fn fn; ~OnExit() { fn(); } };
 template <class Fn> OnExit<Fn> on_exit(Fn fn) { return OnExit<Fn>{std::move(fn)}; }
 std::atomic<int> g_render_throw_reports{0};
 
+#ifdef _WIN32
 // A C++ exception thrown on the render thread is caught by render_loop, which aborts that job; the first few are logged with
 // the throwing stack (the catch alone cannot say where it came from).
 LONG WINAPI render_throw_report(EXCEPTION_POINTERS* ep) {
@@ -264,12 +266,20 @@ void apply_render_priority() {
     SetThreadPriority(GetCurrentThread(), p);
     NXLOG_I(kTag, "render thread priority: %s ([sched] render_priority)", v.c_str());
 }
+#else
+void apply_render_priority() {
+    // Linux keeps the render thread at the scheduler's normal policy. Raising it would need CAP_SYS_NICE (or a realtime
+    // wrapper) and would change how the desktop shares CPU, so [sched] render_priority is a Windows-only tuning here.
+}
+#endif
 
 void render_loop() {
     t_render_thread = true;
     apply_render_priority();
+#ifdef _WIN32
     static void* veh = AddVectoredExceptionHandler(0, render_throw_report);
     (void)veh;
+#endif
     g->tid = std::this_thread::get_id();
     log_set_thread_name("nvn-render");
     diag_register_thread("nvn-render", nullptr);   // so the freeze watchdog and the stall sampler can see its stack
@@ -1426,8 +1436,12 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     {   // [nvn] submit_batch: auto = frame under Wine on non-NVIDIA GPUs (RADV/ANV kernel submission walks imported pools), 1 elsewhere.
         // frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
         std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
+#ifdef _WIN32
         HMODULE nt = GetModuleHandleW(L"ntdll.dll");
         const bool wine = nt && GetProcAddress(nt, "wine_get_version");
+#else
+        const bool wine = false;   // a native Linux build does not run under Wine
+#endif
         const bool nvidia = dev.properties().vendorID == 0x10de;
         const std::string how = b == "auto" ? (wine ? (nvidia ? "auto, Wine+NVIDIA" : "auto, Wine") : "auto, not Wine") : b;
         if (b == "auto") b = (wine && !nvidia) ? "frame" : "1";
@@ -1486,7 +1500,6 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     (void)report_registered;
     register_counter_gauges();
     cmdq::install();      // [nvn] replay_threads: before the render thread records anything
-    renderprep::init();   // Initialize background render preparation thread pool
     gp->th = std::thread(render_loop);
     // wait for the thread id to be published
     for (int i = 0; i < 1000 && gp->tid == std::thread::id(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1565,7 +1578,6 @@ void tear_down() {
     gp->qcv.notify_all();
     if (gp->th.joinable()) gp->th.join();
     cmdq::shutdown();
-    renderprep::shutdown();   // Shutdown background render preparation thread pool
     gfx::Device& d = *gp->dev;
     vkDeviceWaitIdle(d.device());
     if (gp->ring.buf.buffer) d.destroy_buffer(gp->ring.buf);

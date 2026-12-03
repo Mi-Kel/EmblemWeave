@@ -7,7 +7,11 @@
 // back to the English string, so a partial or broken table only means some lines stay English.
 #include "nxrt/menu_i18n.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <SDL3/SDL.h>
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -29,12 +33,21 @@ std::unordered_map<std::string, std::string>& table() {
 }
 
 std::string exe_dir() {
+#ifdef _WIN32
     char buf[MAX_PATH];
     const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return {};
     std::string p(buf);
     const size_t slash = p.find_last_of("\\/");
     return slash == std::string::npos ? std::string() : p.substr(0, slash);
+#else
+    // SDL_GetBasePath resolves the running executable on every supported host; it returns a trailing separator.
+    const char* base = SDL_GetBasePath();
+    if (!base) return {};
+    std::string p(base);
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
+    return p;
+#endif
 }
 
 std::string trim(const std::string& s) {

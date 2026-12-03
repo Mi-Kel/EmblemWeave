@@ -2,9 +2,12 @@
 // Dear ImGui overlay (declarations in include/nxrt/overlay.h). ImGui and its Vulkan backend are pinned in cmake/gfx_deps.cmake.
 #include "nxrt/overlay.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <atomic>
+#include <filesystem>
 #include <mutex>
 
 #include <SDL3/SDL_clipboard.h>
@@ -580,13 +583,19 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         const bool cjk_language = !(lang.empty() || lang == "auto" || lang == "en" || lang == "en-US");
         const bool wants_cjk = cjk_language || !font.empty();
         const auto exists = [](const std::string& p) {
+#ifdef _WIN32
             WIN32_FILE_ATTRIBUTE_DATA a;
             return p.size() < MAX_PATH && GetFileAttributesExA(p.c_str(), GetFileExInfoStandard, &a) &&
                    !(a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+            std::error_code ec;
+            return std::filesystem::is_regular_file(p, ec);
+#endif
         };
         std::string chosen;
         if (!font.empty() && exists(font)) chosen = font;
         std::string dir;
+#ifdef _WIN32
         char buf[MAX_PATH];
         if (GetModuleFileNameA(nullptr, buf, MAX_PATH) > 0) {
             dir = buf;
@@ -594,27 +603,50 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             if (slash != std::string::npos) dir.resize(slash);
             else dir.clear();
         }
+#else
+        if (const char* base = SDL_GetBasePath()) {
+            dir = base;
+            while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+        }
+#endif
+        const auto local = [&](const char* rel) { return dir.empty() ? std::string() : (std::filesystem::path(dir) / rel).string(); };
         if (chosen.empty() && wants_cjk && !dir.empty()) {
-            static const char* const kLocalCjk[] = {"fonts\\ui.ttf", "fonts\\font.ttf"};
+            static const char* const kLocalCjk[] = {"fonts/ui.ttf", "fonts/font.ttf"};
             for (const char* c : kLocalCjk)
-                if (exists(dir + "\\" + c)) { chosen = dir + "\\" + c; break; }
+                if (exists(local(c))) { chosen = local(c); break; }
         }
         if (chosen.empty() && !wants_cjk && !dir.empty()) {
-            static const char* const kLocal[] = {"fonts\\Sora.ttf", "fonts\\DejaVuSans.ttf"};
+            static const char* const kLocal[] = {"fonts/Sora.ttf", "fonts/DejaVuSans.ttf"};
             for (const char* c : kLocal)
-                if (exists(dir + "\\" + c)) { chosen = dir + "\\" + c; break; }
+                if (exists(local(c))) { chosen = local(c); break; }
         }
         if (chosen.empty() && wants_cjk) {
+#ifdef _WIN32
             static const char* const kSystem[] = {
                 "C:\\Windows\\Fonts\\msyh.ttc",
                 "C:\\Windows\\Fonts\\msyh.ttf",   // Wine/Proton use the standalone font
                 "C:\\Windows\\Fonts\\simhei.ttf", "C:\\Windows\\Fonts\\Deng.ttf",
             };
+#else
+            static const char* const kSystem[] = {
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            };
+#endif
             for (const char* c : kSystem)
                 if (exists(c)) { chosen = c; break; }
         }
         if (chosen.empty() && !wants_cjk) {
+#ifdef _WIN32
             static const char* const kSystem[] = {"C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\tahoma.ttf"};
+#else
+            static const char* const kSystem[] = {
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            };
+#endif
             for (const char* c : kSystem)
                 if (exists(c)) { chosen = c; break; }
         }

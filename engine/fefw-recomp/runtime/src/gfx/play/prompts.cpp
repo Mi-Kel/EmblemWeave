@@ -5,6 +5,8 @@
 // reserved), `count` directory entries of 48 bytes (char name[40], u32 offset, u32 size) sorted by name, then the RGBA8 pixel blocks.
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <SDL3/SDL.h>
 #endif
 
 #include "prompts.h"
@@ -36,7 +38,8 @@ std::filesystem::path exe_dir() {
     if (n == 0 || n >= MAX_PATH) return {};
     return std::filesystem::path(buf).parent_path();
 #else
-    return {};
+    const char* base = SDL_GetBasePath();
+    return base ? std::filesystem::path(base).lexically_normal() : std::filesystem::path();
 #endif
 }
 

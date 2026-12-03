@@ -34,7 +34,16 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 get_filename_component(FEFW_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-set(FEFW_LIB_DIR "${FEFW_ROOT}/work/build/fefw" CACHE PATH "folder with fefw_{main,sdk,subsdk0,subsdk1,subsdk2,rtld}.lib (recomp scripts build_game.cmd fefw)")
+if(WIN32)
+    set(_fefw_lib_default "${FEFW_ROOT}/work/build/fefw")
+    set(_fefw_lib_prefix "fefw_")
+    set(_fefw_lib_suffix ".lib")
+else()
+    set(_fefw_lib_default "${FEFW_ROOT}/work/build/fefw-linux")
+    set(_fefw_lib_prefix "libfefw_")
+    set(_fefw_lib_suffix ".a")
+endif()
+set(FEFW_LIB_DIR "${_fefw_lib_default}" CACHE PATH "folder with fefw_{main,sdk,subsdk0,subsdk1,subsdk2,rtld}{.lib,.a} (recomp scripts build_game)")
 # Defaults only: fefw.ini ([fs] exefs / main / romfs, written by EmblemWeave) says where the dump is. game/dump/exefs is the copy
 # tools/nso/prepare_exefs.py makes from the dump (main uncompressed), so [fs] main can stay empty.
 set(FEFW_EXEFS_DEFAULT "game/dump/exefs" CACHE PATH "default [fs] exefs")
@@ -100,15 +109,19 @@ endif()
 set(FEFW_LIBS "")
 foreach(m main sdk subsdk0 subsdk1 subsdk2 rtld)
     add_library(fefw_${m} STATIC IMPORTED GLOBAL)
-    set_target_properties(fefw_${m} PROPERTIES IMPORTED_LOCATION "${FEFW_LIB_DIR}/fefw_${m}.lib")
+    set_target_properties(fefw_${m} PROPERTIES IMPORTED_LOCATION "${FEFW_LIB_DIR}/${_fefw_lib_prefix}${m}${_fefw_lib_suffix}")
     list(APPEND FEFW_LIBS fefw_${m})
 endforeach()
 
 # The native routines the lifted code calls (GameConfig.inline_replace in recomp/games/fefw/config.py, such as
 # nx_hle_zstd_multiframe) live in runtime/games/fefw/fefw_hle.cpp: nxrt_game_fefw below carries them into this exe, and
 # fefw_rt.dll carries and exports them for the package (game-build/release/fefw_build.py links only fefw_stub.cpp and fefw_rt.lib).
-add_executable(fefw src/fefw_main.cpp res/fefw.rc)
-set_source_files_properties(res/fefw.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.manifest;${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.ico")
+if(WIN32)
+    add_executable(fefw src/fefw_main.cpp res/fefw.rc)
+    set_source_files_properties(res/fefw.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.manifest;${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.ico")
+else()
+    add_executable(fefw src/fefw_main.cpp)
+endif()
 target_include_directories(fefw PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(fefw PRIVATE ${FEFW_LIBS} nxrt_game_fefw nxrt_gfx nxrt nxrt_zstd)
 # As pkp.exe: a linker map next to the exe (host frames get names), a big main stack (lifted code nests deeply), low host allocations so
@@ -117,7 +130,13 @@ target_link_libraries(fefw PRIVATE ${FEFW_LIBS} nxrt_game_fefw nxrt_gfx nxrt nxr
 # constants; /DEBUG leaves both off by default, so say them. The recompiled code repeats
 # the same small helpers in every translation unit, and folding them makes the executable
 # smaller and its instruction cache footprint lower.
-target_link_options(fefw PRIVATE /MAP /STACK:134217728 /HIGHENTROPYVA:NO /DEBUG /MANIFEST:NO /OPT:REF /OPT:ICF)
+if(MSVC)
+    target_link_options(fefw PRIVATE /MAP /STACK:134217728 /HIGHENTROPYVA:NO /DEBUG /MANIFEST:NO /OPT:REF /OPT:ICF)
+elseif(UNIX)
+    # The lift reserves fixed guest ranges; keep all host pages executable-free and make the binary relocatable without a
+    # prelink step. The 128 MiB guest main stack is created by the runtime at run time, not by the ELF loader.
+    target_link_options(fefw PRIVATE "-Wl,-z,noexecstack")
+endif()
 
 # The shared-font fallback (runtime src/services/pl.cpp looks in fonts\ next to the exe) and the ASTC decoder DLLs when the transcoder is in.
 # These two files are copied when the build is configured, not in a POST_BUILD step: CMake wraps that step in cmd.exe's
@@ -127,13 +146,16 @@ configure_file("${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "${CMAKE_CURREN
 configure_file("${FEFW_RUNTIME_DIR}/assets/fonts/Sora.ttf" "${CMAKE_CURRENT_BINARY_DIR}/fonts/Sora.ttf" COPYONLY)
 # The processor features this build's lifted libraries need (recomp/games/fefw/CMakeLists.txt FEFW_CPU_VARIANT): the stub passes the
 # them to the runtime, which checks the processor before the first game instruction (fefw_cpu.h). EmblemWeave names the variant in
-# FEFW_CPU_VARIANT (apps/emblemweave/src/cpu.rs): fma (FMA3 + AVX, the default) or compat (SSE4.2 + POPCNT).
-set(FEFW_CPU_VARIANT "fma" CACHE STRING "processor target of the lifted code: fma (FMA3 + AVX) or compat (SSE4.2 + POPCNT)")
+# FEFW_CPU_VARIANT (apps/emblemweave/src/cpu.rs): v3 (AVX2 + BMI2 + FMA3), fma (FMA3 + AVX, the default) or compat (SSE4.2 +
+# POPCNT).
+set(FEFW_CPU_VARIANT "fma" CACHE STRING "processor target of the lifted code: v3 (AVX2 + BMI2 + FMA3), fma (FMA3 + AVX) or compat (SSE4.2 + POPCNT)")
 if(DEFINED ENV{FEFW_CPU_VARIANT} AND NOT "$ENV{FEFW_CPU_VARIANT}" STREQUAL "")
     set(FEFW_CPU_VARIANT "$ENV{FEFW_CPU_VARIANT}" CACHE STRING "processor target of the lifted code" FORCE)
 endif()
 if(FEFW_CPU_VARIANT STREQUAL "compat")
     target_compile_definitions(fefw PRIVATE FEFW_CPU_NEEDS=FEFW_CPU_NEEDS_COMPAT_BUILD)
+elseif(FEFW_CPU_VARIANT STREQUAL "v3")
+    target_compile_definitions(fefw PRIVATE FEFW_CPU_NEEDS=FEFW_CPU_NEEDS_V3_BUILD)
 else()
     target_compile_definitions(fefw PRIVATE FEFW_CPU_NEEDS=FEFW_CPU_NEEDS_FMA_BUILD)
 endif()

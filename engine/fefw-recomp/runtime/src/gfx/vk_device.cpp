@@ -15,6 +15,10 @@
 #include <mutex>
 #include <tuple>
 
+#ifndef _WIN32
+#include <fstream>
+#endif
+
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
 #include "nxrt/memguard.h"
@@ -38,6 +42,24 @@ PFN_vkAllocateMemory driver_allocate_memory;
 PFN_vkFreeMemory driver_free_memory;
 std::mutex memory_count_mu;
 std::unordered_map<VkDeviceMemory, VkDeviceSize> memory_sizes;
+
+double system_commit_free_gb() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? static_cast<double>(ms.ullAvailPageFile) / 1073741824.0 : -1.0;
+#else
+    std::ifstream in("/proc/meminfo");
+    std::string key, unit;
+    uint64_t value = 0, available = 0, swap_free = 0;
+    while (in >> key >> value >> unit) {
+        if (key == "MemAvailable:") available = value * 1024ull;
+        else if (key == "SwapFree:") swap_free = value * 1024ull;
+    }
+    if (available == 0 && swap_free == 0) return -1.0;
+    return static_cast<double>(available + swap_free) / 1073741824.0;
+#endif
+}
 VKAPI_ATTR VkResult VKAPI_CALL counted_allocate_memory(VkDevice d, const VkMemoryAllocateInfo* info,
                                                       const VkAllocationCallbacks* cb, VkDeviceMemory* out) {
     *out = VK_NULL_HANDLE;
@@ -63,9 +85,8 @@ VKAPI_ATTR VkResult VKAPI_CALL counted_allocate_memory(VkDevice d, const VkMemor
         if ((last == 0 || now - last >= 1000) && last_ms.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
             const uint64_t before = reported.exchange(n, std::memory_order_relaxed);
             // The system's free commit tells a PC out of memory from full video memory (the launcher reads it: memory.rs).
-            MEMORYSTATUSEX ms{};
-            ms.dwLength = sizeof ms;
-            const double commit_free = GlobalMemoryStatusEx(&ms) ? static_cast<double>(ms.ullAvailPageFile) / 1073741824.0 : -1.0;
+            // On Linux /proc/meminfo's MemAvailable plus SwapFree is the equivalent system-commit estimate.
+            const double commit_free = system_commit_free_gb();
             NXLOG_E("vk.memory", "allocation failed (%d), bytes %llu, live %lld (%llu failures since the last line, %llu in all); system commit free %.1f GB",
                     int(r), (unsigned long long)info->allocationSize, (long long)vk_gauge_memory_allocs().get(), (unsigned long long)(n - before),
                     (unsigned long long)n, commit_free);

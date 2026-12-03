@@ -12,10 +12,15 @@
 // console's main is ZBIC-compressed, which the runtime's NSO loader cannot read), [fs] romfs (the extracted RomFS folder). Their defaults
 // are set by the build (fefw_paths.h). The ini is --ini, else NXRT_INI, else fefw.ini in the working directory when it exists, else nxrt.ini.
 // The command line and the NXRT_FS_* variables win over the ini. [boot] keys as in pkp_main.cpp (docs/CONFIG.md).
+#ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
+#endif
 
+#include <chrono>
 #include <cstddef>
+#include <filesystem>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,7 +48,7 @@
 #include "nxrt/runtime.h"
 
 #include "fefw/fefw_game.h"   // the Fortune's Weave game module (runtime/games/fefw)
-#include "fefw_cpu.h"         // the CPU features the lifted code needs (per build: FMA3 + AVX or SSE4.2 + POPCNT; CX16), checked first
+#include "fefw_cpu.h"         // the CPU features the lifted code needs (per build: AVX2 + BMI2 + FMA3, FMA3 + AVX, or SSE4.2 + POPCNT; CX16), checked first
 #include "fefw_paths.h"       // FEFW_EXEFS_DEFAULT, FEFW_MAIN_DEFAULT, FEFW_ROMFS_DEFAULT (game-build/fefw/CMakeLists.txt)
 
 // Two builds of this file (game-build/fefw/CMakeLists.txt):
@@ -74,6 +79,29 @@ GameModule kModules[6] = {{"rtld"}, {"main"}, {"subsdk0"}, {"subsdk1"}, {"subsdk
 std::unique_ptr<nxrt::gfx::Device> g_gfx_device;
 std::unique_ptr<nxrt::gfx::Renderer> g_gfx_renderer;
 
+void sleep_ms(uint64_t ms) {
+#ifdef _WIN32
+    Sleep(static_cast<DWORD>(ms));
+#else
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+#endif
+}
+
+uint64_t steady_ms() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+
+[[noreturn]] void terminate_now(int code) {
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#else
+    std::_Exit(code);
+#endif
+    for (;;) {}
+}
+
 [[noreturn]] void die(const char* fmt, const char* a = "", const char* b = "") {
     NXLOG_E("boot", fmt, a, b);
     nxrt::log_flush();
@@ -85,10 +113,10 @@ std::unique_ptr<nxrt::gfx::Renderer> g_gfx_renderer;
     std::snprintf(msg, sizeof msg, fmt, a, b);
     MessageBoxA(nullptr, msg, "fefw", MB_OK | MB_ICONERROR);
 #endif
-    TerminateProcess(GetCurrentProcess(), 1);
-    for (;;) {}
+    terminate_now(1);
 }
 
+#ifdef _WIN32
 std::wstring widen_utf8(const std::string& s) {
     if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -96,13 +124,25 @@ std::wstring widen_utf8(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
     return w;
 }
+#endif
+
 bool file_exists(const std::string& p) {
+#ifdef _WIN32
     const DWORD a = GetFileAttributesW(widen_utf8(p).c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    std::error_code ec;
+    return std::filesystem::is_regular_file(p, ec);
+#endif
 }
 bool dir_exists(const std::string& p) {
+#ifdef _WIN32
     const DWORD a = GetFileAttributesW(widen_utf8(p).c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    std::error_code ec;
+    return std::filesystem::is_directory(p, ec);
+#endif
 }
 
 // The game's own files cannot be read: says so (message box, stderr, the log and fefw_fatal.txt, which the launcher shows) and ends with
@@ -110,13 +150,17 @@ bool dir_exists(const std::string& p) {
 // the usual cause is Steam's container (the Steam Linux Runtime), which sees only the home folder, /mnt, /media, /run/media and the
 // Steam libraries: a dump elsewhere does not exist inside it.
 [[noreturn]] void die_romfs(const std::string& romfs) {
-    const bool wine = GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != nullptr;
     std::string shown = romfs, top;
+#ifdef _WIN32
+    const bool wine = GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != nullptr;
     if (wine && shown.size() > 2 && (shown[0] == 'Z' || shown[0] == 'z') && shown[1] == ':') {
         shown.erase(0, 2);                                       // Z:/cracks/... is /cracks/... on the Linux side
         for (char& ch : shown) ch = ch == '\\' ? '/' : ch;
         top = shown.substr(0, shown.find('/', 1));
     }
+#else
+    const bool wine = false;   // a native Linux process is not running under Wine
+#endif
     std::string msg = "The game's files (the RomFS folder of your dump) cannot be read:\n  " + shown +
                       "\n\nfefw.ini ([fs] romfs) points there. If the dump was moved or deleted, run Set up again in the launcher with "
                       "its new place, or set [fs] romfs to the dump's romfs folder.";
@@ -132,15 +176,21 @@ bool dir_exists(const std::string& p) {
         std::fprintf(f, "fefw cannot find the game's files.\n\n%s\n", msg.c_str());
         std::fclose(f);
     }
+#ifdef _WIN32
     MessageBoxW(nullptr, widen_utf8(msg).c_str(), L"fefw: the game's files cannot be read", MB_OK | MB_ICONERROR);
-    TerminateProcess(GetCurrentProcess(), 1);
-    for (;;) {}
+#endif
+    terminate_now(1);
 }
 
 // NSO header flags (0x0C): bits 0..2 LZ4 per segment, bit 7 ZBIC (Switch 2's patched zstd). 0xFFFFFFFF when unreadable.
 uint32_t nso_flags(const std::string& path) {
     uint32_t flags = 0xFFFFFFFFu;
-    if (FILE* f = _wfopen(widen_utf8(path).c_str(), L"rb")) {
+#ifdef _WIN32
+    FILE* f = _wfopen(widen_utf8(path).c_str(), L"rb");
+#else
+    FILE* f = std::fopen(path.c_str(), "rb");
+#endif
+    if (f) {
         uint8_t h[16] = {};
         if (std::fread(h, 1, sizeof h, f) == sizeof h && !std::memcmp(h, "NSO0", 4)) std::memcpy(&flags, h + 12, 4);
         std::fclose(f);
@@ -152,21 +202,20 @@ uint32_t nso_flags(const std::string& path) {
 struct ScriptedPress { uint64_t bit; double at; int hold_ms; bool by_frame = false; };
 std::shared_ptr<nxrt::hid::ManualInputSource> g_pad;
 std::vector<ScriptedPress> g_presses;
-DWORD WINAPI press_thread(LPVOID) {
-    const ULONGLONG t0 = GetTickCount64();
+void press_thread() {
+    const uint64_t t0 = steady_ms();
     for (const ScriptedPress& p : g_presses) {
         if (p.by_frame) {
-            while (!nxrt::nvn::backend_installed() || nxrt::nvn::backend_stats().presents < static_cast<uint64_t>(p.at)) Sleep(20);
+            while (!nxrt::nvn::backend_installed() || nxrt::nvn::backend_stats().presents < static_cast<uint64_t>(p.at)) sleep_ms(20);
         } else {
-            const ULONGLONG due = t0 + static_cast<ULONGLONG>(p.at * 1000);
-            for (ULONGLONG now = GetTickCount64(); now < due; now = GetTickCount64()) Sleep(static_cast<DWORD>(due - now > 50 ? 50 : due - now));
+            const uint64_t due = t0 + static_cast<uint64_t>(p.at * 1000);
+            for (uint64_t now = steady_ms(); now < due; now = steady_ms()) sleep_ms(due - now > 50 ? 50 : due - now);
         }
-        NXLOG_I("boot", "scripted press at %.1f s", (GetTickCount64() - t0) / 1000.0);
+        NXLOG_I("boot", "scripted press at %.1f s", (steady_ms() - t0) / 1000.0);
         g_pad->press(0, p.bit);
-        Sleep(p.hold_ms);
+        sleep_ms(static_cast<uint64_t>(p.hold_ms));
         g_pad->release(0, p.bit);
     }
-    return 0;
 }
 void parse_presses(const std::string& spec) {
     using namespace nxrt::hid;
@@ -194,17 +243,16 @@ void parse_presses(const std::string& spec) {
 // to walk a character or sweep a camera through a light; it is independent of the button presses above.
 struct ScriptedStick { int x = 0, y = 0; double at = 0; int hold_ms = 1000; };
 std::vector<ScriptedStick> g_sticks;
-DWORD WINAPI stick_thread(LPVOID) {
-    const ULONGLONG t0 = GetTickCount64();
+void stick_thread() {
+    const uint64_t t0 = steady_ms();
     for (const ScriptedStick& p : g_sticks) {
-        const ULONGLONG due = t0 + static_cast<ULONGLONG>(p.at * 1000);
-        for (ULONGLONG now = GetTickCount64(); now < due; now = GetTickCount64()) Sleep(static_cast<DWORD>(due - now > 50 ? 50 : due - now));
-        NXLOG_I("boot", "scripted stick %d:%d at %.1f s", p.x, p.y, (GetTickCount64() - t0) / 1000.0);
+        const uint64_t due = t0 + static_cast<uint64_t>(p.at * 1000);
+        for (uint64_t now = steady_ms(); now < due; now = steady_ms()) sleep_ms(due - now > 50 ? 50 : due - now);
+        NXLOG_I("boot", "scripted stick %d:%d at %.1f s", p.x, p.y, (steady_ms() - t0) / 1000.0);
         g_pad->set_stick(0, nxrt::hid::StickValue{p.x, p.y}, nxrt::hid::StickValue{});
-        Sleep(p.hold_ms);
+        sleep_ms(static_cast<uint64_t>(p.hold_ms));
         g_pad->set_stick(0, nxrt::hid::StickValue{}, nxrt::hid::StickValue{});
     }
-    return 0;
 }
 void parse_sticks(const std::string& spec) {
     size_t i = 0;
@@ -227,10 +275,10 @@ void parse_sticks(const std::string& spec) {
 }
 
 // [boot] screenshot_at / screenshot_every: shot_<n>.png of the presented frame in the working directory.
-DWORD WINAPI shot_thread(LPVOID) {
+void shot_thread() {
     const int64_t first = nxrt::config_get_int("boot", "screenshot_at", 0), every = nxrt::config_get_int("boot", "screenshot_every", 0);
     int n = 0;
-    Sleep(static_cast<DWORD>(first * 1000));
+    sleep_ms(static_cast<uint64_t>(first * 1000));
     for (;;) {
         if (g_gfx_renderer) {
             char path[64];
@@ -239,9 +287,8 @@ DWORD WINAPI shot_thread(LPVOID) {
             NXLOG_I("boot", "screenshot requested: %s", path);
         }
         if (every <= 0) break;
-        Sleep(static_cast<DWORD>(every * 1000));
+        sleep_ms(static_cast<uint64_t>(every * 1000));
     }
-    return 0;
 }
 
 // The end-of-run teardown on its own thread: nxrt::shutdown() logs the end-of-run summary and stops the runtime's workers, exactly as it does
@@ -250,6 +297,7 @@ DWORD WINAPI shot_thread(LPVOID) {
 // Host threads of this process (Toolhelp). nxrt::shutdown stops the runtime's own workers while the game's threads are still running, so the
 // difference across it is the worker cleanup.
 static uint32_t process_threads() {
+#ifdef _WIN32
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
     THREADENTRY32 te{};
@@ -262,22 +310,27 @@ static uint32_t process_threads() {
         } while (Thread32Next(snap, &te));
     CloseHandle(snap);
     return n;
+#else
+    std::error_code ec;
+    uint32_t n = 0;
+    for (std::filesystem::directory_iterator it("/proc/self/task", ec), end; !ec && it != end; it.increment(ec)) ++n;
+    return n;
+#endif
 }
 
-DWORD WINAPI teardown_thread(LPVOID) {
+void teardown_thread() {
     const uint32_t before = process_threads();
     nxrt::shutdown();
     const uint32_t after = process_threads();
     NXLOG_I("boot", "end-of-run teardown returned: runtime down, host threads %u -> %u (the runtime's workers stopped; the game's threads are still running)",
             before, after);
     nxrt::log_flush();
-    TerminateProcess(GetCurrentProcess(), 124);
-    return 0;
+    terminate_now(124);
 }
 
 // [boot] max_seconds: log the state, run the end-of-run teardown and end the process with exit code 124.
-DWORD WINAPI deadline_thread(LPVOID p) {
-    Sleep(static_cast<DWORD>(reinterpret_cast<uintptr_t>(p)));
+void deadline_thread(uint64_t ms) {
+    sleep_ms(ms);
     NXLOG_W("boot", "max_seconds reached: the guest is still running; ending the run through the end-of-run teardown");
     nxrt::log_flush();
     if (nxrt::nvn::backend_installed()) {
@@ -290,15 +343,15 @@ DWORD WINAPI deadline_thread(LPVOID p) {
     }
     NXLOG_I("boot", "state at the deadline:\n%s", nxrt::summary().c_str());
     nxrt::log_flush();
-    HANDLE teardown = CreateThread(nullptr, 0, teardown_thread, nullptr, 0, nullptr);
-    if (teardown) {
-        WaitForSingleObject(teardown, 15000);
-        CloseHandle(teardown);
+    std::thread teardown(teardown_thread);
+    if (teardown.joinable()) {
+        teardown.detach();
+        // Give the teardown a bounded chance to finish; the process exits either way.
+        std::this_thread::sleep_for(std::chrono::seconds(15));
         NXLOG_W("boot", "the end-of-run teardown did not return within 15 s; ending the process");
         nxrt::log_flush();
     }
-    TerminateProcess(GetCurrentProcess(), 124);
-    return 0;
+    terminate_now(124);
 }
 
 // Command line (or NXRT_FS_*), else the ini, else the build's default.
@@ -318,7 +371,8 @@ int fefw_run(int argc, char** argv);
 uint32_t g_cpu_needs = FEFW_CPU_NEEDS;
 
 // Before the first lifted instruction: a CPU without what this build of the game code needs (`needs`: FMA3 / AVX for the default build,
-// SSE4.2 / POPCNT for the compatible one, CX16 for both) would die on an illegal instruction in a blank window (issues 33, 5). Says which
+// AVX2 / BMI2 as well for v3, SSE4.2 / POPCNT for the compatible one, CX16 for all) would die on an illegal instruction in a blank
+// window (issues 33, 5). Says which
 // feature is missing in a message box, on stderr and in fefw_fatal.txt (the launcher offers it), then ends with code 4.
 void check_cpu_or_exit(uint32_t needs) {
     g_cpu_needs = needs;
@@ -328,14 +382,15 @@ void check_cpu_or_exit(uint32_t needs) {
     std::fprintf(stderr, "fefw: %s\n", msg.c_str());
     if (FILE* f = std::fopen("fefw_fatal.txt", "w")) {
         auto yes = [&](uint32_t bit) { return (r.have & bit) ? "yes" : "NO"; };
-        std::fprintf(f, "fefw cannot start on this processor.\n\n%s\n\nfefw.exe build: %s\nCPU features: FMA3 %s, AVX %s, SSE4.2 %s, POPCNT %s, CMPXCHG16B %s\n",
-                     msg.c_str(), fefw_cpu::build_name(needs), yes(FEFW_CPU_FMA), yes(FEFW_CPU_AVX), yes(FEFW_CPU_SSE42), yes(FEFW_CPU_POPCNT),
-                     yes(FEFW_CPU_CX16));
+        std::fprintf(f, "fefw cannot start on this processor.\n\n%s\n\nfefw.exe build: %s\nCPU features: FMA3 %s, AVX %s, AVX2 %s, BMI2 %s, SSE4.2 %s, POPCNT %s, CMPXCHG16B %s\n",
+                     msg.c_str(), fefw_cpu::build_name(needs), yes(FEFW_CPU_FMA), yes(FEFW_CPU_AVX), yes(FEFW_CPU_AVX2), yes(FEFW_CPU_BMI2),
+                     yes(FEFW_CPU_SSE42), yes(FEFW_CPU_POPCNT), yes(FEFW_CPU_CX16));
         std::fclose(f);
     }
+#ifdef _WIN32
     MessageBoxA(nullptr, msg.c_str(), "fefw: this processor is too old", MB_OK | MB_ICONERROR);
-    TerminateProcess(GetCurrentProcess(), 4);
-    for (;;) {}
+#endif
+    terminate_now(4);
 }
 
 }  // namespace
@@ -359,7 +414,7 @@ extern "C" int fefw_rt_main(int argc, char** argv, const FefwRtModules* m) {
 }
 #else
 int main(int argc, char** argv) {
-    check_cpu_or_exit(FEFW_CPU_NEEDS_FMA_BUILD);     // the libraries of recomp/games/fefw are compiled with -mfma
+    check_cpu_or_exit(FEFW_CPU_NEEDS);     // FEFW_CPU_VARIANT selected the libraries' flags and this build's needs together
     const NxModule* nx[6] = {&nxmod_rtld, &nxmod_main, &nxmod_subsdk0, &nxmod_subsdk1, &nxmod_subsdk2, &nxmod_sdk};
     const uint32_t* abi[6] = {&nxmod_rtld_abi, &nxmod_main_abi, &nxmod_subsdk0_abi, &nxmod_subsdk1_abi, &nxmod_subsdk2_abi, &nxmod_sdk_abi};
     for (int i = 0; i < 6; i++) {
@@ -506,7 +561,7 @@ int fefw_run(int argc, char** argv) {
                 const int code = run_prepare(prepare_if_needed, prepare_force);
                 nxrt::log_flush();
                 // the result and the caches are written; no guest ever ran, so the normal teardown has nothing to wait for (and aborted in a test)
-                TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+                terminate_now(static_cast<int>(code));
                 return code;
             }
             nxrt::play::StartOptions po;
@@ -527,7 +582,7 @@ int fefw_run(int argc, char** argv) {
     // 1. map, 2. register
     for (const GameModule& g : kModules) {
         const bool is_main = !std::strcmp(g.file, "main");
-        const std::string path = is_main && !main_nso.empty() ? main_nso : exefs + "\\" + g.file;
+        const std::string path = is_main && !main_nso.empty() ? main_nso : (std::filesystem::path(exefs) / g.file).string();
         if (!file_exists(path)) die("module file %s not found (set [fs] exefs, and [fs] main for the uncompressed main)", path.c_str());
         const uint32_t flags = nso_flags(path);
         if (flags != 0xFFFFFFFFu && (flags & 0x80u))
@@ -568,12 +623,12 @@ int fefw_run(int argc, char** argv) {
         g_pad = std::make_shared<nxrt::hid::ManualInputSource>();
         g_pad->connect(0, nxrt::hid::NpadStyle::FullKey);
         nxrt::hid::set_input_source(g_pad);
-        if (!g_presses.empty()) CreateThread(nullptr, 0, press_thread, nullptr, 0, nullptr);
-        if (!g_sticks.empty()) CreateThread(nullptr, 0, stick_thread, nullptr, 0, nullptr);
+        if (!g_presses.empty()) std::thread(press_thread).detach();
+        if (!g_sticks.empty()) std::thread(stick_thread).detach();
     }
-    if (nxrt::config_get_int("boot", "screenshot_at", 0) > 0) CreateThread(nullptr, 0, shot_thread, nullptr, 0, nullptr);
+    if (nxrt::config_get_int("boot", "screenshot_at", 0) > 0) std::thread(shot_thread).detach();
     if (const int64_t s = nxrt::config_get_int("boot", "max_seconds", 0); s > 0)
-        CreateThread(nullptr, 0, deadline_thread, reinterpret_cast<void*>(static_cast<uintptr_t>(s * 1000)), 0, nullptr);
+        std::thread(deadline_thread, static_cast<uint64_t>(s * 1000)).detach();
 
     // 4. the main thread: main.npdm says 1 MiB of stack, priority 44, core 0 (runtime/games/fefw/fefw_core.cpp)
     const uint64_t stack = static_cast<uint64_t>(nxrt::config_get_int("boot", "main_stack_kb", 1024)) << 10;

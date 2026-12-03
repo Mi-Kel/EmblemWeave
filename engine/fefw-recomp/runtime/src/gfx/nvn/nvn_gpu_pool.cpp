@@ -17,7 +17,11 @@
 #include <new>
 #include <unordered_set>
 #include <unordered_map>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fstream>
+#endif
 
 #include "nxrt/config.h"
 #include "nxrt/frame_limiter.h"
@@ -147,6 +151,7 @@ bool committed_slab(uint64_t start) {
     // a private view, so the primary view's protection does not matter here, only the commit. [memory] freeze_table = false: always the walk.
     static const bool use_table = config_get_bool("memory", "freeze_table", true);
     if (use_table && mem::heap_rw_pages(start, kSlab) == 1 && !mem::ww::any_guarded(start, start + kSlab)) return true;
+#ifdef _WIN32
     const uint64_t end = start + kSlab;
     while (start < end) {
         MEMORY_BASIC_INFORMATION m{};
@@ -155,6 +160,11 @@ bool committed_slab(uint64_t start) {
         start = reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize;
     }
     return true;
+#else
+    // The POSIX heap reports committed read-write pages directly; PROT_NONE and guard-like reservations are already rejected by
+    // heap_rw_pages. There is no VirtualQuery state to walk.
+    return mem::heap_rw_pages(start, kSlab) == 1 && !mem::ww::any_guarded(start, start + kSlab);
+#endif
 }
 
 // Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
@@ -1028,10 +1038,21 @@ uint64_t mirror_budget() {
         // off = disable mirrors on integrated GPUs, auto = enable if >= 8 GiB RAM.
         const std::string v = config_get_str("nvn", "pool_mirror_integrated", "on");
         if (v != "off") {
-            // Check system RAM (Windows)
+            // Check system RAM: GlobalMemoryStatusEx on Windows, MemTotal from /proc/meminfo on Linux.
+            uint64_t total_phys = 0;
+#ifdef _WIN32
             MEMORYSTATUSEX msx{};
             msx.dwLength = sizeof(msx);
-            if (GlobalMemoryStatusEx(&msx) && msx.ullTotalPhys >= nxrt::nvn::kMirrorIntegratedMinSystemRam) {
+            if (GlobalMemoryStatusEx(&msx)) total_phys = msx.ullTotalPhys;
+#else
+            std::ifstream meminfo("/proc/meminfo");
+            std::string key, unit;
+            uint64_t value = 0;
+            while (meminfo >> key >> value >> unit) {
+                if (key == "MemTotal:") { total_phys = value * 1024ull; break; }
+            }
+#endif
+            if (total_phys >= nxrt::nvn::kMirrorIntegratedMinSystemRam) {
                 c = {nxrt::nvn::kMirrorIntegratedCap, "integrated GPU with sufficient system RAM"};
             } else {
                 c = {0, "integrated GPU (insufficient system RAM)"};

@@ -48,10 +48,11 @@ def read_x64(prefix, img):
 
 
 # Registers the AAPCS64 leaves undefined after a return may differ when the lifter is told to rely on that (NXRECOMP_OPT, nxrecomp/opt.py):
-# 'tregs' keeps x8..x17 in function locals (not written back at returns), 'flags' NZCV. Memory and every other register must match.
+# 'tregs' keeps x8..x17 in function locals (not written back at returns), 'flags' NZCV. 'fuse' removes the flag writer of a compare
+# whose branch was its only reader, so the NZCV at a later return is the caller's too. Memory and every other register must match.
 _OPT = set((os.environ.get('NXRECOMP_OPT') or '').split(','))
 ABI_DEAD_X = set(range(8, 18)) if 'tregs' in _OPT else set()
-ABI_DEAD_NZCV = 'flags' in _OPT
+ABI_DEAD_NZCV = bool({'flags', 'fuse'} & _OPT)
 
 
 def compare(uc, regs, mem):

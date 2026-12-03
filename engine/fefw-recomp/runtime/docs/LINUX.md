@@ -17,8 +17,11 @@ What is verified today:
 - **Native Linux link/start**: `nxrt_linux_link_check` is a 3.9 MB ELF linked from the full portable `libnxrt.a`; it
   initialises the runtime with Windows-only diagnostics disabled, prints ABI 3 and shuts down cleanly. This proves
   the portable runtime links; it is not a game executable.
-- **Linux build configuration**: CMake no longer returns early on non-Windows hosts. The default Linux configuration
-  builds the platform layer and its test; `-DNXRT_PLATFORM_ONLY=OFF` configures the rest of the runtime.
+- **Native game executable**: the full runtime, `nxrt_gfx`, the ASTC-to-BC7 transcoder and the six lifted archives
+  link into `fefw` (186 MB ELF64 PIE on WSL2/clang 21). It starts headlessly, enumerates Vulkan through lavapipe and
+  reaches runtime boot; a real RomFS is still needed for gameplay.
+- **Linux build configuration**: CMake no longer returns early on non-Windows hosts. `-DNXRT_PLATFORM_ONLY=OFF`
+  configures the rest of the runtime; `-DNXRT_BUILD_GFX=ON` adds the graphics shell.
 - **Windows**: the whole runtime still builds (`nxrt`, `nxrt_gfx` and the test executables).
 
 Ported to the platform boundary and linked into the runtime base:
@@ -49,20 +52,22 @@ portable CTest groups pass. The link deliberately starts with the Windows-only d
 does not resolve those subsystems. The remaining frontier is not the runtime base: it is the graphics shell, a native
 audio sink and the game entry/module link.
 
-Windows-only subsystems are left out of a Linux build, not stubbed: crash handler and minidump writer, symbol stack
-walks, sampler, watchdog, memory guard, registry helpers, CPU/SMBIOS diagnostics, the gauge sampler, Media Foundation
-movies, the XAudio2 sink, WASAPI device enumeration, the album (COM), mod DLL loading, the SEH guest unwinder and the
-test tools. `CMakeLists.txt` lists them in `_nxrt_windows_only_sources`; `docs` and the list must stay in sync. A Linux
-build of those features is real work with a Linux design (signals + `backtrace`/libunwind for crashes, `/proc` for
-the sampler, PipeWire/SDL3 for audio, `libgcc`/custom unwinder for guest exceptions), not a shim.
+Linux has POSIX implementations for the diagnostics and services that the game calls: the gauge ring and frame
+summaries, `diag_progress`/watchdog parsing, `/proc` memory guard and RSS, `/proc` CPU/load information, mod-API
+stubs, and the test-tool stubs. Still Windows-only or absent on Linux: the crash/minidump writer's full fidelity,
+symbol stack walks, Media Foundation movies, the XAudio2 sink and WASAPI device enumeration, COM album encoding,
+mod DLL loading, guest SEH protection, and the typewriter probe. `CMakeLists.txt` lists each exclusion in
+`_nxrt_windows_only_sources`; `docs` and the list must stay in sync. A native audio sink is still needed before a
+Linux run can be called playable.
 
-Not started:
+Still incomplete:
 
-- the graphics shell on Linux (SDL3 window/input and Vulkan are portable, but `src/gfx/extras` carries DLSS/FFX/XeSS,
-  the Win32 display-mode helper and Windows crash shortcuts);
+- presentation has been compiled and Vulkan enumeration runs, but no real GPU window/frame has been captured;
+  `src/gfx/extras` keeps DLSS/FFX/XeSS, the Win32 display-mode helper and Windows crash shortcuts on their Windows
+  branches;
 - a native audio sink (SDL3 audio, so PipeWire/PulseAudio/ALSA are selected by SDL, matching the Steam Deck);
-- the launcher's Linux build path (`apps/emblemweave/src/platform.rs` reports `build_supported = false` until the
-  engine genuinely builds and runs natively, and `apps/emblemweave` is a Rust/egui application, which is portable);
+- the launcher's native build path is implemented (`platform::build_supported` detects the Linux tools and
+  `linux::build_native` runs `build_game.sh`); the GUI path and a full dump build still need a desktop run;
 - packaging (`.desktop`, icons, AppImage or tar, Steam library entry) and the Steam Runtime build.
 
 ## Architecture
@@ -71,8 +76,9 @@ Two processes make up a running installation:
 
 - **EmblemWeave** (`apps/emblemweave`, Rust + egui) is the launcher and tool UI. Its OS questions go through
   `apps/emblemweave/src/platform.rs` (data folder, process list, dependency installers, engine build support, platform
-  name). That module is already written per platform; the Linux branches are exercised by its unit tests, and
-  `build_supported` stays false until the engine port is real.
+  name). That module is already written per platform; the Linux branches are exercised by its unit tests.
+  `build_supported` is true when clang, CMake, Ninja, bash and Python are installed; the native build runs
+  `recomp/scripts/build_game.sh` and the Proton path remains available for a shipped `fefw.exe`.
 - **The runtime** (`engine/fefw-recomp/runtime`, C++20) is the recompiled game: the NVN front end, the Horizon kernel
   and services, the SDL3/Vulkan graphics shell and the game module.
 
@@ -104,8 +110,8 @@ and executes every portable CTest group. Use `--no-tests` to build only the runt
 `--build-dir DIR` to choose the output directory.
 
 The runtime base needs Vulkan and a display only for the graphics shell. `NXRT_BUILD_GFX` defaults to ON on Windows
-and OFF elsewhere until the shell port lands. `NXRT_BUILD_TESTS` is on in the script; the 19 Windows-only sources
-and 29 Windows-only test sources are excluded explicitly, not stubbed.
+and OFF in `build_linux.sh`; the native game build sets it ON and links SDL3/Vulkan. `NXRT_BUILD_TESTS` is on in the
+script; the Windows-only sources and test sources are excluded explicitly, not stubbed.
 
 Third-party sources (zstd, and SDL3/Vulkan/volk/VMA/ImGui when the shell is on) are fetched at configure time into
 `$XDG_CACHE_HOME/nxrt/deps` (or `~/.cache/nxrt/deps`), `%LOCALAPPDATA%\nxrt\deps` on Windows, and pinned by URL hash.
@@ -140,24 +146,23 @@ Third-party sources (zstd, and SDL3/Vulkan/volk/VMA/ImGui when the shell is on) 
 | Platform self-test | yes | yes (including the file, library and scheduler calls) |
 | Core runtime builds | yes | yes (`libnxrt.a`, no `windows.h` outside the Windows-only list) |
 | Runtime tests | yes | 59/59 groups; link/start smoke passes (WSL2, Clang 21) |
-| Window + Vulkan | yes | no |
-| Audio device | yes (XAudio2) | no |
-| Guest execution | yes | no |
+| Window + Vulkan | yes | builds and enumerates a device; no presented window/frame yet |
+| Audio device | yes (XAudio2) | no native sink |
+| Guest execution | yes | six modules link into `fefw`; headless boot stops at the missing RomFS |
 
 "Compiles" is not "works": a subsystem is called working here only after it has run. The Steam Deck itself has not run
 this build; WSL2 proves compilation and the platform contract, not RADV, PipeWire, Game Mode or Steam Input.
 
 ## Roadmap
 
-1. **Core link on Linux**: done for the portable runtime with `nxrt_linux_link_check`; the test suite runs. What
-   remains is the graphics shell, native audio and the game/module link, not the runtime base.
-2. **Graphics shell**: port `src/gfx` with the vendor upscalers off, the Win32 display helper behind the platform, and
-   SDL3 window/input/Vulkan surface as-is. Add the Linux equivalents of the Windows-only paths (crash shortcut,
-   display modes).
+1. **Core link on Linux**: done; the portable runtime, `nxrt_gfx`, the ASTC transcoder and the six lifted archives
+   link into `fefw`. The test suite runs, and a headless start reaches the RomFS check.
+2. **Graphics shell**: the shell and SDL3/Vulkan surface compile; the remaining work is a real window/frame capture,
+   the Linux display-mode/crash-shortcut equivalents, and vendor upscaler gating.
 3. **Audio**: SDL3 `AudioSink` implementation, device selection, `audio_devices` enumeration through SDL, and the same
    underrun/queue behaviour as XAudio2.
-4. **Launcher**: build `apps/emblemweave` on Linux, point it at the native engine build, flip `build_supported` and the
-   dependency-install messages only after steps 1-3 run. Data folder is already `$XDG_CONFIG_HOME/EmblemWeave`.
+4. **Launcher**: native build mode is implemented and type-checked; the GUI run with a dump and a real desktop session
+   is still needed. Data folder is already `$XDG_CONFIG_HOME/EmblemWeave`.
 5. **SteamOS/Deck**: Game Mode launch, controller-only navigation, 1280x800 and 1920x1080 scaling, performance
    defaults, and a Deck smoke test on hardware.
 6. **Packaging**: `.desktop` file, icon, a self-contained directory or AppImage built in the Steam Runtime, and a

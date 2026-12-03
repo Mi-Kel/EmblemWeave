@@ -130,7 +130,8 @@ class Func:
                 nd[1] = VWHOLE.sub(VWHOLE_REP, VMOVI.sub(VMOVI_REP, nd[1]))
         self.nodes = nodes
         self.index = {lab: k for k, (lab, _, _) in enumerate(nodes) if lab}
-        self.toks = [[m for m in TOK.finditer(t) if (vregs or m.lastgroup not in ('va', 'vw', 'vr', 'vsync')) and (xregs or m.lastgroup not in ('xa', 'xw', 'xr'))] for _, t, _ in nodes]
+        self.vregs, self.xregs = vregs, xregs
+        self._tokenize()
         for toks in self.toks:
             for m in toks:
                 if m.lastgroup == 'other':
@@ -143,6 +144,10 @@ class Func:
             if not self._terminal(text, block) and k + 1 < len(nodes):
                 s.append(k + 1)
             self.succ.append(sorted(set(s)))
+
+    def _tokenize(self):
+        self.toks = [[m for m in TOK.finditer(t) if (self.vregs or m.lastgroup not in ('va', 'vw', 'vr', 'vsync'))
+                      and (self.xregs or m.lastgroup not in ('xa', 'xw', 'xr'))] for _, t, _ in self.nodes]
 
     @staticmethod
     def _terminal(text, block):
@@ -214,26 +219,147 @@ def _flag_effects(toks, text):
     return gen, kill
 
 
-def optimize(text, flags_abi=True, vregs=True, keep_cs=True, xregs=True, vstore=False):
-    """-> (new text, info dict). info: 'skipped' (reason) or 'flag_entry' / 'flag_after_call' (bool) and counts."""
-    lines = text.split('\n')
-    m = HEAD.match(lines[0])
-    if not m or lines[-1] != '}':
-        return text, {'skipped': 'shape'}
-    if m.group(1).startswith('NX_OPTNONE'):
-        return text, {'skipped': 'optnone'}
-    try:
-        func = Func(lines, vregs, xregs, vstore)
-    except Skip as e:
-        return text, {'skipped': str(e)}
-    N = len(func.nodes)
-    pre = list(func.pre)
-    # the jt / lr0 header lines are ordinary nodes before the first label; keep them in place (they declare locals)
-    xs, vs = _uses(func)
-    if not xregs:
-        xs = set()
+# ---- compare/branch fusion ('fuse') -------------------------------------------------------------------------------------
+#
+# `CMP x, y` lifts to `(void)(adds64(c, A, ~(B), 1));` and the branch to `if (cond(c, cc)) goto L;`. cond() already tests the
+# operands directly (cxx.h), but the writer still computes and stores NZCV and the operands. When the branch is the only reader,
+# replacing both with one comparison removes the writer entirely. The flag liveness below supplies that proof; the condition forms
+# are the same ones cond() uses, so carry, signed overflow and fcmp's unordered cases keep their exact AArch64 meaning.
+_FUSE_WRITE = re.compile(r'^\(void\)\((adds|subs)(64|32)\(c, (.*)\)\);$')
+_FUSE_LOGIC = re.compile(r'^\(void\)\(logic(64|32)\(c, (.*)\)\);$')
+_FUSE_FCMP = re.compile(r'^(?:\(void\)\(fcmp\(c, (.*)\)\);|fcmp\(c, (.*)\);)$')
+_FUSE_BRANCH = re.compile(r'^if \(cond\(c, (\d+)\)\) (?:goto L_\w+|return);$')
+_FUSE_COND = re.compile(r'if \(cond\(c, \d+\)\)')
+_FLAG_READ = re.compile(r'c->[NZCV]\b|\bget_nzcv\b|\bcond\(')
 
-    # ---- flag liveness (backward): any flag live at the start of each node
+
+def _args(s):
+    """Split a C argument list at top-level commas; None when the parentheses do not balance."""
+    out, depth, start = [], 0, 0
+    for i, ch in enumerate(s):
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch == ',' and depth == 0:
+            out.append(s[start:i].strip())
+            start = i + 1
+    if depth:
+        return None
+    out.append(s[start:].strip())
+    return out
+
+
+def _untilde(s):
+    """`~(expr)` -> `expr` (CMP's addend is the complement of the second operand), else None."""
+    s = s.strip()
+    if not s.startswith('~('):
+        return None
+    depth = 0
+    for i, ch in enumerate(s[1:], 1):
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                return s[2:i].strip() if i == len(s) - 1 else None
+    return None
+
+
+def _compare(text):
+    """The flag-only writer of one node: {'kind': 'sub'|'add'|'logic'|'fcmp', 'bits', 'a', 'b'}, or None."""
+    t = text.strip()
+    m = _FUSE_WRITE.fullmatch(t)
+    if m:
+        op, bits, args = m.group(1), int(m.group(2)), _args(m.group(3))
+        if args is None or any(_FLAG_READ.search(x) for x in args):
+            return None
+        if op == 'subs':
+            return {'kind': 'sub', 'bits': bits, 'a': args[0], 'b': args[1]} if len(args) == 2 else None
+        if len(args) != 3 or args[2] not in ('0', '1'):
+            return None
+        if args[2] == '1':
+            b = _untilde(args[1])
+            return {'kind': 'sub', 'bits': bits, 'a': args[0], 'b': b} if b is not None else None
+        return {'kind': 'add', 'bits': bits, 'a': args[0], 'b': args[1]}
+    m = _FUSE_LOGIC.fullmatch(t)
+    if m:
+        args = _args(m.group(2))
+        if args is None or len(args) != 1 or _FLAG_READ.search(args[0]):
+            return None
+        return {'kind': 'logic', 'bits': int(m.group(1)), 'a': args[0], 'b': '0'}
+    m = _FUSE_FCMP.fullmatch(t)
+    if m:
+        args = _args(m.group(1) if m.group(1) is not None else m.group(2))
+        if args is None or len(args) != 2 or any(_FLAG_READ.search(x) for x in args):
+            return None
+        return {'kind': 'fcmp', 'bits': 64, 'a': args[0], 'b': args[1]}
+    return None
+
+
+def _int_cond(w, cc):
+    """The direct C++ form of `cond(c, cc)` after `w` (CMP / CMN / TST), or None."""
+    if cc >= 14:                       # AL / NV: an 'always' branch, not a comparison someone wrote
+        return None
+    bits, a, b = w['bits'], w['a'], w['b']
+    ua, ub = '(uint%d_t)(%s)' % (bits, a), '(uint%d_t)(%s)' % (bits, b)
+    ni = cc >> 1
+    if w['kind'] == 'logic':
+        e = ua
+        sign = '((int%d_t)(%s) < 0)' % (bits, e)
+        zero = '(%s == 0)' % e
+        base = {0: '(%s == 0)' % e, 1: 'false', 2: sign, 3: 'false', 4: 'false', 5: '!(%s)' % sign,
+                6: '(!(%s) && !(%s))' % (sign, zero)}.get(ni)
+    else:
+        add = w['kind'] == 'add'
+        r = '(%s %s %s)' % (ua, '+' if add else '-', ub)
+        sign = '((int%d_t)(%s) < 0)' % (bits, r)
+        zero = '(%s == 0)' % r
+        if add:
+            carry = '(%s < %s)' % (r, ua)
+            ovf = '((~(%s ^ %s) & (%s ^ %s)) >> %d) != 0' % (ua, ub, ua, r, bits - 1)
+        else:
+            carry = '(%s >= %s)' % (ua, ub)
+            ovf = '(((%s ^ %s) & (%s ^ %s)) >> %d) != 0' % (ua, ub, ua, r, bits - 1)
+        if ni == 0:
+            base = '(%s == 0)' % r if add else '(%s == %s)' % (ua, ub)
+        elif ni == 1:
+            base = carry
+        elif ni == 2:
+            base = sign
+        elif ni == 3:
+            base = '(%s)' % ovf
+        elif ni == 4:
+            base = '(%s && !(%s))' % (carry, zero) if add else '(%s > %s)' % (ua, ub)
+        elif ni == 5:
+            base = '(%s == %s)' % (sign, ovf) if add else '((int%d_t)(%s) >= (int%d_t)(%s))' % (bits, a, bits, b)
+        elif ni == 6:
+            base = '(%s == %s && !(%s))' % (sign, ovf, zero) if add else '((int%d_t)(%s) > (int%d_t)(%s))' % (bits, a, bits, b)
+        else:
+            base = None
+    if base is None:
+        return None
+    return '!(%s)' % base if cc & 1 else base
+
+
+def _fcmp_cond(w, cc):
+    """The direct C++ form of `cond(c, cc)` after FCMP, unordered exactly as cond()'s fast paths."""
+    if cc >= 14:
+        return None
+    a, b = '(%s)' % w['a'], '(%s)' % w['b']
+    base = {0: '(%s == %s)' % (a, b), 1: '!(%s < %s)' % (a, b), 2: '(%s < %s)' % (a, b),
+            3: '((%s != %s) || (%s != %s))' % (a, a, b, b), 4: '!(%s <= %s)' % (a, b),
+            5: '(%s >= %s)' % (a, b), 6: '(%s > %s)' % (a, b)}.get(cc >> 1)
+    if base is None:
+        return None
+    return '!(%s)' % base if cc & 1 else base
+
+
+def _flag_liveness(func):
+    """Backward flag liveness over func's nodes: (live_in, flag_entry, flag_after_call)."""
+    N = len(func.nodes)
     eff = [_flag_effects(t, func.nodes[k][1]) for k, t in enumerate(func.toks)]
     live_in = [False] * N
     changed = True
@@ -264,6 +390,63 @@ def optimize(text, flags_abi=True, vregs=True, keep_cs=True, xregs=True, vstore=
                     after = False
                     break
             flag_after_call = flag_after_call or after
+    return live_in, flag_entry, flag_after_call
+
+
+def _fuse(func):
+    """Fuse compare + conditional branch pairs whose flags have no other reader. Returns the number fused."""
+    live_in, _, _ = _flag_liveness(func)
+    N = len(func.nodes)
+    preds = [0] * N
+    for succ in func.succ:
+        for t in succ:
+            preds[t] += 1
+    fused = 0
+    for k in range(N - 1):
+        w = _compare(func.nodes[k][1])
+        if not w or k + 1 not in func.succ[k]:
+            continue
+        mb = _FUSE_BRANCH.fullmatch(func.nodes[k + 1][1].strip())
+        # One predecessor: another path into the branch would not have run this writer.
+        if not mb or preds[k + 1] != 1:
+            continue
+        # The flags must be dead after the branch; live_in is the existing backward analysis.
+        if any(live_in[s] for s in func.succ[k + 1]):
+            continue
+        cc = int(mb.group(1))
+        expr = _fcmp_cond(w, cc) if w['kind'] == 'fcmp' else _int_cond(w, cc)
+        if expr is None:
+            continue
+        func.nodes[k][1] = ''
+        func.nodes[k + 1][1] = _FUSE_COND.sub(lambda _m: 'if (%s)' % expr, func.nodes[k + 1][1], count=1)
+        fused += 1
+    if fused:
+        func._tokenize()
+    return fused
+
+
+def optimize(text, flags_abi=True, vregs=True, keep_cs=True, xregs=True, vstore=False, fuse=False):
+    """-> (new text, info dict). info: 'skipped' (reason) or 'flag_entry' / 'flag_after_call' (bool) and counts."""
+    lines = text.split('\n')
+    m = HEAD.match(lines[0])
+    if not m or lines[-1] != '}':
+        return text, {'skipped': 'shape'}
+    if m.group(1).startswith('NX_OPTNONE'):
+        return text, {'skipped': 'optnone'}
+    try:
+        func = Func(lines, vregs, xregs, vstore)
+    except Skip as e:
+        return text, {'skipped': str(e)}
+    N = len(func.nodes)
+    pre = list(func.pre)
+    # the jt / lr0 header lines are ordinary nodes before the first label; keep them in place (they declare locals)
+    xs, vs = _uses(func)
+    if not xregs:
+        xs = set()
+
+    # ---- compare/branch fusion, then flag liveness (backward): any flag live at the start of each node
+    fused = _fuse(func) if fuse else 0
+    live_in, flag_entry, flag_after_call = _flag_liveness(func)
     safe_flags = (not flags_abi) or flag_entry or flag_after_call
 
     # ---- registers (forward): which are held in their local (L) and which of those may differ from the context (D)
@@ -444,7 +627,8 @@ def optimize(text, flags_abi=True, vregs=True, keep_cs=True, xregs=True, vstore=
         else:
             out.append('  ' + new)
     out.append('}')
-    info = {'flag_entry': flag_entry, 'flag_after_call': flag_after_call, 'safe_flags': safe_flags, 'x': len(xs), 'v': len(vs)}
+    info = {'flag_entry': flag_entry, 'flag_after_call': flag_after_call, 'safe_flags': safe_flags, 'x': len(xs), 'v': len(vs),
+            'fused': fused}
     return '\n'.join(out), info
 
 
@@ -491,7 +675,7 @@ def temps_local(text):
     return '\n'.join([lines[0]] + blines[:k] + [decl] + blines[k:] + ['}']), len(used)
 
 
-def optimize_shard(src, flags_abi=True, stats=None, vregs=True, keep_cs=True, xregs=True, vstore=False):
+def optimize_shard(src, flags_abi=True, stats=None, vregs=True, keep_cs=True, xregs=True, vstore=False, fuse=False):
     """The same on a whole generated c_NNN.cpp (for experiments on existing lifter output): every multi-line function."""
     out, i = [], 0
     lines = src.split('\n')
@@ -501,10 +685,12 @@ def optimize_shard(src, flags_abi=True, stats=None, vregs=True, keep_cs=True, xr
             j = i
             while lines[j] != '}':
                 j += 1
-            new, info = optimize('\n'.join(lines[i:j + 1]), flags_abi, vregs, keep_cs, xregs, vstore)
+            new, info = optimize('\n'.join(lines[i:j + 1]), flags_abi, vregs, keep_cs, xregs, vstore, fuse)
             if stats is not None:
                 key = info.get('skipped') or ('safe' if info.get('safe_flags') else 'ok')
                 stats[key] = stats.get(key, 0) + 1
+                if info.get('fused'):
+                    stats['fused'] = stats.get('fused', 0) + info['fused']
                 if info.get('flag_entry'):
                     stats.setdefault('flag_entry_fns', []).append(ln.split('(')[0].split()[-1])
                 if info.get('flag_after_call'):

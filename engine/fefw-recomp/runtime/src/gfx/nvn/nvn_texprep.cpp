@@ -2,7 +2,6 @@
 // Background preparation of texture upload data. See nvn_texprep.h for the design and the correctness argument.
 #include "nvn_texprep.h"
 
-#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +23,16 @@
 #include "nvn_astc_gpu.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_texup.h"
+
+// Windows structured exception handling keeps a game-unmapped page from taking the process down. POSIX has no equivalent
+// per-call guard; a native build runs the same work without the Windows-only safety net.
+#ifdef _WIN32
+#define NXRT_SEH_TRY __try
+#define NXRT_SEH_EXCEPT __except (EXCEPTION_EXECUTE_HANDLER)
+#else
+#define NXRT_SEH_TRY if (true)
+#define NXRT_SEH_EXCEPT else
+#endif
 
 namespace nxrt::nvn::be::texprep {
 namespace {
@@ -120,9 +129,9 @@ std::chrono::steady_clock::duration wait_cap() {
 }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out, bool& crashed) {
-    __try {
+    NXRT_SEH_TRY {
         return prepare_texture(t, caps, out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_SEH_EXCEPT {
         crashed = true;
         return false;
     }
@@ -130,13 +139,13 @@ bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out
 
 // Reads the storage under SEH: a page the game unmapped must not take the process down.
 bool hash_guarded(const Texture& t, uint64_t& h) {
-    __try {
+    NXRT_SEH_TRY {
         if (t.mem) {
             h = hash_bytes(t.mem, static_cast<size_t>(t.storage_size));
             return true;
         }
         return texture_hash_virtual(t, h);       // a sparse texture: the mapped tiles, hashed where they are
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_SEH_EXCEPT {
         return false;
     }
 }
@@ -267,7 +276,11 @@ void worker_main() {
             for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             return v == "below" || v == "below_normal";
         }();
+#ifdef _WIN32
         if (below) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#else
+        (void)below;   // Linux leaves the worker at the scheduler's normal policy
+#endif
     }
     State& s = S();
     std::unique_lock<std::mutex> lk(s.mu);
@@ -351,8 +364,10 @@ void worker_main() {
                 full.image_format = forced;
                 full.cache_only = false;
                 full.encode_threads = 1;
+#ifdef _WIN32
                 const int prio = GetThreadPriority(GetCurrentThread());
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                 // efficiency mode for the transcode (#122: a new area kept every core of a laptop at full clock), and the upgrade pool waits meanwhile
                 texup::set_thread_eco(true);
                 texup::first_pass_begin();
@@ -360,7 +375,9 @@ void worker_main() {
                 ok = prepare_guarded(*t, full, *res, crashed);
                 texup::first_pass_end();
                 texup::set_thread_eco(false);
+#ifdef _WIN32
                 SetThreadPriority(GetCurrentThread(), prio);
+#endif
                 if (ok) s_transcoded.fetch_add(1, std::memory_order_relaxed);
             }
             ok = ok && hash_guarded(*t, h1) && h0 == h1;     // the storage must not have changed while the job read it

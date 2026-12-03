@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Texture pixel edit hook (nxrt/tex_edit.h): storage of the hooks, the edited data kept in memory, the background rebuild after a change.
 // prepare_texture (nvn_texdata.cpp) does the decode, the host edit and the encode; this file decides when.
-#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +20,15 @@
 #include "nvn_gpu.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_texdata.h"
+
+// See nvn_texprep.cpp: structured exception handling is Windows-only, and the native path runs the same accesses unguarded.
+#ifdef _WIN32
+#define NXRT_SEH_TRY __try
+#define NXRT_SEH_EXCEPT __except (EXCEPTION_EXECUTE_HANDLER)
+#else
+#define NXRT_SEH_TRY if (true)
+#define NXRT_SEH_EXCEPT else
+#endif
 
 namespace nxrt::nvn::be {
 namespace {
@@ -72,17 +80,17 @@ bool hooks_copy(gfx::TexEditHooks& h) {
 
 // The host's match on the game's storage, under SEH (a page the game unmapped must not take the process down).
 uint64_t match_guarded(const gfx::TexEditHooks& h, const gfx::TexEditReq& r) {
-    __try {
+    NXRT_SEH_TRY {
         return h.match(r, h.user);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_SEH_EXCEPT {
         return 0;
     }
 }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out) {
-    __try {
+    NXRT_SEH_TRY {
         return prepare_texture(t, caps, out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_SEH_EXCEPT {
         return false;
     }
 }
@@ -163,7 +171,9 @@ void worker_main() {
         s.cv_work.wait(lk, [&] { return s.want_rebuild; });
         s.want_rebuild = false;
         lk.unlock();
+#ifdef _WIN32
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
         rebuild_once();
         lk.lock();
     }

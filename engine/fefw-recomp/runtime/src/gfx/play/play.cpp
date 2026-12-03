@@ -12,7 +12,9 @@
 #include "nxrt/lowlat.h"
 #include "nxrt/play.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <zstd.h>
 
@@ -27,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -86,11 +89,11 @@ namespace {
 // Keep-alive pump: the window's events are normally pumped at the frame boundary. While the game boots or loads it can go ten seconds and
 // more without one, and Windows then calls the window "Not Responding". busy_pump runs before every SVC (svc_set_busy_hook); on the
 // thread that owns the window it pumps the events when the last pump is 100 ms old. Elsewhere it costs a thread-id compare.
-std::atomic<DWORD> g_pump_tid{0};
+std::atomic<uint32_t> g_pump_tid{0};
 std::atomic<uint64_t> g_last_pump_ms{0};
 void keyboard_service();
 void busy_pump() {
-    if (GetCurrentThreadId() != g_pump_tid.load(std::memory_order_relaxed)) return;
+    if (platform::thread_id() != g_pump_tid.load(std::memory_order_relaxed)) return;
     keyboard_service();
     const uint64_t t = SDL_GetTicks();
     if (t - g_last_pump_ms.load(std::memory_order_relaxed) < 100) return;
@@ -456,12 +459,18 @@ bool key_sink(const char* name, bool down) {
 bool screenshot_provider(const char* path, void*) {
     G& st = g();
     if (!st.renderer || !path) return false;
-    DeleteFileA(path);
+    std::remove(path);
     if (std::strstr(path, "nvntrace_")) nvn::backend_trace_next_frame();   // `@shot nvntrace_<name>`: also trace the frame that is captured
     // The caller is the game's thread at a frame boundary, and the capture happens at the render thread's next end of frame, which
     // needs the game's next frame: waiting here for the file held every shot for the 5 s timeout. Wait only for an earlier request to
     // be taken (one capture path at a time), then return; the file is written on a worker and the test runner waits for it at exit.
-    for (int i = 0; i < 200 && st.renderer->capture_pending(); ++i) Sleep(5);
+    for (int i = 0; i < 200 && st.renderer->capture_pending(); ++i) {
+#ifdef _WIN32
+        Sleep(5);
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#endif
+    }
     st.renderer->request_screenshot(path);
     return true;
 }
@@ -491,8 +500,18 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
     nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
     nxrt::log_flush();
     if (tt::enabled() && !tt::finished()) tt::end_run(code, verdict, message);     // writes result.json, then terminates
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
-    for (;;) Sleep(1000);
+#else
+    std::_Exit(code);
+#endif
+    for (;;) {
+#ifdef _WIN32
+        Sleep(1000);
+#else
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+#endif
+    }
 }
 
 namespace {
@@ -1361,7 +1380,8 @@ bool load() {
     st.loaded = true;
     st.path = config_get_str("play", "controls", "controls.ini");
     std::string err;
-    const bool existed = GetFileAttributesA(st.path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    std::error_code attr_ec;
+    const bool existed = std::filesystem::exists(st.path, attr_ec);
     st.load_ok = load_settings(st.path, &st.settings, &err);
     if (!existed) {
         std::string e2;
@@ -1375,7 +1395,13 @@ bool load() {
     // write the upgraded one. CopyFileA with bFailIfExists = TRUE leaves an existing .bak alone.
     if (existed && st.load_ok && st.settings.migrated) {
         const std::string bak = st.path + ".bak";
+#ifdef _WIN32
         if (CopyFileA(st.path.c_str(), bak.c_str(), TRUE)) NXLOG_I(kTag, "kept the previous %s as %s", st.path.c_str(), bak.c_str());
+#else
+        std::error_code copy_ec;
+        if (std::filesystem::copy_file(st.path, bak, std::filesystem::copy_options::none, copy_ec))
+            NXLOG_I(kTag, "kept the previous %s as %s", st.path.c_str(), bak.c_str());
+#endif
         std::string e3;
         if (save_settings(st.path, st.settings, &e3))
             NXLOG_I(kTag, "controls.ini updated to defaults revision %d (added: %s)", st.settings.defaults_rev,
@@ -1455,7 +1481,7 @@ bool start(const StartOptions& opt) {
     apply_frame_cap(st.settings);                      // the display's refresh rate is known now (vsync cap)
     kernel::sched_set_process_priority(st.window);     // a person is playing: keep the frame out of the background load
     st.pump_thread = std::this_thread::get_id();
-    g_pump_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    g_pump_tid.store(platform::thread_id(), std::memory_order_relaxed);
     st.engine = std::make_unique<Engine>(st.settings);
     st.engine->set_context(Ctx::Menu, now_ns());
     st.source_owner = std::make_unique<PlaySource>(st.engine.get());
@@ -1474,7 +1500,11 @@ bool start(const StartOptions& opt) {
         if (!st.selftest.parse(script, &err)) {
             NXLOG_E(kTag, "[play] selftest: %s", err.c_str());
             nxrt::log_flush();
+#ifdef _WIN32
             TerminateProcess(GetCurrentProcess(), 2);
+#else
+            std::_Exit(2);
+#endif
         }
         NXLOG_I(kTag, "selftest script: %s", script.c_str());
     }
@@ -1515,7 +1545,7 @@ bool start(const StartOptions& opt) {
     // the window keeps answering while the game boots or loads (no frame boundary for seconds), and the on-screen keyboard works while the
     // game waits for it (keyboard_service; also headless with swkbd_prompt = force, which has an overlay and no window)
     if (st.window || st.overlay) svc_set_busy_hook(&busy_pump);
-    kernel::set_blocked_hook(GetCurrentThreadId(), &keyboard_service);
+    kernel::set_blocked_hook(platform::thread_id(), &keyboard_service);
     if (st.window && st.settings.display.monitor > 0) platform::move_to_display(st.settings.display.monitor);
     // Snapshot the desktop before the window mode below can change it (Issue #78). begin also repairs a snapshot left by a
     // session that crashed, so a mode switched by an earlier run is put back before this one reads it.

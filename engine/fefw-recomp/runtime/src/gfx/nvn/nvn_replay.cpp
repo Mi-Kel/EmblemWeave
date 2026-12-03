@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cstdio>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -21,7 +22,11 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#ifdef _WIN32
 #include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 #include <bit>
 
 #include "nxrt/write_watch.h"
@@ -51,7 +56,6 @@
 #include "extras/temporal.h"
 #include "nvn_cmdq.h"
 #include "nvn_pipeline.h"
-#include "nvn_render_prep.h"
 #include "nvn_shaders.h"
 
 namespace nxrt::nvn::be::gpu {
@@ -3304,47 +3308,16 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
     // sets bound with another layout may disturb what set 0 holds for the layout of the last push (push_set0)
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && g_pushed0.layout != pl.layout) g_pushed0.cb = VK_NULL_HANDLE;
 
-    // Use render_prep for sets 1-3 (set 0 may be push descriptor set, handle synchronously)
-    renderprep::SetBuildWork work_items[4];
-    uint32_t work_count = 0;
     for (uint32_t set = 0; set < 4; ++set) {
         if (!pl.has_set[set]) continue;
         g_push0.ready = false;
-        if (set == 0) {
-            // Set 0: build synchronously (may be push descriptor set)
-            ds[set] = build_set_impl(pl, set);
-            if (g_push0.ready) {      // swapped, not copied: the writes keep pointing into their own buffer infos
-                push0.writes.swap(g_push0.writes);
-                push0.binfo.swap(g_push0.binfo);
-                push0.ready = true;
-                g_push0.ready = false;
-            }
-        } else {
-            // Sets 1-3: submit to render_prep if enabled
-            work_items[work_count].pl = &pl;
-            work_items[work_count].set = set;
-            work_items[work_count].result = VK_NULL_HANDLE;
-            work_items[work_count].content_key = 0;
-            work_items[work_count].cache_hit = false;
-            if (renderprep::build_set_async(work_items[work_count])) {
-                // Submitted successfully, will wait later
-            } else {
-                // render_prep not enabled, build synchronously
-                work_items[work_count].result = build_set_impl(pl, set);
-            }
-            ds[set] = work_items[work_count].result;
-            work_count++;
+        ds[set] = build_set_impl(pl, set);
+        if (set == 0 && g_push0.ready) {      // swapped, not copied: the writes keep pointing into their own buffer infos
+            push0.writes.swap(g_push0.writes);
+            push0.binfo.swap(g_push0.binfo);
+            push0.ready = true;
+            g_push0.ready = false;
         }
-    }
-
-    // Wait for all render_prep jobs to complete and collect results
-    for (uint32_t i = 0; i < work_count; ++i) {
-        // build_set_async waits internally, so result should be ready
-        // But we double-check
-        while (work_items[i].result == VK_NULL_HANDLE) {
-            std::this_thread::yield();
-        }
-        ds[work_items[i].set] = work_items[i].result;
     }
 
     if (pl.has_set[kPoolSet]) ds[kPoolSet] = pool_set(S.tpool.get(), S.spool.get(), *F);   // the texture and sampler pools as arrays (nvn_pipeline.cpp)
@@ -6701,13 +6674,6 @@ HandleWordProbe handle_word_probe() {
 void handle_word_probe_reset() {
     g_rs.handle_word_updates = g_rs.handle_word_rebinds = 0;
     g_dirty &= ~static_cast<uint32_t>(kDesc);
-}
-
-// Public wrapper for build_set (callable from other translation units like nvn_render_prep.cpp)
-// The internal implementation is in the anonymous namespace above; this wrapper provides external linkage.
-VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
-    // Call the internal build_set_impl from the anonymous namespace (visible in this TU's gpu namespace)
-    return build_set_impl(pl, set);
 }
 
 }  // namespace nxrt::nvn::be::gpu

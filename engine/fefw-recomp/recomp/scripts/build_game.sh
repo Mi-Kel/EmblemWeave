@@ -1,19 +1,20 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Native Linux/SteamOS build of one game's lifted modules and link check.
+# Native Linux/SteamOS build of one game's lifted modules, link check and game executable.
 #
 # This is the POSIX counterpart of build_game.cmd. It uses the native clang
 # toolchain, CMake and Ninja; it does not call vcvars64.bat, PowerShell, clang-cl,
 # lld-link, llvm-rc, Wine or Proton. The generated C++ is produced by the same
 # nxrecomp Python lifter into work/lift/<game>/<module>.
 #
-# It does not produce a playable executable: the runtime graphics shell, native
-# audio sink and portable game entry point are separate stages. See
-# docs/LINUX_BUILD_PIPELINE.md in EmblemWeave.
+# After the six lifted libraries, it configures game-build/<game> against them and
+# builds the native executable. That link is the deliverable: the runtime graphics
+# shell, Vulkan renderer and portable game entry point are compiled from source.
+# A RomFS dump is still needed to run the game; it is never copied into the build.
 #
 # Usage:
-#   recomp/scripts/build_game.sh [game] [--no-link-check]
+#   recomp/scripts/build_game.sh [game] [--no-link-check] [--no-game]
 #
 # Environment:
 #   NX_PYTHON   Python with the nxrecomp requirements (default: tools/.venv/bin/python,
@@ -39,10 +40,12 @@ case "$game" in
     -*) echo "build_game.sh: the game id must be the first argument" >&2; exit 2 ;;
 esac
 link_check=1
+build_game=1
 shift
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --no-link-check) link_check=0 ;;
+        --no-game) build_game=0 ;;
         *) echo "build_game.sh: unknown argument $1" >&2; exit 2 ;;
     esac
     shift
@@ -82,6 +85,14 @@ fi
 if [ -z "${NX_BUILD:-}" ]; then
     NX_BUILD="$root/work/build/$game-linux"
 fi
+if [ -z "${NX_GAME_BUILD:-}" ]; then
+    NX_GAME_BUILD="$NX_BUILD/game"
+fi
+if [ -z "${FEFW_CPU_VARIANT:-}" ]; then
+    FEFW_CPU_VARIANT=fma
+export FEFW_CPU_VARIANT
+fi
+deps=${NXRT_DEPS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/nxrt/deps}
 if [ -z "${NX_JOBS:-}" ]; then
     NX_JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 fi
@@ -129,9 +140,43 @@ if [ "$link_check" -eq 1 ]; then
     "$NX_BUILD/${game}_link_check"
 fi
 
-cat <<'EOF'
+if [ "$build_game" -eq 1 ]; then
+    mkdir -p "$NX_GAME_BUILD"
+    echo
+    echo "== native game executable =="
+    echo "build:      $NX_GAME_BUILD"
+    echo "libraries:  $NX_BUILD"
+    echo "deps:       $deps"
+    "$cmake" -S "$root/game-build/$game" -B "$NX_GAME_BUILD" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="$cc" \
+        -DCMAKE_CXX_COMPILER="$cxx" \
+        -DFEFW_LIB_DIR="$NX_BUILD" \
+        -DFEFW_CPU_VARIANT="$FEFW_CPU_VARIANT" \
+        -DNXRT_PLATFORM_ONLY=OFF \
+        -DNXRT_BUILD_GFX=ON \
+        -DNXRT_BUILD_TESTS=OFF \
+        -DNXRT_ASTC2BC7=ON \
+        -DNXRT_UPSCALER_FSR=OFF \
+        -DNXRT_UPSCALER_DLSS=OFF \
+        -DNXRT_UPSCALER_XESS=OFF \
+        -DNXRT_UPSCALER_NIS=OFF \
+        -DNXRT_UPSCALER_MAKO=OFF \
+        -DNXRT_DAV1D=OFF \
+        -DNXRT_LIBVPX=OFF \
+        -DNXRT_DEPS_DIR="$deps" \
+        -DSDL_X11_XSCRNSAVER=OFF
+    "$cmake" --build "$NX_GAME_BUILD" --target "$game" -j "$NX_JOBS"
+fi
 
-Native lifted modules: built.
-This is not a game executable: the native graphics shell, audio sink and
-portable game entry point are later stages (docs/LINUX_BUILD_PIPELINE.md).
+cat <<EOF
+
+Native lifted modules: built in $NX_BUILD.
 EOF
+if [ "$build_game" -eq 1 ]; then
+    cat <<EOF
+Native game executable: $NX_GAME_BUILD/$game
+It reads the ExeFS and RomFS of your own dump at run time; nothing from the
+dump is copied into the build.
+EOF
+fi

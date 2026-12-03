@@ -4,9 +4,10 @@
     python -I tools/build/fefw_build.py --exefs <dump>/updates/<v>/exefs --game <install folder> [--jobs N] [--keep] [--cpu V]
     python -I tools/build/fefw_build.py --check --game <install folder> [--cpu V]
 
---cpu picks the build for the processor (CPU_VARIANTS): fma (FMA3 + AVX, the default and faster one) or compat (no FMA3: Sandy
+--cpu picks the build for the processor (CPU_VARIANTS): v3 (AVX2 + BMI2 + FMA3), fma (FMA3 + AVX) or compat (no FMA3: Sandy
 Bridge, Ivy Bridge, Xeon E5 v1/v2, AMD Bulldozer, ...; issue 33). auto (the default; EmblemWeave passes the one it detected) asks the
-bundled Zig what this processor has. The variant is part of the build stamp, so a fefw.exe built for the other one is rebuilt.
+bundled Zig what this processor has and takes the fastest it runs. The variant is part of the build stamp, so a fefw.exe built for
+another one is rebuilt.
 
 The package ships no game code. This script
   1. verifies the dump's ExeFS against dump_hashes.json (the supported build: sha256 of every module + main's build ID) and writes
@@ -48,7 +49,8 @@ ZIG = os.path.join(HERE, 'zig', 'zig.exe' if WINDOWS else 'zig')
 FORMAT = 2          # bump when the build layout or the stamp changes: older builds (partial or done) are then started over
 # the lifter as game-build/scripts/make-release.ps1 ships it: paths under RECOMP, the same in the zip (tools/build/recomp/...)
 # and in the repo (recomp/...)
-LIFTER = ['nxrecomp', 'include/nxrecomp', 'games/fefw/CMakeLists.txt', 'games/fefw/config.py']
+LIFTER = ['nxrecomp', 'include/nxrecomp', 'games/fefw/CMakeLists.txt', 'games/fefw/config.py',
+          'games/fefw/hot.txt', 'games/fefw/inline.txt']
 SITES = 'games/fefw/main.sites'
 # what the link takes from sdk/ besides the lifted objects and fefw_rt.lib (stamped on its own, as 'runtime')
 SDK_FILES = ['fefw_stub.cpp', 'fefw_rt_api.h', 'fefw_fma.c', 'fefw.rc', 'fefw.manifest', 'fefw.ico']
@@ -66,18 +68,24 @@ EXEFS_FILES = ['main', 'sdk', 'subsdk0', 'subsdk1', 'subsdk2', 'rtld', 'main.npd
 # The builds of the game code, one per kind of processor. What the lifted code needs: CMPXCHG16B (the guest's 128-bit exclusive
 # pairs, ctx.h) and nothing else beyond x86-64; everything more is speed. fefw_rt.dll is baseline x86-64 (its AVX2 / FMA3 code: the
 # BC7 encoder, the UCRT's math, picked by CPUID at run time), so the processor this needs is the game code's.
+#   v3      FMA3 plus AVX2 and BMI2 (x86-64-v3): 256-bit AVX2 for the guest's vector work and copies, BMI2 for variable shifts
+#           and bit tests. Intel Haswell (2013), AMD Excavator (2015) and newer.
 #   fma     FMA3 (with AVX, which it implies in LLVM): the guest's FMADD / FMLA family is one vfmadd. Intel Haswell (2013), AMD
 #           Piledriver (2012) and newer.
 #   compat  no FMA3: std::fma / fmaf are calls into sdk/fefw_fma.c (musl's, correctly rounded: the same bits as vfmadd; the fma
 #           Zig links otherwise is not exact), so slower in float-heavy code. SSE4.2 and POPCNT keep rounding (FRINT*) and CNT
 #           inline. Intel Nehalem (2008) and newer, AMD Bulldozer (2011) and newer: Sandy / Ivy Bridge, Xeon E5 v1 / v2 (issue 33).
 # 'needs' is what fefw_rt.dll checks before the first game instruction (fefw_rt_api.h FEFW_CPU_*, the stub passes it on);
-# EmblemWeave picks the variant by the same rule (variant_for).
+# EmblemWeave picks the variant by the same rule (cpu.rs choose).
 CPU_VARIANTS = {
+    'v3': {'mcpu': 'x86_64+cx16+sse4_2+popcnt+avx+avx2+bmi2+fma', 'needs': 'FEFW_CPU_NEEDS_V3_BUILD',
+           'features': ('cx16', 'sse4_2', 'popcnt', 'avx', 'avx2', 'bmi2', 'fma'), 'link': []},
     'fma': {'mcpu': 'x86_64+cx16+fma', 'needs': 'FEFW_CPU_NEEDS_FMA_BUILD', 'features': ('cx16', 'sse4_2', 'avx', 'fma'), 'link': []},
     'compat': {'mcpu': 'x86_64+cx16+sse4_2+popcnt', 'needs': 'FEFW_CPU_NEEDS_COMPAT_BUILD', 'features': ('cx16', 'sse4_2', 'popcnt'),
                'link': ['fefw_fma.c']},
 }
+CPU_ORDER = ('v3', 'fma', 'compat')             # auto: the fastest first
+CPU_LABELS = {'v3': 'AVX2 + BMI2 + FMA3', 'fma': 'FMA3 + AVX', 'compat': 'SSE4.2 + POPCNT (no FMA3)'}
 # recomp/cmake/NxRecomp.cmake flags for the lifted code, in clang (not clang-cl) syntax, plus NX_INLINE_INDIRECT
 # (recomp/games/fefw/CMakeLists.txt); -mcpu per variant. -ffp-contract=off: no multiply and add is fused that the guest kept apart.
 # -O2 matches NX_OPT and #47: the release package is the path players actually build with, so leaving this at /O1 would
@@ -150,14 +158,15 @@ SHADER_TRANSLATOR_VERSION = 3
 
 def tool_stamp(variant):
     """The part of the build stamp this package decides: a release that changes any of it rebuilds fefw.exe. The processor
-    variant is in it as well, so a fefw.exe built for the other one is rebuilt (the lift is kept: see main)."""
+    variant is in it as well, so a fefw.exe built for another one is rebuilt (the lift is kept: see main)."""
     return {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [SITES]), 'sdk': tree_hash(SDK, SDK_FILES),
             'runtime': sha256(os.path.join(SDK, 'fefw_rt.lib')), 'cxxflags': cxxflags(variant), 'cpu': variant,
             'modules': [list(m) for m in MODULES]}
 
 
 # FEFW_CPU_FORCE_MISSING names (as fefw_rt.dll and EmblemWeave read them) -> Zig's feature names
-FORCE_NAMES = {'fma': ('fma',), 'avx': ('avx', 'fma'), 'cx16': ('cx16',), 'sse42': ('sse4_2',), 'sse4.2': ('sse4_2',), 'popcnt': ('popcnt',)}
+FORCE_NAMES = {'fma': ('fma',), 'avx': ('avx', 'avx2', 'fma'), 'avx2': ('avx2',), 'bmi2': ('bmi2',), 'cx16': ('cx16',), 'sse42': ('sse4_2',),
+               'sse4.2': ('sse4_2',), 'popcnt': ('popcnt',)}
 
 
 def host_features():
@@ -182,18 +191,18 @@ def host_features():
 
 
 def pick_variant(want):
-    """--cpu (fma / compat / auto) -> (variant, None), or (None, why) when this processor runs neither. auto: FEFW_BUILD_CPU when
-    set to a variant, else the fastest one this processor runs; fma when the processor cannot be read."""
+    """--cpu (v3 / fma / compat / auto) -> (variant, None), or (None, why) when this processor runs none of them. auto:
+    FEFW_BUILD_CPU when set to a variant, else the fastest one this processor runs; fma when the processor cannot be read."""
     if want in (None, '', 'auto'):
         want = os.environ.get('FEFW_BUILD_CPU', '').strip().lower() or 'auto'
     if want in CPU_VARIANTS:
         return want, None
     if want != 'auto':
-        return None, 'unknown --cpu %s (fma, compat or auto)' % want
+        return None, 'unknown --cpu %s (v3, fma, compat or auto)' % want
     feats = host_features()
     if feats is None:
         return 'fma', None
-    for v in ('fma', 'compat'):
+    for v in CPU_ORDER:
         if all(f in feats for f in CPU_VARIANTS[v]['features']):
             return v, None
     missing = [f for f in CPU_VARIANTS['compat']['features'] if f not in feats]
@@ -213,8 +222,8 @@ def check(game, variant):
     want = tool_stamp(variant)
     changed = [k for k in want if done['tools'].get(k) != want[k]]
     if 'cpu' in changed and done['tools'].get('cpu') in CPU_VARIANTS:
-        return False, ('fefw.exe was built for processors with FMA3; this one needs the compatible build' if variant == 'compat'
-                       else 'fefw.exe is the compatible build; this processor runs the faster FMA3 build')
+        was = done['tools']['cpu']
+        return False, 'fefw.exe is the %s build; this processor needs the %s build' % (CPU_LABELS.get(was, was), CPU_LABELS[variant])
     if changed:
         return False, 'this release changes ' + ', '.join(changed)
     shaders = read_json(os.path.join(game, 'shader_cache', 'setup.json'))
@@ -544,7 +553,7 @@ def main():
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument('--keep', action='store_true', help='keep the generated sources and objects')
     ap.add_argument('--check', action='store_true', help='only say whether <game>/build/done.json matches these tools')
-    ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat or auto (CPU_VARIANTS)')
+    ap.add_argument('--cpu', default='auto', help='the build for the processor: v3, fma, compat or auto (CPU_VARIANTS)')
     ap.add_argument('--lift-one', help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.lift_one:                       # child process: one lifter run (keeps the lifter's own pool out of this process)
@@ -589,6 +598,8 @@ def main():
             raise Fail(why)
         if variant == 'compat':
             progress('verify', 0, 1, 'Building the compatible version of the game (for processors without FMA3)')
+        elif variant == 'v3':
+            progress('verify', 0, 1, 'Building the v3 version of the game (AVX2 + BMI2 + FMA3)')
         want = verify(a.exefs)
         plain = os.path.join(game, 'exefs')
         write_exefs(a.exefs, plain)

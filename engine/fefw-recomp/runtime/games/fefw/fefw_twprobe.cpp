@@ -3,6 +3,7 @@
 // starts> (0 = off): at that time the guest heap is searched for nn::ui2d::TextBox and ui::control::TextBoxEx objects (by vtable), then
 // their first 0x400 bytes are sampled every 2 ms for [fefw] tw_probe_ms (default 4000). Words that change step by step in one direction
 // while a line types are logged with their object, offset, values and change times.
+#ifdef _WIN32
 #include <windows.h>
 
 #include <chrono>
@@ -479,3 +480,14 @@ void twprobe_start(uint64_t base) {
 }
 
 }  // namespace nxrt::games::fefw
+#else
+#include <cstdint>
+
+#include "nxrt/log.h"
+
+namespace nxrt::games::fefw {
+void twprobe_start(uint64_t) {
+    NXLOG_W("fefw.twprobe", "the typewriter probe uses Windows memory watchpoints; disabled in native Linux builds");
+}
+}  // namespace nxrt::games::fefw
+#endif

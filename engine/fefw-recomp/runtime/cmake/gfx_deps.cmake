@@ -3,7 +3,19 @@
 # SHA256. The archives are cached in NXRT_DEPS_DIR (shared by checkouts and worktrees, survives a clean build); the
 # extracted sources and the SDL build live in the build directory. Licences and pins are listed in THIRD_PARTY_NOTICES.md and README.md.
 include(FetchContent)
-set(NXRT_DEPS_DIR "$ENV{LOCALAPPDATA}/nxrt/deps" CACHE PATH "Where the pinned third-party sources are downloaded to")
+# Keep the pinned source cache outside the tree and in the host's normal cache
+# location. LOCALAPPDATA is empty on Linux, which used to turn this into the
+# absolute path /nxrt/deps; a source checkout must not need write access there.
+if(WIN32)
+    set(_nxrt_deps_default "$ENV{LOCALAPPDATA}/nxrt/deps")
+elseif(DEFINED ENV{XDG_CACHE_HOME} AND NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
+    set(_nxrt_deps_default "$ENV{XDG_CACHE_HOME}/nxrt/deps")
+elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+    set(_nxrt_deps_default "$ENV{HOME}/.cache/nxrt/deps")
+else()
+    set(_nxrt_deps_default "${CMAKE_BINARY_DIR}/deps")
+endif()
+set(NXRT_DEPS_DIR "${_nxrt_deps_default}" CACHE PATH "Where the pinned third-party sources are downloaded to")
 set(FETCHCONTENT_QUIET OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
 
@@ -16,12 +28,14 @@ FetchContent_Declare(sdl3
 FetchContent_Declare(vulkan_headers
     URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
     DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
+    DOWNLOAD_NAME vulkan-headers-vulkan-sdk-1.4.363.0.zip
     URL_HASH SHA256=f4be95220ff0ee0b1c620301ff4fe9ae48592d71f4c30f2d5c571351a153ae81
     SOURCE_SUBDIR none)
 # volk vulkan-sdk-1.4.363.0 (MIT)
 FetchContent_Declare(volk
     URL https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
     DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
+    DOWNLOAD_NAME volk-vulkan-sdk-1.4.363.0.zip
     URL_HASH SHA256=889b90fdcbe9cee7b118339d640c6895b7be5c920d309c44b744692063275b3d
     SOURCE_SUBDIR none)
 # VulkanMemoryAllocator v3.4.0 (MIT)
@@ -53,7 +67,17 @@ FetchContent_MakeAvailable(sdl3 vulkan_headers volk vma imgui)
 # volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.
 add_library(nxrt_volk STATIC "${volk_SOURCE_DIR}/volk.c")
 target_include_directories(nxrt_volk SYSTEM PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
-target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
+target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES)
+# Windows has one direct surface path in vk_device.cpp, so Vulkan's Win32
+# platform declarations are needed there. Linux and macOS create their surfaces
+# through SDL (platform::create_vulkan_surface), which owns the platform-specific
+# entry points. Defining VK_USE_PLATFORM_XLIB_KHR here would also inject Xlib's
+# None/Status macros into every graphics translation unit, so do not do it.
+if(WIN32)
+    target_compile_definitions(nxrt_volk PUBLIC VK_USE_PLATFORM_WIN32_KHR)
+elseif(APPLE)
+    target_compile_definitions(nxrt_volk PUBLIC VK_USE_PLATFORM_METAL_EXT)
+endif()
 set_target_properties(nxrt_volk PROPERTIES C_STANDARD 11)
 
 # VMA is header only; one translation unit in src/gfx defines VMA_IMPLEMENTATION.

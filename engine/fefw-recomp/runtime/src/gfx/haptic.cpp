@@ -37,7 +37,9 @@
 #include "nxrt/haptic.h"
 
 // Before SDL, the way the rest of the runtime does it: SDL's Windows headers otherwise pull in their own view of the API.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -158,7 +160,11 @@ struct Api {
     bool has_steam_grip = false;   // Steam Controller grip haptics
     bool has_pro2 = false;         // Switch 2 Pro Controller
     bool has_adaptive_triggers = false; // Adaptive trigger support (tri-trigger + presets)
+#ifdef _WIN32
     HMODULE dll = nullptr;
+#else
+    void* dll = nullptr;   // RenHDrum is a Windows DLL; the handle stays null and standard SDL rumble is used
+#endif
     uint32_t (*version)() = nullptr;
     int32_t (*settings_default)(RenSettings*) = nullptr;
     int32_t (*settings_resolve_pure)(const void*, RenSettings*) = nullptr; // RenHdcConfig* but we don't include the header
@@ -230,6 +236,7 @@ Api& api() {
     return a;
 }
 
+#ifdef _WIN32
 template <typename T>
 bool bind(HMODULE dll, const char* name, T* out) {
     *out = reinterpret_cast<T>(GetProcAddress(dll, name));
@@ -389,6 +396,15 @@ bool load_api() {
             a.has_pro2 ? "yes" : "no", a.has_adaptive_triggers ? "yes" : "no");
     return true;
 }
+#else
+// RenHDrum is loaded as a Windows DLL next to the executable. Linux uses SDL's own rumble and effect APIs, which
+// cover the same pads through hidraw/evdev; there is no native build of the library to load here.
+bool load_api() {
+    api().tried = true;
+    NXLOG_I(kTag, "renhdrum is Windows-only: standard SDL rumble in use");
+    return false;
+}
+#endif
 
 // ---- state ---------------------------------------------------------------------------------------------------------------------------
 

@@ -32,14 +32,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "nxrt/config.h"
 #include "nxrt/frame_limiter.h"
@@ -52,9 +56,14 @@
 // Profile-guided builds of the lifted modules (notes/perf.md): modules compiled with -fprofile-instr-generate bring in the profile runtime,
 // whose writer runs at exit, but a test run ends with TerminateProcess. When that runtime is linked the run's exit writes the counters
 // first; other builds link the stub in its place.
+#ifdef _WIN32
 extern "C" int __llvm_profile_write_file(void);
 extern "C" int nxrt_no_profile_write(void) { return -1; }
 #pragma comment(linker, "/alternatename:__llvm_profile_write_file=nxrt_no_profile_write")
+#else
+extern "C" int __llvm_profile_write_file(void) __attribute__((weak));
+extern "C" int nxrt_no_profile_write(void) { return -1; }
+#endif
 
 namespace nxrt::games::fefw {
 
@@ -63,6 +72,12 @@ void twprobe_start(uint64_t base);      // fefw_twprobe.cpp (debug)
 namespace {
 
 constexpr const char* kTag = "fefw";
+
+void sleep_ms(unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+double host_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 constexpr uint64_t kGraphics = 0x21e60d8;          // [ptr] the graphics object
 constexpr uint64_t kTargetFps = 0x1dc;             // s32 in it: the target frame rate
@@ -155,11 +170,7 @@ void hook_step_choice(::Ctx* c, uint64_t, void*) {
     }
     frame_step(c->v[1].f[0], target);   // fefw_frame.cpp: the per-frame amounts follow the step taken
     if (s.step_csv) {
-        LARGE_INTEGER q, f;
-        QueryPerformanceCounter(&q);
-        QueryPerformanceFrequency(&f);
-        std::fprintf(s.step_csv, "%.3f,%d,%.4f,%.4f,%.4f\n", static_cast<double>(q.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart),
-                     target, e, chosen, c->v[1].f[0]);
+        std::fprintf(s.step_csv, "%.3f,%d,%.4f,%.4f,%.4f\n", host_ms(), target, e, chosen, c->v[1].f[0]);
         if ((s.steps_logged++ & 63) == 0) std::fflush(s.step_csv);
     }
 }
@@ -209,7 +220,7 @@ void clock_thread() {
     int since_log = 0;
     bool have = false;
     while (s.clock_run.load(std::memory_order_relaxed)) {
-        Sleep(1000);
+        sleep_ms(1000);
         uint64_t tm = 0, gfx = 0;
         int64_t real = 0, game = 0;
         float step = 0;
@@ -283,7 +294,7 @@ void clock_thread() {
 void rate_thread() {
     State& s = st();
     while (s.clock_run.load(std::memory_order_relaxed)) {
-        Sleep(100);
+        sleep_ms(100);
         uint64_t gfx = 0;
         int32_t display = 0;
         if (!rd(s.base + kGraphics, &gfx) || !rd(gfx + kDisplayRate, &display) || display <= 0) continue;
@@ -299,7 +310,11 @@ void exit_writing_profile(int code) {
     const int r = __llvm_profile_write_file();
     NXLOG_I(kTag, "profile counters written for the profile-guided build (%d)", r);
     log_flush();
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#else
+    std::_Exit(code);
+#endif
 }
 
 }  // namespace
@@ -307,7 +322,7 @@ void exit_writing_profile(int code) {
 void play_install(uint64_t base, play::GameHost*, const play::Settings& settings) {
     State& s = st();
     int (*volatile write_profile)(void) = &__llvm_profile_write_file;
-    if (write_profile != &nxrt_no_profile_write) tt::set_exit_handler(&exit_writing_profile);
+    if (write_profile && write_profile != &nxrt_no_profile_write) tt::set_exit_handler(&exit_writing_profile);
     s.base = base;
     s.sort_hook = sort_install(base);   // fefw_sort.cpp: f_710124f480's insert-after tail guard (#143)
     res_install(base);
@@ -328,11 +343,7 @@ void play_install(uint64_t base, play::GameHost*, const play::Settings& settings
     if (!step_csv.empty()) s.step_csv = std::fopen(step_csv.c_str(), "w");
     if (s.step_csv) {
         std::fprintf(s.step_csv, "host_ms,target,measured,game_step,used_step\n");
-        LARGE_INTEGER q, f;
-        QueryPerformanceCounter(&q);
-        QueryPerformanceFrequency(&f);
-        NXLOG_I(kTag, "step csv %s: host_ms %.3f at this line", step_csv.c_str(),
-                static_cast<double>(q.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart));
+        NXLOG_I(kTag, "step csv %s: host_ms %.3f at this line", step_csv.c_str(), host_ms());
     }
     // always installed: frame_step (fefw_frame.cpp) runs from it, and the F1 menu switches frame_fixes while the game runs
     s.step_hook = hook_add_inline(base + kStepChoice, &hook_step_choice);

@@ -9,7 +9,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -852,8 +854,14 @@ void init_locked() {
     // Wine/Linux on AMD RADV (Steam Deck, ROG Ally Linux) there is no 2 s WDDM TDR and self-test + Dagsion runs pass cleanly at ~0.5-1.4 ms/Mtexel
     // (with astc_gpu_handoff_ms and astc_gpu_cap_ms still guarding slower iGPUs). [gfx] astc_gpu = on still uses the GPU everywhere.
     if (m == "auto" && device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+        // The Windows-only exception is a native Windows AMD iGPU problem. A native Linux build is not Wine, so the
+        // integrated-GPU guard does not apply and the GPU path is allowed (RADV has no 2 s WDDM TDR).
+#ifdef _WIN32
         HMODULE nt = GetModuleHandleW(L"ntdll.dll");
         const bool wine = nt && GetProcAddress(nt, "wine_get_version");
+#else
+        const bool wine = false;
+#endif
         const bool amd = device().properties().vendorID == 0x1002;
         if (!(wine && amd)) {
             NXLOG_I(kTag, "ASTC textures are transcoded on the CPU on this integrated GPU ([gfx] astc_gpu = auto; on uses the GPU)");

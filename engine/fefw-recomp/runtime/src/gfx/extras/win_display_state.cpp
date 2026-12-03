@@ -6,6 +6,7 @@
 // whose declarations only exist from SDK 10.0.26100, so a build made with an older Windows SDK still compiles (issue #115).
 // Windows has no public setter for the SDR white level (DISPLAYCONFIG_SDR_WHITE_LEVEL is read-only), so it is captured and
 // logged but never written.
+#ifdef _WIN32
 #include <windows.h>
 #include <wingdi.h>
 
@@ -349,3 +350,25 @@ void end_display_session(const std::string& ini_path) {
 }
 
 }  // namespace nxrt::extras
+
+#else
+
+#include "extras/display_state.h"
+
+namespace nxrt::extras {
+
+DisplayBackend* win_display_backend() { return nullptr; }
+
+bool capture_display_state(DisplayState* out, std::string* err) {
+    if (out) *out = DisplayState{};
+    if (err) *err = "display capture is Windows-only";
+    return false;
+}
+
+void begin_display_session(const std::string&) {}
+void mark_display_session_exclusive(const std::string&) {}
+void end_display_session(const std::string&) {}
+
+}  // namespace nxrt::extras
+
+#endif

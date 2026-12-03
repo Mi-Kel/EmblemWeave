@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -30,6 +31,14 @@ bool enabled() { return false; }
 bool deterministic() { return false; }
 bool virtual_tick(uint64_t*) { return false; }
 bool virtual_sleep(int64_t) { return false; }
+
+void set_screenshot_provider(ScreenshotFn, void*) {}
+void set_mouse_sink(MouseSinkFn) {}
+void set_key_sink(KeySinkFn) {}
+void set_exit_handler(ExitFn) {}
+bool finished() { return true; }
+int exit_code() { return 0; }
+void end_run(int code, const char*, const std::string&) { std::_Exit(code); }
 
 void rng_fill(void* p, size_t n) {
     if (p == nullptr || n == 0) return;

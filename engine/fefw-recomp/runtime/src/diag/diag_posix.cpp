@@ -37,7 +37,12 @@
 #include <vector>
 
 #include "nxrt/diag.h"
+#include "nxrt/platform.h"
 #include "nxrt/symbols.h"
+
+namespace nxrt {
+void posix_note_frame(uint64_t now_ns);   // gauge_posix.cpp
+}
 
 namespace nxrt {
 namespace {
@@ -74,6 +79,10 @@ std::vector<std::string>& files() {
 }
 
 std::atomic<uint64_t> g_frames{0};
+std::atomic<uint64_t> g_progress{0};
+std::atomic<void (*)()> g_frame_listener{nullptr};
+std::mutex g_zstd_mu;
+std::string g_zstd_error;
 
 // The crash report path and hints are read from a signal handler, so they are fixed buffers, written only by
 // crash_install/set_hint. The memory hint has a slot of its own, as on Windows: a heap-commit failure is a more direct
@@ -213,6 +222,36 @@ std::string diag_thread_dump() {
 }
 
 uint64_t diag_frame_count() { return g_frames.load(std::memory_order_relaxed); }
+
+void diag_progress() { g_progress.fetch_add(1, std::memory_order_relaxed); }
+
+void diag_frame_tick_nolisten() {
+    g_frames.fetch_add(1, std::memory_order_relaxed);
+    posix_note_frame(platform::now_ns());
+}
+
+void diag_frame_tick() {
+    diag_frame_tick_nolisten();
+    if (void (*fn)() = g_frame_listener.load(std::memory_order_relaxed)) fn();
+}
+
+void diag_set_frame_listener(void (*fn)()) { g_frame_listener.store(fn, std::memory_order_relaxed); }
+void diag_add_report(std::string (*)()) {}
+
+std::string diag_last_file() {
+    std::lock_guard<std::mutex> lk(files_mu());
+    return files().empty() ? std::string() : files().back();
+}
+
+void diag_set_zstd_error(const char* text) {
+    std::lock_guard<std::mutex> lk(g_zstd_mu);
+    g_zstd_error = text != nullptr ? text : "";
+}
+
+std::string diag_last_zstd_error() {
+    std::lock_guard<std::mutex> lk(g_zstd_mu);
+    return g_zstd_error;
+}
 
 void crash_install(const CrashOptions& opt) {
     g_terminate = opt.terminate;

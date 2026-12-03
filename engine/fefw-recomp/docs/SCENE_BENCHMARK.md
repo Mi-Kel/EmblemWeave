@@ -62,13 +62,12 @@ python -I tools/perf/scene_bench.py capture \
 
 The capture command sets the instrumentation through `NXRT_*` variables, so it does not rewrite `fefw.ini`:
 
-- `[nvn] replay_stats`, `frame_csv`, `render_prep = 0`, `rt_check = 0`;
+- `[nvn] replay_stats`, `frame_csv`, `rt_check = 0`;
 - `[prof] renderer_profiling`, `renderer_csv`, `gpu_stats`, `gpu_passes = 0`;
 - `[test] script`, `out`, `frame_source = tick`, wall timeout.
 
 It writes `benchmark.log`, `frames.csv`, `renderer.csv`, `benchmark.json` and `benchmark.md` into the run folder.
-`render_prep` stays off because its thread-safety is unproven; `rt_check` is a correctness check and would add
-overhead to the baseline.
+`rt_check` is a correctness check and would add overhead to the baseline.
 
 To re-parse an existing capture without launching the game:
 

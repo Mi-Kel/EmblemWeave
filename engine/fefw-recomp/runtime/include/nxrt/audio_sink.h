@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host audio output for the audio services (S3c). The audio services (audren / audout) produce interleaved 16-bit PCM and
 // hand it to the active AudioSink; the sink is pulled by the host device clock. The default sink discards samples (silence), which
-// is also what runs under tests. src/services/audio_xaudio2.cpp provides the XAudio2 sink (selected with [audio] sink = xaudio2).
+// is also what runs under tests. Windows uses src/services/audio_xaudio2.cpp (XAudio2); Linux and other POSIX hosts use
+// src/services/audio_sdl.cpp (SDL3, which selects PipeWire, PulseAudio or ALSA).
 // Options (all under [audio], see docs/CONFIG.md): wav_dump (tee every frame into a WAV file), volume (process-wide master volume)
-// and device (which output endpoint the XAudio2 sink plays on).
+// and device (which output endpoint the platform sink plays on).
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -65,12 +66,17 @@ public:
 };
 
 void set_sink(std::shared_ptr<AudioSink> s);          // replaces the active sink (closing the old one)
-// Never null. [audio] sink: auto (default: XAudio2 when the system has an output endpoint, else the null sink; the device itself is
-// opened by the first open() and kept), xaudio2 (the same,
-// but a failure is a warning), paced (a simulated device), null (discard). With [audio] wav_dump set, the chosen sink is wrapped in
-// a WAV tee (make_wav_tee).
+// Never null. [audio] sink: auto (default: the platform sink when the system has an output endpoint, else the null sink; the device
+// itself is opened by the first open() and kept), xaudio2 (Windows XAudio2; on Linux it is unavailable), sdl (SDL3 on POSIX), paced
+// (a simulated device), null (discard). With [audio] wav_dump set, the chosen sink is wrapped in a WAV tee (make_wav_tee).
 std::shared_ptr<AudioSink> sink();
+std::shared_ptr<AudioSink> make_native_sink();       // the platform sink: XAudio2 on Windows, SDL3 elsewhere; nullptr when unavailable
 std::shared_ptr<AudioSink> make_xaudio2_sink();       // src/services/audio_xaudio2.cpp; nullptr when XAudio2 is unavailable
+#ifndef _WIN32
+// src/services/audio_sdl.cpp; nullptr only when SDL3 audio is unusable. open() returns false when there is no output server
+// (SDL's dummy/disk drivers are rejected) or no endpoint; callers keep the null sink in that case.
+std::shared_ptr<AudioSink> make_sdl_sink();
+#endif
 // A simulated device: consumes queued frames at the sample rate (times 1 + skew_ppm / 1e6) on the host clock, counts the times it
 // ran dry and the lowest and highest queue level. No output. [audio] sink = paced ([audio] paced_ppm sets the skew); what the tests and
 // the underrun checks run on when no audio device is present. src/services/audio_paced.cpp.
@@ -122,7 +128,8 @@ private:
 };
 
 // Master volume, process wide: [audio] volume (0.0 to 2.0, default 1.0), clamped. XAudio2Sink applies up to 1.0 on its source voice;
-// above 1.0 (the boost) the rest is a software gain with a peak limiter (apply_boost), so the boosted sound never clips.
+// the SDL3 sink and XAudio2's range above 1.0 (the boost) apply it as a software gain with a peak limiter (apply_boost), so the
+// boosted sound never clips.
 void set_master_volume(float volume);   // clamped to [0, 2]; NaN is ignored
 float master_volume();
 // Mute switch on top of the master volume (play mode sets it while the window has no focus and the player asked for that). Not part of
@@ -154,14 +161,16 @@ std::string stats_report();
 std::string format_stats(const char* sink_name, const SinkStats& s);
 
 // An active render endpoint. `id` is the endpoint id (what [audio] device accepts as an exact value); `name` is the friendly name.
+// XAudio2 endpoints are the WASAPI ids; SDL endpoints use SDL's decimal device id as their id.
 struct OutputDevice {
     std::wstring id;
     std::string name;   // UTF-8
     bool is_default = false;
 };
-// The active render endpoints, in the system's order. Empty when there are none or enumeration fails. src/services/audio_devices.cpp.
+// The active render endpoints, in the system's order. Empty when there are none or enumeration fails. Windows:
+// src/services/audio_devices.cpp (WASAPI); POSIX: src/services/audio_devices_sdl.cpp (SDL3).
 std::vector<OutputDevice> list_output_devices();
-// The id of the default render endpoint now; empty when there is none. src/services/audio_devices.cpp.
+// The id of the default render endpoint now; empty when there is none. Same sources as list_output_devices().
 std::wstring default_output_id();
 
 }  // namespace nxrt::audio

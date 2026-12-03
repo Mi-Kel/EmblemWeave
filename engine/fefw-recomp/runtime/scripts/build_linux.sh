@@ -5,7 +5,8 @@
 #
 # This builds the full runtime base, the link/start smoke test and (by default)
 # the Windows-independent test suite. It does NOT build a game executable: the
-# graphics shell, native audio sink and lifted game modules are still missing.
+# graphics shell and lifted game modules are still missing. The SDL3 audio sink
+# is built and its no-server fallback is covered by the tests.
 # See docs/LINUX.md and docs/LINUX_PORT_STATUS.md.
 #
 # Usage:
@@ -108,8 +109,8 @@ fi
 
 cat <<'EOF'
 
-Native runtime base: built and started.
-Not produced by this script: nxrt_gfx, the native audio sink, the lifted game
-modules or a playable game executable. docs/LINUX.md lists those remaining
-milestones; do not label this output a native game build.
+Native runtime base: built and started (SDL3 audio sink included).
+Not produced by this script: nxrt_gfx, the lifted game modules or a playable
+game executable. docs/LINUX.md lists those remaining milestones; do not label
+this output a native game build.
 EOF

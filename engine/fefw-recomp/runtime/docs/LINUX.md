@@ -17,9 +17,14 @@ What is verified today:
 - **Native Linux link/start**: `nxrt_linux_link_check` is a 3.9 MB ELF linked from the full portable `libnxrt.a`; it
   initialises the runtime with Windows-only diagnostics disabled, prints ABI 3 and shuts down cleanly. This proves
   the portable runtime links; it is not a game executable.
-- **Native game executable**: the full runtime, `nxrt_gfx`, the ASTC-to-BC7 transcoder and the six lifted archives
-  link into `fefw` (186 MB ELF64 PIE on WSL2/clang 21). It starts headlessly, enumerates Vulkan through lavapipe and
-  reaches runtime boot; a real RomFS is still needed for gameplay.
+- **Native game executable**: the full runtime, `nxrt_gfx`, the SDL3 audio sink, the ASTC-to-BC7 transcoder and the six
+  lifted archives link into `fefw` (186 MB ELF64 PIE on WSL2/clang 21). It starts headlessly, enumerates Vulkan through
+  lavapipe and reaches runtime boot; a real RomFS is still needed for gameplay.
+- **Native audio**: `AudioSink` now has an SDL3 backend (`src/services/audio_sdl.cpp`) with SDL playback-device
+  enumeration, device selection by id or name, 2/6 channels, the master volume and limiter, a bounded queue, drop and
+  underrun counters, and the same device clock the renderer paces against. SDL chooses PipeWire, PulseAudio or ALSA.
+  With no audio server SDL's dummy/disk drivers are rejected, the audio service keeps the null sink, and only a warning
+  is logged. Build and fallback tests pass; real-server playback has not been run on this host.
 - **Linux build configuration**: CMake no longer returns early on non-Windows hosts. `-DNXRT_PLATFORM_ONLY=OFF`
   configures the rest of the runtime; `-DNXRT_BUILD_GFX=ON` adds the graphics shell.
 - **Windows**: the whole runtime still builds (`nxrt`, `nxrt_gfx` and the test executables).
@@ -47,25 +52,26 @@ Ported to the platform boundary and linked into the runtime base:
   `/proc` on Linux).
 
 No source file is left that includes `windows.h` outside that Windows-only list. The full runtime base builds on Linux
-and now links into `nxrt_linux_link_check`; that smoke ELF starts and shuts down the runtime (ABI 3), and all 59
+and now links into `nxrt_linux_link_check`; that smoke ELF starts and shuts down the runtime (ABI 3), and all 61
 portable CTest groups pass. The link deliberately starts with the Windows-only diagnostics and media disabled, so it
 does not resolve those subsystems. The remaining frontier is not the runtime base: it is the graphics shell, a native
 audio sink and the game entry/module link.
 
 Linux has POSIX implementations for the diagnostics and services that the game calls: the gauge ring and frame
 summaries, `diag_progress`/watchdog parsing, `/proc` memory guard and RSS, `/proc` CPU/load information, mod-API
-stubs, and the test-tool stubs. Still Windows-only or absent on Linux: the crash/minidump writer's full fidelity,
-symbol stack walks, Media Foundation movies, the XAudio2 sink and WASAPI device enumeration, COM album encoding,
-mod DLL loading, guest SEH protection, and the typewriter probe. `CMakeLists.txt` lists each exclusion in
-`_nxrt_windows_only_sources`; `docs` and the list must stay in sync. A native audio sink is still needed before a
-Linux run can be called playable.
+stubs, the SDL3 audio sink and device enumeration, and the test-tool stubs. Still Windows-only or absent on Linux: the
+crash/minidump writer's full fidelity, symbol stack walks, Media Foundation movies, COM album encoding, mod DLL
+loading, guest SEH protection, and the typewriter probe. `CMakeLists.txt` lists each exclusion in
+`_nxrt_windows_only_sources`; `docs` and the list must stay in sync. The audio sink is implemented and fallback-tested,
+but a real PipeWire/PulseAudio/ALSA playback run is still needed before a Linux run can be called playable.
 
 Still incomplete:
 
 - presentation has been compiled and Vulkan enumeration runs, but no real GPU window/frame has been captured;
   `src/gfx/extras` keeps DLSS/FFX/XeSS, the Win32 display-mode helper and Windows crash shortcuts on their Windows
   branches;
-- a native audio sink (SDL3 audio, so PipeWire/PulseAudio/ALSA are selected by SDL, matching the Steam Deck);
+- real audio playback through PipeWire/PulseAudio/ALSA on a desktop and Deck (the sink and no-server fallback build
+  and pass tests; this host has no audio server);
 - the launcher's native build path is implemented (`platform::build_supported` detects the Linux tools and
   `linux::build_native` runs `build_game.sh`); the GUI path and a full dump build still need a desktop run;
 - packaging (`.desktop`, icons, AppImage or tar, Steam library entry) and the Steam Runtime build.
@@ -110,11 +116,14 @@ and executes every portable CTest group. Use `--no-tests` to build only the runt
 `--build-dir DIR` to choose the output directory.
 
 The runtime base needs Vulkan and a display only for the graphics shell. `NXRT_BUILD_GFX` defaults to ON on Windows
-and OFF in `build_linux.sh`; the native game build sets it ON and links SDL3/Vulkan. `NXRT_BUILD_TESTS` is on in the
-script; the Windows-only sources and test sources are excluded explicitly, not stubbed.
+and OFF in `build_linux.sh`; the native game build sets it ON and links SDL3/Vulkan. SDL3 is also built with the
+runtime base, with only its audio subsystem, so native sound exists without a graphics shell. `NXRT_BUILD_TESTS` is on
+in the script; the Windows-only sources and test sources are excluded explicitly, not stubbed.
 
-Third-party sources (zstd, and SDL3/Vulkan/volk/VMA/ImGui when the shell is on) are fetched at configure time into
+Third-party sources (zstd, SDL3, and Vulkan/volk/VMA/ImGui when the shell is on) are fetched at configure time into
 `$XDG_CACHE_HOME/nxrt/deps` (or `~/.cache/nxrt/deps`), `%LOCALAPPDATA%\nxrt\deps` on Windows, and pinned by URL hash.
+On Linux install `libasound2-dev` (and optionally `libpulse-dev` or `libpipewire-0.3-dev`) before configuring so SDL
+builds a real audio driver; the runtime-only configuration disables SDL video so no X11/Wayland headers are needed.
 
 ## Steam Deck and SteamOS
 
@@ -131,8 +140,9 @@ Third-party sources (zstd, and SDL3/Vulkan/volk/VMA/ImGui when the shell is on) 
   `platform::gamepad_poll`; Steam Input presents an Xbox-layout pad, which is the layout the runtime maps.
 - **Game Mode**: the window is SDL3 + borderless/fullscreen; no exclusive-mode or desktop-resolution assumptions in the
   portable paths. Display scaling uses `pixel_size` (drawable pixels), not window coordinates.
-- **Audio**: a native sink is required; the plan is SDL3 audio (PipeWire on SteamOS, PulseAudio/ALSA elsewhere), behind
-  the existing `AudioSink` interface so the audio services and tests do not change.
+- **Audio**: the SDL3 sink (PipeWire on SteamOS, PulseAudio/ALSA elsewhere) uses the existing `AudioSink` interface, so
+  the audio services and tests do not change. It reads the device queue as its clock and rejects SDL's dummy/disk
+  drivers, which is what keeps a headless launch silent instead of pretending to play.
 - **Memory**: the guest address space lives at fixed low addresses; Linux allows the same `mmap(MAP_FIXED)` layout.
   `vm.max_map_count` and overcommit settings must be documented for Deck users if the heap aliasing needs them.
 - **Handheld detection**: `host_device.cpp` reads `/sys/class/dmi/id/product_name` and `SteamDeck=1`, which is what
@@ -145,9 +155,9 @@ Third-party sources (zstd, and SDL3/Vulkan/volk/VMA/ImGui when the shell is on) 
 | Platform layer builds | yes | yes (Clang 21, WSL2 Ubuntu 26.04; GCC path not re-run) |
 | Platform self-test | yes | yes (including the file, library and scheduler calls) |
 | Core runtime builds | yes | yes (`libnxrt.a`, no `windows.h` outside the Windows-only list) |
-| Runtime tests | yes | 59/59 groups; link/start smoke passes (WSL2, Clang 21) |
+| Runtime tests | yes | 61/61 groups; link/start smoke passes (WSL2, Clang 21) |
 | Window + Vulkan | yes | builds and enumerates a device; no presented window/frame yet |
-| Audio device | yes (XAudio2) | no native sink |
+| Audio device | yes (XAudio2) | SDL3 sink; no-server fallback tested, real playback not run |
 | Guest execution | yes | six modules link into `fefw`; headless boot stops at the missing RomFS |
 
 "Compiles" is not "works": a subsystem is called working here only after it has run. The Steam Deck itself has not run
@@ -159,8 +169,8 @@ this build; WSL2 proves compilation and the platform contract, not RADV, PipeWir
    link into `fefw`. The test suite runs, and a headless start reaches the RomFS check.
 2. **Graphics shell**: the shell and SDL3/Vulkan surface compile; the remaining work is a real window/frame capture,
    the Linux display-mode/crash-shortcut equivalents, and vendor upscaler gating.
-3. **Audio**: SDL3 `AudioSink` implementation, device selection, `audio_devices` enumeration through SDL, and the same
-   underrun/queue behaviour as XAudio2.
+3. **Audio**: SDL3 `AudioSink`, device selection, SDL device enumeration and the XAudio2 queue/underrun contract are
+   implemented and fallback-tested. Remaining: a real PipeWire/PulseAudio/ALSA playback run on desktop and Deck.
 4. **Launcher**: native build mode is implemented and type-checked; the GUI run with a dump and a real desktop session
    is still needed. Data folder is already `$XDG_CONFIG_HOME/EmblemWeave`.
 5. **SteamOS/Deck**: Game Mode launch, controller-only navigation, 1280x800 and 1920x1080 scaling, performance

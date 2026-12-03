@@ -53,7 +53,7 @@ ELF) and the engine's Vulkan renderer. They do **not** share a process, a prefix
 | Engine | same C++ code, Linux build | same `.exe`, unchanged |
 | Saves/config | XDG roots, same file formats | prefix `drive_c`, same file formats |
 | Graphics | system Vulkan + SDL3 | Wine + system Vulkan |
-| Audio | PipeWire/ALSA sink | Wine XAudio2 |
+| Audio | SDL3 sink (PipeWire/PulseAudio/ALSA) | Wine XAudio2 |
 | Build owner | project | Valve |
 | Failure mode | a missing port | a Wine/Proton regression outside the project |
 
@@ -99,7 +99,7 @@ Rules for finishing the port:
 ## 5. Audio, video, input
 
 * **Audio**: keep the existing `audio_sink` abstraction. The Windows backend is XAudio2; the Linux backend is
-  PipeWire with an ALSA fallback. Do not emulate XAudio2 natively.
+  SDL3 audio, which selects PipeWire, PulseAudio or ALSA at run time. Do not emulate XAudio2 natively.
 * **Video**: `movie_ffmpeg.cpp` already exists next to `movie_mf.cpp`. On Linux the FFmpeg path is the implementation;
   Media Foundation is not.
 * **Input**: SDL3 gamepad already normalises controllers. Steam Input on Deck presents an Xbox-style pad, which the

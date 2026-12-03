@@ -65,7 +65,8 @@ Expected: `1/1 Test #1: platform ... Passed`. The platform-only build prints
 `build_linux.sh` configures the full portable runtime with CMake/Ninja, builds
 `nxrt_linux_link_check`, runs it, then builds and runs the tests. The smoke ELF
 forces the runtime through the linker and starts `nxrt::init()`; it is **not a
-game** (no graphics shell, audio sink, dump or guest code).
+game** (no graphics shell, dump or guest code). It does link the SDL3 audio sink,
+so the runtime build now needs SDL3's Linux audio development headers.
 
 ```bash
 cd engine/fefw-recomp/runtime
@@ -78,12 +79,22 @@ clang 21.1.8, CMake 4.2.3 and Ninja 1.13.2:
 
 ```text
 nxrt_linux_link_check: runtime linked and initialised (recomp/include/nxrecomp/ctx.h, ABI version 3)
-100% tests passed, 0 tests failed out of 59
+100% tests passed, 0 tests failed out of 61
 ```
 
 That is a runtime milestone, not native game support. The dependency map and
-the remaining graphics/audio/game stages are in
+the remaining graphics/game stages are in
 [LINUX_BUILD_PIPELINE.md](LINUX_BUILD_PIPELINE.md).
+
+Audio uses SDL3, which selects PipeWire, PulseAudio or ALSA at run time; `libasound2-dev` is enough to build a working ALSA driver, and the audio-only SDL
+configuration does not need X11/Wayland headers. The sink is selected with
+`[audio] sink=auto` (or `sdl` explicitly), `[audio] device=default` and
+`[audio] channels=2` (or `6`); see the Audio rows of
+[runtime/docs/CONFIG.md](../engine/fefw-recomp/runtime/docs/CONFIG.md). On a
+host with no audio server the engine logs `audio: no audio output device: using
+the null sink (no sound)` and keeps running. Real playback still needs a desktop
+or Deck with a running server; the CI/WSL tests cover the build and this
+fallback, not sound output.
 
 ### 3.2 Native lifted modules and link check
 
@@ -280,5 +291,5 @@ Notes:
 
 No Proton fork, no bundled Wine, no DXVK/VKD3D dependency, no second engine, no launch script that hides a failure.
 The native path builds from the user's dump; no game code, NSO, RomFS or shader corpus is committed or uploaded. The
-remaining runtime gaps (native audio sink, code-mod DLL loading, test tooling, typewriter probe, guest SEH) are listed
-in [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md).
+remaining runtime gaps (code-mod DLL loading, test tooling, typewriter probe, guest SEH, and real audio-server
+playback) are listed in [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md).

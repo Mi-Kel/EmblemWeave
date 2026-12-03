@@ -1,4 +1,4 @@
-name: Linux launcher and platform layer
+name: Linux native build checks
 
 # The Linux build checks: the native launcher, its test suite, the POSIX
 # platform self-test, the packaging tool, and a release ELF that is packaged and
@@ -102,10 +102,11 @@ jobs:
       - name: Install the native C++ toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld cmake ninja-build
+          sudo apt-get install -y clang lld cmake ninja-build libasound2-dev
       # This is the full portable runtime, its link/start smoke ELF and every
-      # Windows-independent test group. It is deliberately not a game build:
-      # the graphics shell, native audio and lifted modules are still absent.
+      # Windows-independent test group. It builds the SDL3 audio sink and tests
+      # its no-server fallback, but is deliberately not a game build: the
+      # graphics shell and lifted game modules are still absent.
       - name: Build and test the native runtime
         run: bash engine/fefw-recomp/runtime/scripts/build_linux.sh --tests
       - name: Upload the native runtime smoke ELF
@@ -127,7 +128,7 @@ jobs:
           sudo apt-get install -y clang lld cmake ninja-build python3 \
             libvulkan-dev mesa-vulkan-drivers libx11-dev libxext-dev libxrandr-dev \
             libxi-dev libxcursor-dev libxinerama-dev libxkbcommon-dev libwayland-dev \
-            wayland-protocols libegl1-mesa-dev libgles2-mesa-dev
+            wayland-protocols libegl1-mesa-dev libgles2-mesa-dev libasound2-dev
       # The lifted modules come from the player's own dump and are not in this
       # repository. Empty archives let this job compile, link and start the real
       # native executable; they do not stand in for a playable game. A local run

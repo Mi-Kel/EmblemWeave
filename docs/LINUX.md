@@ -1,10 +1,11 @@
 # Linux, SteamOS and the Steam Deck
 
-**Status: native launcher, native runtime link/start smoke and tests, experimental; no native game executable.**
+**Status: native launcher, native runtime, graphics shell, SDL3 audio and a native `fefw` link/start, experimental.**
 EmblemWeave builds and runs as a native Linux launcher and starts the Windows engine through Proton, `umu-run` or
-Wine. The portable runtime base builds, links, starts and passes its tests natively, but the graphics shell, native
-audio sink and lifted game executable do not. Steam Deck hardware has not been tested by the project, and every
-Linux archive is labelled experimental. This page separates what has been built and run from what is still planned.
+Wine. The portable runtime base builds, links, starts and passes its tests natively; the graphics shell and SDL3
+audio sink are built, and a native `fefw` executable links and starts headlessly. Real GPU presentation, audio
+playback with a live server, gameplay and Steam Deck hardware have not been tested by the project, and every Linux
+archive is labelled experimental. This page separates what has been built and run from what is still planned.
 
 > **The native Linux launcher is on `main`.** `apps/emblemweave/src/linux.rs` starts the existing Windows engine
 > through Proton, `umu-run` or Wine, and can add `fefw.exe` to Steam for Desktop Mode and Game Mode. The launcher
@@ -15,9 +16,9 @@ Linux archive is labelled experimental. This page separates what has been built 
 > [LINUX_ARCHITECTURE.md](LINUX_ARCHITECTURE.md) and [LINUX_IMPLEMENTATION_PLAN.md](LINUX_IMPLEMENTATION_PLAN.md).
 > The exact stage-by-stage dependency map is [LINUX_BUILD_PIPELINE.md](LINUX_BUILD_PIPELINE.md); build commands
 > are in [LINUX_BUILD.md](LINUX_BUILD.md). The POSIX platform layer builds and passes its self-test, the launcher's
-> full test suite runs on Linux, and the runtime base builds, links into `nxrt_linux_link_check` and passes 59/59
-> portable tests. That smoke ELF is not a game: the graphics shell, native audio and lifted game executable do not
-> build, and no gameplay has been tested.
+> full test suite runs on Linux, and the runtime base builds, links into `nxrt_linux_link_check` and passes 61/61
+> portable tests. That smoke ELF is not a game: the graphics shell is off in that build, and no gameplay has been
+> tested. The native game target, with the shell and SDL3 audio, links separately and starts headlessly.
 
 ## What already works on Linux
 
@@ -51,9 +52,10 @@ can be repeated.
 6. **The runtime base builds, links and starts natively.** `engine/fefw-recomp/runtime/scripts/build_linux.sh
    --tests` configures with clang 21, builds the full portable runtime, links `nxrt_linux_link_check` and runs the
    test suite. The smoke ELF starts `nxrt::init()` with the Windows-only diagnostics disabled and shuts down; the
-   run is not a game. The script produced a 6.3 MB `libnxrt.a`, a 3.9 MB smoke ELF and 59/59 passing CTest groups
-   (15.68 s) under WSL2 Ubuntu 26.04. The graphics shell (`NXRT_BUILD_GFX=OFF`), native audio sink and lifted game
-   executable are not part of this build.
+   run is not a game. The script produced a 6.3 MB `libnxrt.a`, a 3.9 MB smoke ELF and 61/61 passing CTest groups
+   under WSL2 Ubuntu 26.04. The graphics shell (`NXRT_BUILD_GFX=OFF`) and lifted game executable are not part of this
+   build; the SDL3 audio sink is, and its no-server fallback is one of the tested groups. Real playback was not run
+   because this host has no audio server.
 
 One path is deliberately absent from that list: pressing **Play** and getting the game up through Proton. It needs
 Steam, a Proton prefix and a GPU driver, none of which the machine that built this port has. The test for it is
@@ -68,8 +70,8 @@ stays unproven. [PROTON_VALIDATION.md](PROTON_VALIDATION.md) is the checklist.
    Windows: the Win32 diagnostics (crash handler, watchdog, symbols, sampler, stack walk, memguard, registry,
    ftrace, cpu/gauge), the Media Foundation and FFmpeg movies, the album, audio-device and XAudio2 sinks, the mod
    DLL loader and the test tools. Each needs a POSIX implementation, not an `#ifdef`. The portable runtime base now
-   links and starts (`nxrt_linux_link_check`); the excluded diagnostics are optional, but the graphics shell and a
-   native audio sink are still required for the game.
+   links and starts (`nxrt_linux_link_check`); the SDL3 replacement covers device enumeration and playback, and the
+   graphics shell is built. The excluded diagnostics are optional; real desktop audio and gameplay are still untested.
 2. **The lifted libraries are COFF/MSVC objects.** `recomp/scripts/build_game.cmd` produces `fefw_*.lib` with the
    same `clang-cl` that builds the runtime, and the game exe links them. A Linux build needs those libraries built by
    clang for ELF: the recompiler's generated C++ compiled a second time with a Linux target. The generated ABI header

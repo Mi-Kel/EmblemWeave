@@ -66,6 +66,14 @@ GaugeHook gauge_queued_frames_low("audio.queued_frames_low", [] { return static_
 
 void NullSink::close() { NXLOG_I("audio", "%s", format_stats(name(), stats()).c_str()); }
 
+std::shared_ptr<AudioSink> make_native_sink() {
+#ifdef _WIN32
+    return make_xaudio2_sink();
+#else
+    return make_sdl_sink();
+#endif
+}
+
 void set_sink(std::shared_ptr<AudioSink> s) {
     std::shared_ptr<AudioSink> old;
     {
@@ -83,19 +91,48 @@ std::shared_ptr<AudioSink> sink() {
         const std::string want = config_get_str("audio", "sink", "auto");
         if (want == "paced") {
             chosen = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
-        } else if (want == "xaudio2" || want == "auto") {
-            chosen = make_xaudio2_sink();
+        } else if (want == "auto" || want == "xaudio2" || want == "sdl") {
+            if (want == "sdl") {
+#ifndef _WIN32
+                chosen = make_sdl_sink();
+#else
+                NXLOG_W("audio", "SDL3 audio is not available on Windows: using the null sink (no sound)");
+#endif
+            } else if (want == "xaudio2") {
+                chosen = make_xaudio2_sink();
+            } else {
+                chosen = make_native_sink();
+            }
             if (!chosen) {
-                NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
+                if (want == "sdl")
+                    NXLOG_W("audio", "SDL3 audio is not available: using the null sink (no sound)");
+                else if (want == "xaudio2") {
+#ifdef _WIN32
+                    NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
+#else
+                    NXLOG_W("audio", "XAudio2 is Windows-only: using the null sink (no sound)");
+#endif
+                } else {
+                    NXLOG_W("audio", "the platform audio sink is not available: using the null sink (no sound)");
+                }
             } else if (default_output_id().empty()) {
-                // No output endpoint at all. Asked through the device enumerator: building an XAudio2 engine just to find out and
-                // destroying it again crashes under Wine/Proton on hosts with a bogus device (issue #44), and the sink keeps its
-                // device from the first real open() on.
-                NXLOG_W("audio", "no audio output device: using the null sink (no sound)");
+                // No output endpoint at all. Asked through the platform's device enumerator before opening: building an XAudio2
+                // engine just to find out and destroying it again crashes under Wine/Proton on hosts with a bogus device (issue #44),
+                // and the sink keeps its device from the first real open() on. SDL is not started just to be torn down either.
+#ifndef _WIN32
+                if (want == "sdl")
+                    NXLOG_W("audio", "SDL3 audio has no output server: using the null sink (no sound)");
+                else
+#endif
+                    NXLOG_W("audio", "no audio output device: using the null sink (no sound)");
                 chosen.reset();
             }
         } else if (want != "null") {
+#ifdef _WIN32
             NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());
+#else
+            NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, sdl, xaudio2, paced, null): using the null sink", want.c_str());
+#endif
         }
         if (!chosen) chosen = std::make_shared<NullSink>();
         const std::string wav = config_get_str("audio", "wav_dump", "");

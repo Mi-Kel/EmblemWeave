@@ -3,27 +3,10 @@
 # SHA256. The archives are cached in NXRT_DEPS_DIR (shared by checkouts and worktrees, survives a clean build); the
 # extracted sources and the SDL build live in the build directory. Licences and pins are listed in THIRD_PARTY_NOTICES.md and README.md.
 include(FetchContent)
-# Keep the pinned source cache outside the tree and in the host's normal cache
-# location. LOCALAPPDATA is empty on Linux, which used to turn this into the
-# absolute path /nxrt/deps; a source checkout must not need write access there.
-if(WIN32)
-    set(_nxrt_deps_default "$ENV{LOCALAPPDATA}/nxrt/deps")
-elseif(DEFINED ENV{XDG_CACHE_HOME} AND NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
-    set(_nxrt_deps_default "$ENV{XDG_CACHE_HOME}/nxrt/deps")
-elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
-    set(_nxrt_deps_default "$ENV{HOME}/.cache/nxrt/deps")
-else()
-    set(_nxrt_deps_default "${CMAKE_BINARY_DIR}/deps")
-endif()
-set(NXRT_DEPS_DIR "${_nxrt_deps_default}" CACHE PATH "Where the pinned third-party sources are downloaded to")
-set(FETCHCONTENT_QUIET OFF)
-set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
+# SDL3 is shared with the native audio sink. A runtime-only build (NXRT_BUILD_GFX=OFF) includes this file from the main
+# CMakeLists, so the target already exists here and MakeAvailable is not run a second time.
+include("${CMAKE_CURRENT_LIST_DIR}/sdl_deps.cmake")
 
-# SDL 3.4.20 (zlib licence), released 2026-11-03. Built from source as a static library.
-FetchContent_Declare(sdl3
-    URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
-    DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
-    URL_HASH SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f)
 # Vulkan-Headers vulkan-sdk-1.4.363.0 (Apache-2.0 OR MIT)
 FetchContent_Declare(vulkan_headers
     URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
@@ -51,17 +34,7 @@ FetchContent_Declare(imgui
     URL_HASH SHA256=e1c46d676c2bcb7ced847ba27f50553e33a19db97b3cadaec7f8be64449139f8
     SOURCE_SUBDIR none)
 
-# SDL: static, only what a game needs.
-set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-set(SDL_STATIC ON CACHE BOOL "" FORCE)
-set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
-set(SDL_TESTS OFF CACHE BOOL "" FORCE)
-set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
-set(SDL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
-set(SDL_DISABLE_INSTALL_DOCS ON CACHE BOOL "" FORCE)
-set(SDL_VENDOR_INFO "nxrt" CACHE STRING "" FORCE)
-FetchContent_MakeAvailable(sdl3 vulkan_headers volk vma imgui)
+FetchContent_MakeAvailable(vulkan_headers volk vma imgui)
 
 
 # volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.

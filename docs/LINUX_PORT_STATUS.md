@@ -1,7 +1,7 @@
 # Linux and Steam Deck port status
 
 **Branch:** `main` (integrated from `linux/steam-deck`)
-**Last updated:** 2026-12-03 (native `fefw` executable linked and started headlessly; launcher native mode type-checked)
+**Last updated:** 2026-12-03 (native SDL3 audio sink built and fallback-tested; no audio server on this host)
 **Windows status:** unchanged production target; this branch does not alter the
 Windows launch command line.
 
@@ -25,13 +25,53 @@ compilation and unit tests; it is not a runtime verification.
 | Linux `.tar.gz` packaging | Release verified | 213 files in 29 folders, 110 MB, `verify_archive.py` clean, `sha256sum -c` OK, two runs gave one digest; an engine-backed archive carries the required `tools/proton_validation.sh` |
 | Linux launcher on a desktop | Runtime verified (WSLg) | 1440x900 window, `WM_DELETE_WINDOW` close exits 0, `data/config.json` with 24 keys |
 | Linux CI job | Launcher, platform, runtime and native game link | `.github/workflows/linux.yml` builds/tests the release launcher and packages it, builds the full portable runtime and its tests, and now configures/links/runs the native `fefw` with stub module tables (no dump in public CI) |
-| Native Linux runtime base | Build, link and tests verified | clang 21.1.8, CMake 4.2.3, Ninja 1.13.2: 118-step runtime build, 6.3 MB `libnxrt.a`, 3.9 MB `nxrt_linux_link_check` that initialised ABI 3 and shut down cleanly; 59/59 CTest groups passed. [Pipeline map](LINUX_BUILD_PIPELINE.md) |
+| Native Linux runtime base | Build, link and tests verified | clang 21.1.8, CMake 4.2.3, Ninja 1.13.2: runtime build, 6.3 MB `libnxrt.a`, 3.9 MB `nxrt_linux_link_check` that initialised ABI 3 and shut down cleanly; 61/61 CTest groups passed after the SDL3 audio group was added (59 before). [Pipeline map](LINUX_BUILD_PIPELINE.md) |
 | Native lifted modules | Build and link verified | All six modules lifted natively with 0 untranslated instructions; six ELF static archives built by `build_game.sh`; `fefw_link_check` reports every `NxModule` table and ABI 3 `ok` |
 | Native Linux graphics | Build and start verified | `nxrt_gfx` and the ASTC-to-BC7 transcoder compile from source with Vulkan; `fefw --list-gpus` enumerates llvmpipe through lavapipe. No real-GPU presentation or frame test |
 | Native game executable | Build, link and headless start verified | `fefw` is a 186 MB unstripped ELF PIE; `ldd` has no unresolved library. A headless boot reaches ABI 3, registers 57 SVC handlers and stops at the missing RomFS (no dump on this host). Not a gameplay test |
+| Native Linux audio | Build and fallback verified; playback not verified | SDL3 `AudioSink` and device enumeration; 61/61 portable CTest groups pass with `SDL_AUDIODRIVER=dummy`; no-server logs `audio: no audio output device: using the null sink (no sound)`. No PipeWire/PulseAudio/ALSA server or device exists on this host, so real playback, hotplug and 5.1 output were not run |
 | Launcher native build mode | Implemented, type-checked | `platform::build_supported()` detects Linux tools; `linux::build_native` runs `build_game.sh`, writes POSIX `fefw.ini`, and `game_exe`/`exe_defect` accept ELF. `cargo check` and 7 focused Linux tests pass; the GUI path was not run |
 | Linux desktop gameplay | Not verified | No Steam installation with Proton and a game dump was used; WSLg has no GPU and no Proton |
 | Steam Deck gameplay | Not verified | No Deck hardware was available |
+
+## 2026-12-03 — native SDL3 audio sink and no-server fallback
+
+* **The Linux runtime now has a real output sink.** `src/services/audio_sdl.cpp` implements the existing `AudioSink`
+  contract on SDL3: a bounded stream queue (65536 source frames; drop-newest when full), the device queue as the clock,
+  accepted/dropped/underrun counters, low/high queue watermarks, 2- and 6-channel formats, master volume and the same
+  >100% software-gain/peak-limiter path as XAudio2. It follows the default device, reopens after device loss and asks
+  SDL for the caller's rate as interleaved S16, so SDL converts to the device's format and PipeWire, PulseAudio or ALSA
+  handles the host side.
+* **With no audio server the game is silent, not broken.** SDL's `dummy` and `disk` drivers are rejected as playback
+  devices: `auto` falls back to the null sink and logs `audio: no audio output device: using the null sink (no sound)`;
+  an explicit `sdl` sink reports `audio: SDL3 audio has no output server: using the null sink (no sound)` and does the
+  same. Opening the sink directly logs `audio: SDL3 audio has no output server (driver dummy): no sound` before it
+  returns false. The renderer keeps running against the null sink's clock. Device enumeration returns an empty list, so
+  the launcher's device menu stays empty instead of offering fake endpoints.
+* **Device selection and channels:** `src/services/audio_devices_sdl.cpp` lists SDL playback devices with decimal ids,
+  marks the default, and matches `[audio] device` by id or by case-insensitive part of the name (including the default
+  device's name). `2` and `6` channels open; a device that refuses the format logs the failure and the audio service
+  keeps running silently. The sink logs `sdl: opened <rate> Hz, <channels> channels ...` when it starts.
+* **Build:** SDL3 is now a runtime dependency even with `NXRT_BUILD_GFX=OFF`. `cmake/sdl_deps.cmake` shares one pinned
+  FetchContent definition between the graphics shell and the audio sink; the audio-only configuration turns off video,
+  joystick, haptic, sensor, camera and dialog so a headless Linux build needs no X11/Wayland headers. Windows keeps
+  XAudio2 and does not compile the SDL files. `libasound2-dev` (or `libpulse-dev`/`libpipewire-0.3-dev`) should be
+  installed before configuring so SDL has a real driver to build; without them it builds dummy/disk only and the
+  no-server fallback is what remains.
+* **Tests:** `test_svc_sdl.cpp` covers the no-server fallback (auto and explicit `sdl`), open/close and device listing.
+  CTest sets `SDL_AUDIODRIVER=dummy` for `svc_audio_sdl`. `test_audio_sink_opts.cpp` now runs on Linux too. Result:
+  **61/61 portable CTest groups pass** in `/home/xiondigital/.cache/ew-audio-build` (clang 21.1.8, CMake 4.2.3,
+  Ninja 1.13.2, WSL2 Ubuntu 26.04); `svc_audio_sdl` reports 4 passed and 3 skipped (the three device tests skip
+  under dummy).
+* **Device path without a server:** ALSA's built-in `null` PCM gives SDL a real playback device with no sound server
+  or hardware. With `SDL_AUDIODRIVER=alsa` and an `ALSA_CONFIG_PATH` whose default PCM is `type null`, the same
+  `svc_audio_sdl` group reports **no failures** (typically 4–5 passed, 2–3 skipped): stereo accepted-frame accounting
+  and the 6-channel reopen pass, and overfill/drop accounting runs when the null backend does not drain the queue
+  instantly. The dummy-specific fallback checks skip. This exercises the SDL device open/resume and queue path, not
+  physical output. The native `fefw` target also relinked with SDL3.
+* **Still not verified:** actual sound (this WSL host has no PipeWire/PulseAudio/ALSA server and no device), device
+  hotplug/recovery, 5.1 output, and gameplay audio through RomFS. Those need a desktop or Deck run with a real server.
+  The old entries below that say "no native sink" describe the state before this change.
 
 ## 2026-12-03 — native fefw executable, launcher native mode and CI link gate
 
@@ -53,8 +93,8 @@ compilation and unit tests; it is not a runtime verification.
   in this session.
 * **Linux launcher checks:** `cargo check` exits 0 with 199 warnings; `cargo test --bin EmblemWeave linux::tests::`
   reports 7 passed, 0 failed. Windows `cargo check` also exits 0 after the shared `engine.rs`/`exe_defect` changes.
-* **Still not verified:** real GPU presentation, windowing, audio (no native sink), controller, saves in the game,
-  Steam/Proton, Deck hardware, and a full GUI native build. The headless run proves linking, ELF loading, Vulkan
+* **Still not verified:** real GPU presentation, windowing, real audio playback (the SDL3 sink is built and its no-server
+  fallback is tested), controller, saves in the game, Steam/Proton, Deck hardware, and a full GUI native build. The headless run proves linking, ELF loading, Vulkan
   enumeration and runtime initialisation only.
 
 ## 2026-12-03 — native recompiler wrapper and ELF guest code

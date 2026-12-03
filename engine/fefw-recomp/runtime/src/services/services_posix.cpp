@@ -5,8 +5,8 @@
 //   * modapi file edits (src/services/mods_dll.cpp): loading code mods means LoadLibrary on an exefs/*.dll and a guest-table ABI.
 //     On Linux no mod is loaded, so no edit is registered: file_edit_wanted answers false and file_edit_run false, which lets the
 //     RomFS image build without the per-file lookup.
-//   * the audio sink (src/services/audio_xaudio2.cpp): XAudio2 is Windows-only. make_xaudio2_sink returns null and
-//     default_output_id returns "", so the audio service reports no output device instead of opening one.
+//   * the XAudio2 sink (src/services/audio_xaudio2.cpp) is Windows-only. make_xaudio2_sink returns null so an explicit
+//     [audio] sink = xaudio2 falls back cleanly; the native Linux sink is SDL3 (src/services/audio_sdl.cpp).
 //
 // docs/LINUX.md lists these with the other absent services.
 #ifndef _WIN32
@@ -49,8 +49,6 @@ void set_panel_visible(bool) {}
 namespace nxrt::audio {
 
 std::shared_ptr<AudioSink> make_xaudio2_sink() { return nullptr; }
-std::wstring default_output_id() { return std::wstring(); }
-std::vector<OutputDevice> list_output_devices() { return {}; }
 
 }  // namespace nxrt::audio
 

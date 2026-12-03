@@ -696,6 +696,9 @@ pub struct Choice {
     /// folders, README, LICENSE, source, manifest): copied with it by `build_folder`.
     /// See `extra_entries`.
     pub extras: Vec<PathBuf>,
+    /// Why its extras cannot be installed (a name, a case collision, a limit). Kept with the
+    /// choice, so that the other choices of the download still install; `build_folder` fails with it.
+    pub extras_error: Option<String>,
 }
 
 /// A download or folder unpacked and looked at, before anything is written
@@ -1000,7 +1003,7 @@ pub fn analyse(staged: &Path) -> Result<(Vec<Choice>, bool, bool, bool), String>
         .zip(labels)
         .zip(parts)
         .zip(homes.into_iter().zip(ambiguous))
-        .map(|((((r, x), label), parts), (home, ambiguous))| -> Result<Choice, String> {
+        .map(|((((r, x), label), parts), (home, ambiguous))| {
             let mut names = Vec::new();
             let mut paths = Vec::new();
             for (d, top) in [(r.as_deref(), "romfs"), (x.as_deref(), "exefs")] {
@@ -1013,13 +1016,14 @@ pub fn analyse(staged: &Path) -> Result<(Vec<Choice>, bool, bool, bool), String>
             paths.dedup();
             // An NRO plugin only runs on an emulator's plugin loader.
             let nro = if names.iter().any(|n| n.ends_with(".nro")) && !names.iter().any(|n| n.ends_with(".dll")) { -3 } else { 0 };
-            let extras = match home {
-                Some(h) => extra_entries(&h, ambiguous)?,
-                None => Vec::new(),
+            let (extras, extras_error) = match home.map(|h| extra_entries(&h, ambiguous)) {
+                Some(Ok(e)) => (e, None),
+                Some(Err(e)) => (Vec::new(), Some(e)),
+                None => (Vec::new(), None),
             };
-            Ok(Choice { fit: fit(&parts.join("/")) + nro, label, romfs: r, exefs: x, files: names.len(), paths, extras })
+            Choice { fit: fit(&parts.join("/")) + nro, label, romfs: r, exefs: x, files: names.len(), paths, extras, extras_error }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>();
     Ok((choices, false, patch_only, exefs_only))
 }
 
@@ -1292,6 +1296,9 @@ fn extra_names(c: &Choice) -> Vec<String> {
 }
 
 fn build_folder(c: &Choice, folder: &Path) -> Result<bool, String> {
+    if let Some(e) = &c.extras_error {
+        return Err(e.clone());
+    }
     let mut needs_build = false;
     if let Some(r) = &c.romfs {
         copy_tree(r, &folder.join("romfs"))?;
@@ -1550,40 +1557,48 @@ fn carry_settings(old: &Path, new: &Path, shipped: Option<&std::collections::BTr
 /// A file the new version ships replaces the old one; one only the old copy has stays, also when an
 /// older version shipped it, as the installer does not record file by file what a version shipped.
 /// Returns the names of the old extras, which the new copy records.
-fn carry_extras(old: &Path, new: &Path, shipped: Option<&std::collections::BTreeMap<String, String>>) -> Vec<String> {
-    fn walk(from: &Path, to: &Path, old: &Path, shipped: Option<&std::collections::BTreeMap<String, String>>) {
-        let Ok(entries) = std::fs::read_dir(from) else { return };
-        for e in entries.flatten() {
+fn carry_extras(old: &Path, new: &Path, shipped: Option<&std::collections::BTreeMap<String, String>>) -> Result<Vec<String>, String> {
+    type Shipped<'a> = Option<&'a std::collections::BTreeMap<String, String>>;
+    // A settings default the old download shipped and the user left alone, which the new one no
+    // longer ships, is known to be stale (`carry_settings` drops it too).
+    fn stale(file: &Path, old: &Path, shipped: Shipped) -> bool {
+        let rel = file.strip_prefix(old).map(|r| r.to_string_lossy().replace('\\', "/").to_lowercase()).unwrap_or_default();
+        shipped.and_then(|s| s.get(&rel)).is_some_and(|h| sha256_file(file).as_ref() == Some(h))
+    }
+    // A file that cannot be kept fails the update: the old copy is still in place then.
+    fn keep(from: &Path, to: &Path) -> Result<(), String> {
+        let failed = |e: std::io::Error| format!("keeping {}: {e}", from.display());
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        std::fs::copy(from, to).map(|_| ()).map_err(failed)
+    }
+    fn walk(from: &Path, to: &Path, old: &Path, shipped: Shipped) -> Result<(), String> {
+        let entries = std::fs::read_dir(from).map_err(|e| format!("keeping {}: {e}", from.display()))?;
+        for e in entries {
+            let e = e.map_err(|e| format!("keeping {}: {e}", from.display()))?;
             let Some(t) = kind(&e) else { continue };
             let d = to.join(e.file_name());
             if t.is_dir() {
                 if d.is_dir() || !d.exists() {
-                    walk(&e.path(), &d, old, shipped);
+                    walk(&e.path(), &d, old, shipped)?;
                 }
-            } else if t.is_file() && !d.exists() {
-                // A settings default the old download shipped and the user left alone, which the
-                // new one no longer ships, is known to be stale (`carry_settings` drops it too).
-                let rel = e.path().strip_prefix(old).map(|r| r.to_string_lossy().replace('\\', "/").to_lowercase()).unwrap_or_default();
-                if shipped.and_then(|s| s.get(&rel)).is_some_and(|h| sha256_file(&e.path()).as_ref() == Some(h)) {
-                    continue;
-                }
-                let _ = std::fs::create_dir_all(to);
-                let _ = std::fs::copy(e.path(), &d);
+            } else if t.is_file() && !d.exists() && !stale(&e.path(), old, shipped) {
+                keep(&e.path(), &d)?;
             }
         }
+        Ok(())
     }
     let names = extras_of(old);
     for n in &names {
         let from = old.join(n);
         match std::fs::symlink_metadata(&from) {
-            Ok(m) if m.is_dir() => walk(&from, &new.join(n), old, shipped),
-            Ok(m) if m.is_file() && !new.join(n).exists() => {
-                let _ = std::fs::copy(&from, new.join(n));
-            }
+            Ok(m) if m.is_dir() => walk(&from, &new.join(n), old, shipped)?,
+            Ok(m) if m.is_file() && !new.join(n).exists() && !stale(&from, old, shipped) => keep(&from, &new.join(n))?,
             _ => {}
         }
     }
-    names
+    Ok(names)
 }
 
 /// The new copy's emblemweave.json (the download's own) over the old copy's: keys an author or the
@@ -1927,12 +1942,12 @@ fn place_update(p: &Prepared, c: &Choice, old: &Mod, bin: &Path, fresh: &Path, k
     let path = current_path(old)?;
     let carried = carry_settings(&path, fresh, old.info.shipped.as_ref())?;
     // What the mod made at run time inside the folders it was installed with stays.
-    let kept_extras = carry_extras(&path, fresh, old.info.shipped.as_ref());
+    let kept_extras = carry_extras(&path, fresh, old.info.shipped.as_ref())?;
     merge_manifest(&path, fresh);
     let mut info = p.info.clone();
     info.extras = extra_names(c);
     for n in kept_extras {
-        if !info.extras.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+        if fresh.join(&n).exists() && !info.extras.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
             info.extras.push(n);
         }
     }
@@ -2871,6 +2886,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A variant whose extras cannot be installed does not stop the other variants of the download:
+    /// the problem stays with its choice and fails only an install that picks it, leaving nothing.
+    #[test]
+    fn bad_extras_fail_only_their_own_choice() {
+        let root = temp("badvariant");
+        let mods = root.join("mods");
+        let gift = root.join("gift");
+        write(&gift.join("PC/romfs/Msg/a"));
+        write(&gift.join("PC/data/ok.bin"));
+        write(&gift.join("Switch/romfs/Msg/a"));
+        write(&gift.join("Switch/data").join(format!("{0}/{0}/{0}/f.txt", "d".repeat(60))));
+        let p = prepare_dir(&gift, None, Info { title: "Gift".into(), ..Info::default() }).unwrap();
+        let at = |l: &str| p.choices.iter().position(|c| c.label == l).unwrap();
+        assert!(p.choices[at("PC")].extras_error.is_none());
+        let e = finish(&p, &[at("Switch")], &mods).unwrap_err();
+        assert!(e.contains("too long"), "{e}");
+        assert!(list(&mods).is_empty(), "nothing is left of the failed install");
+        finish(&p, &[at("PC")], &mods).unwrap();
+        assert!(list(&mods)[0].path.join("data/ok.bin").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// An update replaces the files the new version ships, keeps what only the old copy has in the
     /// folders it was installed with (state a code mod wrote there), and merges the manifest: the
     /// download's own keys (`needs`, `license`) from the new one, the launcher's from the launcher.
@@ -2879,7 +2916,7 @@ mod tests {
         let root = temp("updextras");
         let mods = root.join("mods");
         let a = root.join("a");
-        for f in ["Chars/romfs/Msg/a", "Chars/charloader/delta.jsonl", "Chars/charloader/gone.txt", "Chars/README.md"] {
+        for f in ["Chars/romfs/Msg/a", "Chars/charloader/delta.jsonl", "Chars/charloader/gone.txt", "Chars/README.md", "Chars/settings.ini"] {
             write(&a.join(f));
         }
         std::fs::write(a.join("Chars/emblemweave.json"), r#"{"needs":"Loader 1","license":"GPL-3"}"#).unwrap();
@@ -2905,6 +2942,7 @@ mod tests {
         assert_eq!(read("README.md"), "new");
         assert!(f.join("charloader/state.dat").is_file() && f.join("charloader/cache/c.bin").is_file(), "run-time files stay");
         assert!(f.join("charloader/gone.txt").is_file(), "a file only the old copy has stays, shipped or not");
+        assert!(!f.join("settings.ini").exists(), "an untouched settings default the new version dropped does not come back");
         let v: serde_json::Value = serde_json::from_str(&read("emblemweave.json")).unwrap();
         assert_eq!((v["needs"].as_str(), v["license"].as_str(), v["note"].as_str()), (Some("Loader 2"), Some("MIT"), Some("mine")));
         assert_eq!(v["version"], "1.1.0");

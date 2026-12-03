@@ -23,7 +23,7 @@ EmblemWeave-vX.Y.Z-windows-x64.zip
 release-manifest.json    sidecar: SHA-256 of every file, plus source/build provenance
 SHA256SUMS               combined checksums for the zip, translator and manifest
 ├── EmblemWeave.exe        the launcher (Rust, Release build) - this is the program you run
-├── portable.txt           keeps settings, saves and build output in data/ beside the exe
+├── portable.txt           keeps settings, saves, mods and logs in data/ beside the exe
 ├── recomplauncher.json    how RecompLauncher sets the game up and starts EmblemWeave.exe
 ├── LICENSE                EmblemWeave's own licence
 ├── README.md              the README from the tag the zip was built from

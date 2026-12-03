@@ -5,7 +5,7 @@ The release zip is self-contained apart from the game data and the Windows build
 ## Quick start
 
 1. Download `EmblemWeave-<version>-windows-x64.zip` from the [releases page](https://github.com/XiONDiGiTaL/EmblemWeave/releases) and unzip it anywhere.
-2. Run `EmblemWeave.exe`. A fresh release is **portable by default**: settings, saves, builds, mods and logs stay in `data` beside the executable, so the whole folder can be moved as one piece.
+2. Run `EmblemWeave.exe`. A fresh release is **portable by default**: settings, saves, mods and logs stay in `data` beside the executable, so the whole folder can be moved as one piece.
 3. On **Game Setup**, choose your own dump: a `.nup`, `.nx`, plaintext `.nsp`, plaintext `.xci`, or an extracted folder.
 4. Press **Build the game** once on **Overview**, then **Play**.
 
@@ -18,7 +18,8 @@ rather than implying it was tried.
 
 | Setup type | Status | Evidence and limits |
 | --- | --- | --- |
-| Standard Windows release zip (portable, `portable.txt` beside the exe) | Supported | 0.1.46 Windows release; portable marker and data-folder tests. Settings, saves, builds, mods and logs stay in `data` beside the executable |
+| Standard Windows release zip (portable, `portable.txt` beside the exe) | Supported | 0.1.46 Windows release; portable marker and data-folder tests. Settings, saves, mods and logs stay in `data` beside the executable |
+| RecompLauncher-managed install (`RECOMPLAUNCHER_DATA`) | Supported | 0.1.46 release; storage-mode and portable-refusal tests. Settings, saves, mods and logs use the launcher's `{data}` folder; **About > Storage** names it and `--portable` refuses there |
 | Windows profile install (`%APPDATA%\EmblemWeave`) | Supported | `platform::data_root` tests. Used by a copy made before portable-by-default, or one whose marker was removed |
 | Custom folder, secondary drive, or a path containing `&` | Supported | The launcher writes no fixed paths, and an end-to-end CMake/Ninja build from a path containing `&` is a test (`engine::tests::a_cmake_ninja_build_runs_from_a_folder_cmd_would_split`) |
 | Reusing an existing engine build from **Engine folder** | Supported | `engine::remember_in` tests. A fresh copy offers a discovered build on Overview instead of compiling |
@@ -37,10 +38,15 @@ front; **Appearance → Interface** switches to Advanced without moving files. C
 **Build the game** on the Overview page (once; it lists any build tools you still need) and **Play**. To build the launcher
 yourself, see [docs/BUILDING.md](BUILDING.md).
 
-A release zip contains `portable.txt`, so its settings, decoded modules, build output and saves start in `data` beside
+A release zip contains `portable.txt`, so its settings, decoded modules, mods, logs and saves start in `data` beside
 `EmblemWeave.exe`; your game folder is never written to. A copy made before portable-by-default, or one whose marker was
 removed, uses `%APPDATA%\EmblemWeave` (Windows) or `$XDG_CONFIG_HOME/EmblemWeave` (Linux) instead. The launcher's
 **About > Storage** page shows which folder is in use.
+
+When RecompLauncher starts EmblemWeave, `RECOMPLAUNCHER_DATA` names the game's `{data}` folder and takes precedence over
+portable mode: settings, saves, mods and logs go there, **About > Storage** marks it RecompLauncher-managed, and
+`--portable` refuses instead of creating a second storage location. In 0.1.46 the compiled engine build stays in the
+engine checkout; the unreleased 0.1.47 build moves it under `{data}`.
 
 The zip and what it deliberately leaves out are listed in [PACKAGE.md](PACKAGE.md), and
 `tools/package_release.ps1` builds it reproducibly.
@@ -71,7 +77,7 @@ and [UPGRADE_AND_RECOVERY.md](UPGRADE_AND_RECOVERY.md).
 - **Unzip the new release into the same folder.** It replaces the launcher, docs and engine sources, and leaves `data\` and
   the built game alone: your saves, settings, decoded modules, build output and the game itself keep working.
 - **If you would rather unpack into a fresh folder**, keep these two from the old one and move them across:
-  - `data\`: in a portable install this is where your saves (`data\save`), settings and build output live;
+  - `data\`: in a portable install this is where your saves (`data\save`), settings, mods and decoded modules live;
   - `engine\`: the engine checkout and the built `fefw.exe`, plus the tools fetched into `engine\fefw-recomp\tools`.
 
   Copy them in before the first launch and the new copy is the old one with a newer launcher.
@@ -151,13 +157,13 @@ runtime is built for the MinGW ABI; that is the same port, not a drop-in package
 ## Portable mode
 
 Every current release is portable by default: `portable.txt` ships beside `EmblemWeave.exe`, so the launcher keeps
-`play` (the run folder and its `fefw.ini`), `work` (decoded modules and build output), `save` and `logs` in `data`
+`play` (the run folder and its `fefw.ini`), `work` (decoded modules), `save` and `logs` in `data`
 beside the executable. Unzip it anywhere, carry it on a stick, and the whole thing moves as one piece with its saves and
 build cache. A copy that already has a `%APPDATA%\EmblemWeave` profile and no marker keeps using that profile until you
 switch it.
 
 The switch is **About > Storage > Keep everything in this folder**: it writes the marker, creates `data` and copies
-your saves across, and the game is built into the new folder on the next build. Delete `portable.txt` to go back to the
+your saves across, and later runs and builds use the new data folder. Delete `portable.txt` to go back to the
 profile folder. The game's own dump is read where it is, in either mode.
 
 ## Where the folder can live

@@ -8,7 +8,7 @@ This is the short, task-first path through EmblemWeave. For every page and contr
 - Your own legally obtained copy of *Fire Emblem: Fortune's Weave*. EmblemWeave does not include game code, assets, firmware or keys.
 - The Windows C++ build tools, the Windows SDK, LLVM, CMake, Ninja and Python for the first build. The **Requirements** page checks them and shows the official install command. A fresh release does not carry the compiler toolchain; the launcher can fetch its pinned pieces with `EmblemWeave.exe --fetch-tools`.
 
-A release zip is portable by default: `portable.txt` keeps settings, saves, builds, mods and logs in `data` beside `EmblemWeave.exe`. **About > Storage** shows which folder the running copy uses, including a profile install under `%APPDATA%\EmblemWeave`.
+A release zip is portable by default: `portable.txt` keeps settings, saves, mods and logs in `data` beside `EmblemWeave.exe`. **About > Storage** shows which folder the running copy uses, including a profile install under `%APPDATA%\EmblemWeave`. When RecompLauncher starts EmblemWeave, its `{data}` folder takes precedence and is marked RecompLauncher-managed; `--portable` refuses there.
 
 ## First run in five steps
 

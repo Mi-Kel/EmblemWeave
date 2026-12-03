@@ -2,11 +2,12 @@
 
 **Status:** audit current as of 2026-12-03. The native runtime base builds, links
 and starts on Linux; the recompiler lifts real modules and compiles their
-generated guest code to ELF; and those archives link into the native `fefw`
-executable, which starts headlessly. A RomFS is still needed for gameplay. This
-page maps every stage that the Windows build performs, the native Linux
-replacement or missing piece, and the evidence for each. It is deliberately
-more specific than the status summary in
+generated guest code to ELF; those archives link into the native `fefw`
+executable, which starts headlessly; and the native build now extracts the
+dump's shaders and translates them into the SPIR-V cache it names in `fefw.ini`.
+A RomFS is still needed for gameplay. This page maps every stage that the
+Windows build performs, the native Linux replacement or missing piece, and the
+evidence for each. It is deliberately more specific than the status summary in
 [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md).
 
 The Windows build remains the reference. Wine, Proton and umu-run are not part
@@ -42,10 +43,11 @@ fefw executable  <------------------+
 launcher (Rust/egui) builds, configures and launches it
 ```
 
-The native Linux path now reaches native lifting, ELF compilation and a
-six-module link check, plus the `nxrt` link/start smoke test. It does not reach
-`fefw`: `nxrt_gfx`, the native audio sink and the portable game entry point are
-still missing.
+The native Linux path now reaches native lifting, ELF compilation, the `nxrt`
+link/start smoke test, the graphics shell, a native `fefw` executable and a
+fresh shader cache. The SDL3 audio sink is built into the runtime and its
+no-server fallback is tested; real playback still needs a host with an audio
+server. A RomFS is still needed for gameplay.
 
 ## 2. Stage-by-stage dependency map
 
@@ -55,12 +57,12 @@ still missing.
 | 1 | Dump preparation | `tools/nso/prepare_exefs.py`, `tools/nso/nso_unpack.py`; reads ExeFS, writes an uncompressed `main`, verifies NSO headers | Same Python tools; no Windows APIs or drive-letter assumptions found in the NSO path | Not rerun end-to-end in this session; the existing uncompressed dump was used for the native lifts, with the lifter dependencies in an isolated cache. | `engine/fefw-recomp/tools/nso/`, `tools/nso/` |
 | 2 | Guest lift | `nxrecomp lift` through `NxRecomp.cmake`; Python from `tools/.venv/Scripts/python.exe`; one process per module; generated C++, `funcs.h`, `NxModule` tables | Same Python lifter; a POSIX venv at `tools/.venv/bin/python`; `build_game.sh` is the POSIX wrapper; no change to the generated AArch64 behaviour | **Native lift verified.** All six modules lifted with 0 untranslated: `main` 90,556 functions / 6,712,465 instructions; `sdk` 45,806 / 2,120,873; `subsdk0` 1,894 / 228,919; `subsdk1` 9,796 / 601,981; `subsdk2` 1,545 / 131,391; `rtld` 44 / 2,404. | `engine/fefw-recomp/recomp/nxrecomp/`, `recomp/cmake/NxRecomp.cmake`, `recomp/scripts/build_game.sh`, `recomp/games/fefw/CMakeLists.txt` |
 | 3 | Guest C++ compile | `clang-cl` with MSVC headers and `/O2`, `/w`, `/EHs-c-`, `/GR-`, `/GS-`, `-mcx16`; output COFF `.lib` | clang++/GCC with `-O2 -w -fno-exceptions -fno-rtti -ffp-contract=off -mcx16`; output ELF `.a` | **Native compile and link verified.** `NxRecomp.cmake` selects a POSIX Python and syntax-correct optimisation default; `fefw_link_check` no longer passes MSVC-only flags on non-MSVC hosts. Six ELF archives built (main 153.9 MB, sdk 53.5 MB); `fefw_link_check` reports all six descriptors `ok` at ABI 3. | `recomp/cmake/NxRecomp.cmake`, `recomp/games/fefw/`, `recomp/tests/native_guest_abi.cpp` |
-| 4 | Runtime base | `nxrt` + `nxrt_gfx` + `nxrt_game_fefw*` compiled with clang-cl; Windows-only diagnostics and XAudio2 included | `nxrt` and `nxrt_game_fefw*` with the POSIX platform layer; Windows-only sources excluded; `nxrt_linux_link_check` executable | **Verified.** Configure with clang 21.1.8, 118 build steps, 6.3 MB `libnxrt.a`, link/start `nxrt_linux_link_check` (ABI 3), and pass 59/59 CTest groups. | `runtime/CMakeLists.txt`, `runtime/src/platform/posix/`, `runtime/scripts/build_linux.sh` |
+| 4 | Runtime base | `nxrt` + `nxrt_gfx` + `nxrt_game_fefw*` compiled with clang-cl; Windows-only diagnostics and XAudio2 included | `nxrt` and `nxrt_game_fefw*` with the POSIX platform layer; Windows-only sources excluded; SDL3 audio sink; `nxrt_linux_link_check` executable | **Verified.** Configure with clang 21.1.8, 6.3 MB `libnxrt.a`, link/start `nxrt_linux_link_check` (ABI 3), and pass 61/61 CTest groups (including the SDL fallback group). | `runtime/CMakeLists.txt`, `runtime/src/platform/posix/`, `runtime/src/services/audio_sdl.cpp`, `runtime/scripts/build_linux.sh` |
 | 5 | Graphics shell | `nxrt_gfx`: SDL3 window/input, Vulkan 1.3, NVN front end, ImGui overlay; DLSS/FFX/XeSS optional; Win32 display helper | SDL3 + Vulkan on Linux; vendor SDK paths off; SDL X11/Wayland surface; POSIX diagnostics | **Built.** `NXRT_BUILD_GFX=ON` compiles the shell and Vulkan renderer into `fefw`; `fefw --list-gpus` enumerates lavapipe. A presented window/frame on a real GPU is not verified. | `runtime/cmake/gfx.cmake`, `runtime/cmake/gfx_deps.cmake`, `runtime/src/gfx/` |
-| 6 | Native audio | XAudio2 sink and WASAPI device enumeration | SDL3 audio (PipeWire/PulseAudio/ALSA selected by SDL) behind `AudioSink`; device enumeration through SDL | **Not implemented.** `audio_xaudio2.cpp` and `audio_devices.cpp` are Windows-only; the null/paced/WAV sinks are portable, but a real Linux device sink does not exist. | `runtime/include/nxrt/audio_sink.h`, `runtime/src/services/audio_sink.cpp`, `audio_out.cpp` |
+| 6 | Native audio | XAudio2 sink and WASAPI device enumeration | SDL3 audio (PipeWire/PulseAudio/ALSA selected by SDL) behind `AudioSink`; device enumeration through SDL | **Implemented and fallback-tested.** `audio_sdl.cpp`, `audio_devices_sdl.cpp` and `make_native_sink` build on Linux; 4 audio tests pass and the 3 device tests skip under `SDL_AUDIODRIVER=dummy`. Real playback, hotplug and 5.1 output are not verified on this host. | `runtime/include/nxrt/audio_sink.h`, `runtime/src/services/audio_sink.cpp`, `audio_sdl.cpp`, `audio_devices_sdl.cpp`, `audio_out.cpp` |
 | 7 | Game executable | `game-build/fefw`: imports six `fefw_*.lib`, compiles `fefw_main.cpp`, compiles `res/fefw.rc`, links with `lld-link` and Win32 link options; copies fonts/DLLs | Portable entry point using POSIX paths/threads; six ELF `.a` libraries; no `.rc`; Linux link options; same `nxrt`/game module | **Produced and started.** `fefw` is a 186 MB ELF64 PIE with no unresolved libraries. Headless boot reaches ABI 3 and 57 SVC handlers, then stops at the missing RomFS. Not gameplay. | `game-build/fefw/CMakeLists.txt`, `game-build/fefw/src/fefw_main.cpp`, `game-build/fefw/src/fefw_cpu.h` |
-| 8 | Shader/assets | .NET shader harness, Ryujinx extraction, `.NET 10`; ASTC transcoder built with ISPC/CMake; ROMFS paths supplied at runtime | Shader translator publishes a Linux ELF; ASTC/BC7 sources build natively; paths come from `fefw.ini` | ASTC transcoder compiled into `fefw`; the existing SPIR-V cache is read at run time. A fresh full shader translation and ASTC upload were not exercised. | `tools/shaders/`, `tools/textures/`, `runtime/cmake/gfx.cmake` |
-| 9 | Launcher build/orchestration | Rust/egui launcher; `engine.rs` runs PowerShell, `vcvars64.bat`, CMake/Ninja/clang-cl, dotnet; `platform::build_supported()` true only on Windows | Native Rust launcher; POSIX toolchain checks; `build_game.sh`; no PowerShell, `.bat` or Wine in native mode | **Implemented and type-checked.** `cargo check` passes and 7 Linux launcher tests pass; the GUI build with a dump was not run. The Proton path is preserved for `fefw.exe`. | `apps/emblemweave/src/engine.rs`, `platform.rs`, `linux.rs`, `pages/` |
+| 8 | Shader/assets | .NET shader harness, Ryujinx extraction, `.NET 10`; ASTC transcoder built with ISPC/CMake; ROMFS paths supplied at runtime | The native build finds the bundled `linux-x64` translator, or publishes it with `dotnet publish` from the pinned sources, runs `extract_corpus.py` over the RomFS, writes `work/shaders/programs.bin`, and translates every missing block into `work/shaders/spirv`; `fefw.ini` names that cache. ASTC/BC7 sources build natively | **Implemented and tested with real and stand-in shaders.** The Linux ELF translated the existing 12,088-block corpus into 12,009 SPIR-V modules (79 unsupported compute blocks); a 400-module sample passed `spirv-val`. On the stand-in corpus all 222 modules passed, and the runtime loaded all 222 from the generated cache. Extraction from a live RomFS and the ASTC upload were not available on this host. | `tools/shaders/`, `apps/emblemweave/src/linux.rs`, `runtime/cmake/gfx.cmake` |
+| 9 | Launcher build/orchestration | Rust/egui launcher; `engine.rs` runs PowerShell, `vcvars64.bat`, CMake/Ninja/clang-cl, dotnet; `platform::build_supported()` true only on Windows | Native Rust launcher; POSIX toolchain checks; `build_game.sh`; no PowerShell, `.bat` or Wine in native mode | **Implemented and type-checked.** `cargo check` passes and 8 Linux launcher tests pass; the GUI build with a dump was not run. The Proton path is preserved for `fefw.exe`. | `apps/emblemweave/src/engine.rs`, `platform.rs`, `linux.rs`, `pages/` |
 | 10 | Packaging/CI | Windows zip, PowerShell release scripts, Windows engine CI with stub `.lib` link check | `tar.gz` launcher package; native runtime CI; native recompiler/ABI CI; native game link/start CI | Linux CI builds launcher/platform/runtime, the guest ABI smoke test, and a native `fefw` with stub module tables and `--list-gpus`; the stub is not a playable game. | `.github/workflows/linux.yml`, `tools/package_linux.py`, `recomp/tests/native_guest_abi.cpp` |
 
 ## 3. Windows-only build assumptions found
@@ -116,8 +118,10 @@ still missing.
   `windows.h` in roughly two dozen files, XInput/haptic paths, Win32 display
   mode/HDR helpers, DLSS/FFX/XeSS DLL loading, `GetModuleHandleW("ntdll.dll")`,
   and Win32 Vulkan surface creation for DLSS-G.
-* The audio service still selects the null/paced sink on Linux; there is no SDL3
-  device sink, and no native device enumeration.
+* The audio service selects the SDL3 sink on Linux through `make_native_sink`;
+  `audio_sdl.cpp` and `audio_devices_sdl.cpp` build with SDL audio only (no
+  video/joystick), and reject SDL's `dummy`/`disk` drivers so a headless host
+  falls back to the null sink instead of pretending to play.
 * The launched game's `fefw_main.cpp` is Win32-only and is not replaceable by a
   compiler flag.
 
@@ -134,11 +138,16 @@ still missing.
 | Compression | pinned zstd fetched by CMake | 1.5.7 |
 | Platform | Linux x86-64, WSL2 kernel 6.6 | build/test only; not a runtime GPU test |
 | Python | 3.14.4 system | lifter CLI starts; venv/pip and game packages absent |
+| .NET SDK | 10.x (`dotnet publish`) | Windows-hosted cross-publish produced the self-contained `linux-x64` translator; a native SDK 10 install runs the same command |
+| `patch` | any POSIX `patch` | applies the translator patches when `dotnet` builds on Linux |
+| `zstandard`, `lz4` | Python packages from `recomp/requirements.txt` | corpus extraction from RomFS archives |
 
 The native launcher needs Rust stable and the desktop link packages listed in
-[LINUX_BUILD.md](LINUX_BUILD.md). The graphics/audio path will additionally need
-SDL3, Vulkan headers/loader and a Vulkan 1.3 driver; SDL3 is fetched by CMake
-when the shell is enabled.
+[LINUX_BUILD.md](LINUX_BUILD.md). The graphics/audio path needs SDL3, Vulkan
+headers/loader and a Vulkan 1.3 driver; SDL3 is fetched by CMake for both the
+shell and the audio sink. Install `libasound2-dev` (and optionally
+`libpulse-dev`/`libpipewire-0.3-dev`) before configuring so SDL builds a real
+Linux audio driver instead of dummy/disk only.
 
 ## 5. Minimum viable end-to-end path
 
@@ -161,11 +170,18 @@ dependency order. Each step must be proven before the next is enabled.
    dump produced the 186 MB executable.
 4. **Graphics shell.** Built with `nxrt_gfx`; the remaining work is a real
    window/frame on RADV and the Linux display/HDR/DLSS/FFX/XeSS gating.
-5. **Native audio.** Implement an SDL3 `AudioSink` and SDL device enumeration
-   behind the existing interface. Keep the null/paced/WAV sinks for tests.
-6. **Launcher.** Native dependency checks and a build job are implemented. A
+5. **Native audio.** Implemented: an SDL3 `AudioSink` and SDL device
+   enumeration behind the existing interface, with the null/paced/WAV sinks kept
+   for tests. Build and no-server fallback are verified; play on a real
+   PipeWire/PulseAudio/ALSA server remains to be tested.
+6. **Shader cache.** Implemented: the launcher publishes or finds the Linux
+   translator, extracts the corpus from the user's RomFS, writes the runtime's
+   `programs.bin`, translates every missing block and refuses an incomplete
+   cache. The stand-in corpus and the runtime cache tests pass; a real dump is
+   still needed to confirm the game's full block count.
+7. **Launcher.** Native dependency checks and a build job are implemented. A
    desktop run with a dump is still needed; the Proton path remains separate.
-7. **Packaging and Deck.** Produce a native archive/tarball, validate on RADV and
+8. **Packaging and Deck.** Produce a native archive/tarball, validate on RADV and
    PipeWire, and only then test Game Mode/Steam Input on Deck hardware.
 
 ## 6. Current reproducible commands
@@ -182,6 +198,22 @@ engine/fefw-recomp/recomp/scripts/build_game.sh fefw
 
 # Libraries and link check only
 engine/fefw-recomp/recomp/scripts/build_game.sh fefw --no-game
+
+# Stage and publish the translator once (needs .NET SDK 10; releases ship it)
+engine/fefw-recomp/tools/shaders/scripts/setup_ryujinx.sh
+cd engine/fefw-recomp
+DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet publish tools/shaders/harness/SpirvHarness.csproj \
+  -c Release -r linux-x64 --self-contained true \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+  -p:EnableCompressionInSingleFile=true -p:DebugType=None \
+  -o tools/shaders/prebuilt/linux-x64
+
+# Build the cache directly from a dump (the launcher does these three steps)
+tools/.venv/bin/python -I tools/shaders/ampere/extract_corpus.py \
+  --romfs /path/to/romfs --main game/dump/exefs/main --exefs game/dump/exefs \
+  --out work/shaders/corpus --jobs 4 --programs-bin work/shaders/programs.bin
+tools/shaders/prebuilt/linux-x64/spirv_harness --batch work/shaders/corpus \
+  --out work/shaders/spirv --jobs 4 --no-val
 ```
 
 Expected result today:
@@ -209,8 +241,12 @@ with a dump.
   returned true and shutdown returned cleanly.
 * Tests: 59/59 CTest entries passed, including the portable platform self-test,
   runtime E2E, EH, loader, IPC, services and game-core `fefw_sort`.
-* Not tested: GCC, MSVC/Windows regression, SDL3/Vulkan, PipeWire/PulseAudio,
-  a real game dump, a lifted module, a game process, Steam Deck hardware.
+* Not tested: GCC, MSVC/Windows regression, a real game dump, a full ASTC
+  upload, Steam Deck hardware. The native shader path was checked with the
+  existing 12,088-block corpus (12,009 modules, 400 sampled and validated) and
+  the stand-in Maxwell corpus (222/222 modules validated and loaded by the
+  runtime); the stand-in reflection names come from deko3d, so the NVN
+  binding-name comparison in `gfx_nvn_shaders` is not a valid check for it.
 * Windows-only diagnostics and media remain excluded by design; they are listed
   in `runtime/CMakeLists.txt` and `docs/LINUX.md`. They are not silently stubbed
   as working features.

@@ -15,7 +15,7 @@ then it is tested on a stand-in corpus of real Maxwell binaries.
 |---|---|
 | `harness/` | C# console `spirv_harness` (single stage or `--batch`), `StaticGpuAccessor.cs` (answers the translator's GPU queries), `translator/` (csproj that builds Ryujinx's translator from staged sources plus the `.patch` files) |
 | `smo/` | `mx_translate.c/.h`, `mx_ops.h` (unmodified), `mx_batch.c` (parallel batch driver), `build.ps1` |
-| `scripts/` | `setup_ryujinx.ps1` (stage Ryujinx sources), `apply_patch.py`, `dksh_to_corpus.py`, `corpus_to_mxs.py`, `build_corpus.py` |
+| `scripts/` | `setup_ryujinx.ps1` / `setup_ryujinx.sh` (stage Ryujinx sources), `apply_patch.py`, `dksh_to_corpus.py`, `corpus_to_mxs.py`, `build_corpus.py` |
 | `oracle/` | `run_oracle.py` and `expected_sascha.json` |
 | `corpus/sascha_dksh/` | 289 stand-in Maxwell binaries (`.dksh`) plus the build report |
 | `licenses/` | licence texts of the borrowed code |
@@ -29,8 +29,21 @@ dotnet build tools\shaders\harness\SpirvHarness.csproj -c Release   # first rest
 pwsh -File tools\shaders\smo\build.ps1                              # clang-cl + vcvars64, builds build\smo\mx_batch.exe
 ```
 
+On Linux, the POSIX staging script and the release publish command are:
+
+```bash
+cd engine/fefw-recomp
+sh tools/shaders/scripts/setup_ryujinx.sh
+dotnet publish tools/shaders/harness/SpirvHarness.csproj -c Release -r linux-x64 \
+  --self-contained true -p:PublishSingleFile=true \
+  -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true \
+  -p:DebugType=None -o tools/shaders/prebuilt/linux-x64
+```
+
 Needs .NET SDK 10, the Vulkan SDK (`spirv-val`, `glslang`; the oracle defaults to `C:\VulkanSDK\1.4.363.0\Bin`) and the
-project venv (`tools\.venv`) for the scripts.
+project venv (`tools\.venv`) for the scripts. Linux also needs `patch` for the translator's source patches. The native
+Linux launcher does the publish itself when the source tree has no `prebuilt/linux-x64/spirv_harness`; see
+[`docs/LINUX_BUILD.md`](../../../docs/LINUX_BUILD.md).
 
 ## Use
 
@@ -70,8 +83,10 @@ tarball in WSL) to `.dksh` modules. 289 of 300 shaders compile (138 vertex, 138 
 222 distinct code blocks are what the oracle counts. Caveat: deko3d's driver constant buffer layout differs from NVN's
 (`uam` README: "Internal deko3d constbuf layout"), so texture handles sit at different words than in an NVN shader. That
 is why smo's translator, which hard-codes NVN's `c[2]` handle table, fails 72 of 222 blocks on this corpus
-("texture handle"); Ryujinx resolves them. The corpus shows that the plumbing and instruction coverage work; the pass-rate
-comparison that decides the translator must be redone on the real game shaders.
+("texture handle"); Ryujinx resolves them. The runtime's NVN binding-name check also reports `no NVN meaning` for
+names such as `fp_c2`/`vp_c2`; that is the same deko3d naming difference, not a cache-loader failure. The corpus
+shows that the plumbing and instruction coverage work; the pass-rate comparison that decides the translator must be
+redone on the real game shaders.
 
 ## Oracle
 

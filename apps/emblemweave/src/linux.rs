@@ -87,6 +87,345 @@ fn run_logged(ctx: &crate::jobs::Ctx, label: &str, cmd: &mut Command) -> Result<
     }
 }
 
+/// The native build writes the same two shader directories the Windows build
+/// uses: the extracted corpus and the SPIR-V cache the run configuration names.
+fn shader_paths(root: &Path) -> (PathBuf, PathBuf) {
+    let base = root.join("work").join("shaders");
+    (base.join("corpus"), base.join("spirv"))
+}
+
+/// The translator the native build runs. A release ships the self-contained
+/// Linux ELF; a source build publishes it on first use, so a native build never
+/// depends on a cache translated by another platform.
+struct ShaderHarness {
+    program: PathBuf,
+    /// A framework-dependent `spirv_harness.dll` runs through `dotnet`; the
+    /// published Linux ELF runs directly.
+    through_dotnet: bool,
+    built_here: bool,
+}
+
+/// Whether the Ryujinx sources the harness project references are staged. They
+/// live under git-ignored `third_party/`, so a fresh checkout has the project
+/// files but not the sources they point at.
+fn translator_sources_staged(root: &Path) -> bool {
+    let base = root
+        .join("tools")
+        .join("shaders")
+        .join("third_party")
+        .join("ryubing");
+    [
+        "Directory.Build.props",
+        "Directory.Packages.props",
+        "global.json",
+        "nuget.config",
+        "src/Ryujinx.Common/Ryujinx.Common.csproj",
+        "src/Spv.Generator/Spv.Generator.csproj",
+        "src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj",
+    ]
+    .iter()
+    .all(|p| base.join(p).is_file())
+}
+
+/// Mark the native translator executable. Archives keep the bit, but a copy
+/// made through a Windows filesystem (a zip, or this repository's Windows
+/// checkout) does not, and the kernel refuses to start it without the bit.
+fn make_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?
+            .permissions();
+        if perms.mode() & 0o111 == 0 {
+            perms.set_mode(perms.mode() | 0o111);
+            std::fs::set_permissions(path, perms)
+                .map_err(|e| format!("marking {} executable: {e}", path.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn shader_harness(ctx: &crate::jobs::Ctx, root: &Path) -> Result<ShaderHarness, String> {
+    if let Some(exe) = crate::engine::bundled_harness_in(root) {
+        make_executable(&exe)?;
+        return Ok(ShaderHarness {
+            program: exe,
+            through_dotnet: false,
+            built_here: false,
+        });
+    }
+    let dll = root
+        .join("tools")
+        .join("shaders")
+        .join("build")
+        .join("bin")
+        .join("Release")
+        .join("net10.0")
+        .join("spirv_harness.dll");
+    if dll.is_file() {
+        if find_on_path("dotnet").is_none() {
+            return Err(
+                "the shader translator was built here, but `dotnet` is not on PATH to run it. \
+                 Install the .NET 10 SDK, or unpack the release's shader-translator-linux-x64 \
+                 archive into tools/shaders/prebuilt/linux-x64/."
+                    .into(),
+            );
+        }
+        return Ok(ShaderHarness {
+            program: dll,
+            through_dotnet: true,
+            built_here: false,
+        });
+    }
+
+    build_linux_harness(ctx, root)?;
+    let exe = root
+        .join("tools")
+        .join("shaders")
+        .join("prebuilt")
+        .join("linux-x64")
+        .join("spirv_harness");
+    if !exe.is_file() {
+        return Err(format!(
+            "the shader translator build finished without producing {}",
+            exe.display()
+        ));
+    }
+    make_executable(&exe)?;
+    Ok(ShaderHarness {
+        program: exe,
+        through_dotnet: false,
+        built_here: true,
+    })
+}
+
+/// Publish the same self-contained Linux translator the release workflow
+/// builds. `dotnet publish` can use the staged Ryujinx sources; when they are
+/// absent the pinned checkout is cloned and the POSIX setup script copies it
+/// into `third_party/` exactly as the PowerShell script does on Windows.
+fn build_linux_harness(ctx: &crate::jobs::Ctx, root: &Path) -> Result<(), String> {
+    let shaders = root.join("tools").join("shaders");
+    if !translator_sources_staged(root) {
+        crate::engine::ensure_translator_refs(ctx, root)?;
+        let setup = shaders.join("scripts").join("setup_ryujinx.sh");
+        if !setup.is_file() {
+            return Err(format!(
+                "the shader translator needs its Ryujinx sources, but the staging script is missing: {}",
+                setup.display()
+            ));
+        }
+        let refs = root.join("work").join("refs").join("ryubing");
+        let mut stage = Command::new("bash");
+        stage
+            .current_dir(root)
+            .arg(&setup)
+            .arg(&refs);
+        run_logged(ctx, "stage shader translator sources", &mut stage)?;
+    }
+
+    let dotnet = find_on_path("dotnet").ok_or_else(|| {
+        "the shader translator is not in tools/shaders/prebuilt/linux-x64, and building it needs \
+         the .NET 10 SDK (`dotnet`) on PATH. Install it, or unpack the release's \
+         shader-translator-linux-x64 archive into tools/shaders/prebuilt/linux-x64/."
+            .to_string()
+    })?;
+    let project = shaders.join("harness").join("SpirvHarness.csproj");
+    if !project.is_file() {
+        return Err(format!("the shader translator project is missing: {}", project.display()));
+    }
+    let out = shaders.join("prebuilt").join("linux-x64");
+    std::fs::create_dir_all(&out).map_err(|e| format!("creating {}: {e}", out.display()))?;
+    ctx.log(format!(
+        "no shader translator is bundled; publishing the Linux translator into {}",
+        out.display()
+    ));
+    let mut cmd = Command::new(dotnet);
+    cmd.current_dir(root)
+        .arg("publish")
+        .arg(&project)
+        .arg("-c")
+        .arg("Release")
+        .arg("-r")
+        .arg("linux-x64")
+        .arg("--self-contained")
+        .arg("true")
+        .arg("-p:PublishSingleFile=true")
+        .arg("-p:IncludeNativeLibrariesForSelfExtract=true")
+        .arg("-p:EnableCompressionInSingleFile=true")
+        .arg("-p:DebugType=None")
+        .arg("-o")
+        .arg(&out);
+    if let Err(e) = run_logged(ctx, "publish shader translator", &mut cmd) {
+        // A killed publish can leave a truncated single-file binary behind;
+        // remove it so the next build does not mistake it for a usable one.
+        let _ = std::fs::remove_file(out.join("spirv_harness"));
+        return Err(format!(
+            "building the Linux shader translator failed: {e}. It needs the .NET 10 SDK; check `dotnet --list-sdks`."
+        ));
+    }
+    let exe = out.join("spirv_harness");
+    if !exe.is_file() {
+        return Err(format!(
+            "`dotnet publish` finished without producing {}",
+            exe.display()
+        ));
+    }
+    make_executable(&exe)?;
+    ctx.log(format!("published the shader translator: {}", exe.display()));
+    Ok(())
+}
+
+/// Extract the shader corpus once per RomFS. The extractor also writes the
+/// runtime's `programs.bin` beside the cache, so the engine's shader preparation
+/// has a program list even on a machine that never ran the Windows launcher.
+fn ensure_shader_corpus(
+    ctx: &crate::jobs::Ctx,
+    root: &Path,
+    exefs: &Path,
+    romfs: &Path,
+) -> Result<PathBuf, String> {
+    let (corpus, _) = shader_paths(root);
+    let unique = corpus.join("unique.tsv");
+    let stamp = corpus.join(".romfs");
+    let programs = root.join("work").join("shaders").join("programs.bin");
+    let romfs_id = std::fs::canonicalize(romfs)
+        .unwrap_or_else(|_| romfs.to_path_buf())
+        .display()
+        .to_string();
+    let current = unique.is_file()
+        && programs.is_file()
+        && std::fs::read_to_string(&stamp)
+            .map(|t| t.trim() == romfs_id)
+            .unwrap_or(false);
+    if current {
+        return Ok(corpus);
+    }
+
+    let python = python_for(root)?;
+    let extractor = root
+        .join("tools")
+        .join("shaders")
+        .join("ampere")
+        .join("extract_corpus.py");
+    if !extractor.is_file() {
+        return Err(format!("the shader corpus extractor is missing: {}", extractor.display()));
+    }
+    let main = exefs.join("main");
+    ctx.log(format!(
+        "extracting the shader corpus from {} with {}",
+        romfs.display(),
+        python.display()
+    ));
+    let mut cmd = Command::new(python);
+    cmd.current_dir(root)
+        .arg("-I")
+        .arg(&extractor)
+        .arg("--romfs")
+        .arg(romfs)
+        .arg("--main")
+        .arg(&main)
+        .arg("--exefs")
+        .arg(exefs)
+        .arg("--out")
+        .arg(&corpus)
+        .arg("--jobs")
+        .arg("4")
+        .arg("--programs-bin")
+        .arg(&programs);
+    run_logged(ctx, "extract shader corpus", &mut cmd)?;
+    if !unique.is_file() {
+        return Err(format!(
+            "the shader extractor finished without writing {}",
+            unique.display()
+        ));
+    }
+    if !programs.is_file() {
+        return Err(format!(
+            "the shader extractor finished without writing the runtime program list {}",
+            programs.display()
+        ));
+    }
+    std::fs::write(&stamp, &romfs_id).map_err(|e| format!("writing {}: {e}", stamp.display()))?;
+    Ok(corpus)
+}
+
+/// Translate every missing block and check the cache the way the Windows build
+/// does: a `.spv` file alone is not enough, because a run that stopped before
+/// writing `results.tsv` leaves a cache the game cannot use.
+fn translate_shaders(
+    ctx: &crate::jobs::Ctx,
+    root: &Path,
+    exefs: &Path,
+    romfs: &Path,
+    harness: &ShaderHarness,
+) -> Result<crate::engine::ShaderReport, String> {
+    let corpus = ensure_shader_corpus(ctx, root, exefs, romfs)?;
+    let (_, spirv) = shader_paths(root);
+    std::fs::create_dir_all(&spirv).map_err(|e| format!("creating {}: {e}", spirv.display()))?;
+    let mut report = crate::engine::shader_report(&corpus, &spirv)?;
+    if report.expected == 0 {
+        return Err(format!(
+            "{} lists no shader blocks, so the dump could not be read for shaders. The game cannot draw without them.",
+            corpus.join("unique.tsv").display()
+        ));
+    }
+    ctx.fraction(report.translated as f32 / report.expected as f32);
+    let mut last = usize::MAX;
+    for attempt in 1..=3 {
+        if report.missing.is_empty() {
+            break;
+        }
+        ctx.log(format!(
+            "translating {} of {} shader blocks (attempt {attempt}/3)",
+            report.missing.len(),
+            report.expected
+        ));
+        let program = if harness.through_dotnet {
+            "dotnet".to_string()
+        } else {
+            harness.program.to_string_lossy().into_owned()
+        };
+        let mut cmd = Command::new(program);
+        if harness.through_dotnet {
+            cmd.arg(&harness.program);
+        }
+        cmd.current_dir(root)
+            .arg("--batch")
+            .arg(&corpus)
+            .arg("--out")
+            .arg(&spirv)
+            .arg("--jobs")
+            .arg("4")
+            .arg("--no-val");
+        if let Err(e) = run_logged(ctx, "translate shaders", &mut cmd) {
+            ctx.log(format!("translator attempt {attempt} ended early: {e}"));
+        }
+        if ctx.cancelled() {
+            return Err("Build cancelled.".into());
+        }
+        report = crate::engine::shader_report(&corpus, &spirv)?;
+        ctx.fraction(report.translated as f32 / report.expected as f32);
+        if report.missing.is_empty() || report.missing.len() >= last {
+            break;
+        }
+        last = report.missing.len();
+    }
+    if !report.missing.is_empty() {
+        let first: Vec<&str> = report.missing.iter().take(5).map(String::as_str).collect();
+        return Err(format!(
+            "{} of {} shaders still have no SPIR-V (first: {}). Without them the game links no program and presents black frames. The translator's report is {}.",
+            report.missing.len(),
+            report.expected,
+            first.join(", "),
+            spirv.join("results.tsv").display()
+        ));
+    }
+    Ok(report)
+}
+
 /// Compile the lifted modules and the native executable, then write the paths
 /// the executable reads. This is the launcher equivalent of
 /// `recomp/scripts/build_game.sh`; the script is reused rather than copied so a
@@ -163,9 +502,24 @@ pub fn build_native(
     ctx.end(4, StageStatus::Done, format!("{}", exe.display()));
 
     ctx.start(5);
-    ctx.end(5, StageStatus::Done, "uses the shared SPIR-V cache; no Windows shader tool runs");
+    let harness = shader_harness(ctx, root)?;
+    let detail = if harness.built_here {
+        format!("published {}", harness.program.display())
+    } else if harness.through_dotnet {
+        format!("using the translator built here: {}", harness.program.display())
+    } else {
+        format!("using {}", harness.program.display())
+    };
+    ctx.end(5, StageStatus::Done, detail);
+
     ctx.start(6);
-    ctx.end(6, StageStatus::Skipped, "shader cache is read at run time");
+    let report = translate_shaders(ctx, root, &prepared_exefs, &romfs, &harness)?;
+    let detail = format!(
+        "{} shaders translated{}",
+        report.expected,
+        report.failed_summary()
+    );
+    ctx.end(6, StageStatus::Done, detail);
 
     ctx.start(7);
     let run_dir = data.join("play");
@@ -1126,6 +1480,17 @@ mod tests {
     #[test]
     fn known_crc() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn the_translator_is_made_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("spirv_harness");
+        std::fs::write(&exe, b"#! /bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+        make_executable(&exe).unwrap();
+        assert_ne!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o111, 0);
     }
 
     #[test]

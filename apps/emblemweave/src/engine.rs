@@ -3213,19 +3213,19 @@ fn driver_flags_rejected(reason: &str) -> bool {
 /// line per block in `results.tsv`, at the end of the run. A folder that holds a
 /// few hundred files and no report is a run that was interrupted, not a finished
 /// cache, and a game started on it draws nothing.
-struct ShaderReport {
-    expected: usize,
-    translated: usize,
+pub(crate) struct ShaderReport {
+    pub(crate) expected: usize,
+    pub(crate) translated: usize,
     /// Attempted, and the translator says it cannot handle the block (compute
     /// shaders with instructions it does not cover). These never get a .spv and
     /// are not a reason to translate again.
-    failed: usize,
+    pub(crate) failed: usize,
     /// No .spv and no line in results.tsv: the work that is still to do.
-    missing: Vec<String>,
+    pub(crate) missing: Vec<String>,
 }
 
 impl ShaderReport {
-    fn failed_summary(&self) -> String {
+    pub(crate) fn failed_summary(&self) -> String {
         if self.failed == 0 {
             String::new()
         } else {
@@ -3403,7 +3403,7 @@ fn shader_romfs_nx(root: &Path, romfs: &Path) -> Result<(PathBuf, Option<(usize,
     Ok((out, Some((copied, bytes))))
 }
 
-fn shader_report(corpus: &Path, spirv: &Path) -> Result<ShaderReport, String> {
+pub(crate) fn shader_report(corpus: &Path, spirv: &Path) -> Result<ShaderReport, String> {
     let unique = corpus.join("unique.tsv");
     let text = std::fs::read_to_string(&unique)
         .map_err(|e| format!("reading {}: {e}", unique.display()))?;
@@ -3512,7 +3512,7 @@ fn textures_fetched(root: &Path) -> bool {
 /// checked out and the tree is complete: a clone that a cancel or a dropped
 /// connection interrupted otherwise leaves `.git` behind, which is exactly what
 /// the old "is it there" test accepted before failing much later in `dotnet`.
-fn ensure_translator_refs(ctx: &Ctx, root: &Path) -> Result<(), String> {
+pub(crate) fn ensure_translator_refs(ctx: &Ctx, root: &Path) -> Result<(), String> {
     let refs = root.join("work").join("refs").join("ryubing");
     let project = Path::new("src")
         .join("Ryujinx.Graphics.Shader")
@@ -3525,11 +3525,12 @@ fn ensure_translator_refs(ctx: &Ctx, root: &Path) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&refs);
     }
     let tmp = root.join("work").join("refs").join("ryubing.partial");
+    let tmp_arg = tmp.display().to_string();
     let mut last = String::new();
     for attempt in 1..=2 {
         let _ = std::fs::remove_dir_all(&tmp);
-        let result = run(ctx, root, "git", &["clone", "--quiet", "--filter=blob:none", "--no-checkout", SHADER_TRANSLATOR_URL, "work\\refs\\ryubing.partial"])
-            .and_then(|()| run(ctx, root, "git", &["-C", "work\\refs\\ryubing.partial", "checkout", "--quiet", SHADER_TRANSLATOR_REV]))
+        let result = run(ctx, root, "git", &["clone", "--quiet", "--filter=blob:none", "--no-checkout", SHADER_TRANSLATOR_URL, &tmp_arg])
+            .and_then(|()| run(ctx, root, "git", &["-C", &tmp_arg, "checkout", "--quiet", SHADER_TRANSLATOR_REV]))
             .and_then(|()| {
                 if tmp.join(&project).is_file() {
                     Ok(())
@@ -3553,7 +3554,7 @@ fn ensure_translator_refs(ctx: &Ctx, root: &Path) -> Result<(), String> {
         }
     }
     Err(format!(
-        "cloning the shader translator's sources failed twice: {last}. That is usually the network or a proxy; work\\refs is \
+        "cloning the shader translator's sources failed twice: {last}. That is usually the network or a proxy; work/refs is \
          clean now, so pressing Build the game again starts the clone over"
     ))
 }
@@ -5316,7 +5317,7 @@ pub fn harness_platform() -> (&'static str, &'static str) {
     }
 }
 
-fn bundled_harness_in(root: &Path) -> Option<PathBuf> {
+pub(crate) fn bundled_harness_in(root: &Path) -> Option<PathBuf> {
     let (dir, file) = harness_platform();
     let p = root
         .join("tools")
@@ -9825,6 +9826,40 @@ I fefw: gameplay at 60 fps ([fefw] fps60 = 1, fps120 = 0), game clock log every 
         std::fs::write(slot.join(file_name), b"x").unwrap();
         assert_eq!(super::bundled_harness_in(&dir), Some(slot.join(file_name)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_shader_report_counts_work_not_just_files() {
+        let d = tempfile::tempdir().unwrap();
+        let corpus = d.path().join("corpus");
+        let spirv = d.path().join("spirv");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::create_dir_all(&spirv).unwrap();
+        std::fs::write(
+            corpus.join("unique.tsv"),
+            "code_sha1_16\tstage\n1111111111111111\tvertex\n2222222222222222\tfragment\n3333333333333333\tvertex\n",
+        )
+        .unwrap();
+        std::fs::write(
+            spirv.join("results.tsv"),
+            "hash\tgroup\tstage\tstages_using\tstatus\n1111111111111111\tg\tvertex\t1\tok\n2222222222222222\tg\tfragment\t1\tfailed\n3333333333333333\tg\tvertex\t1\tok\n",
+        )
+        .unwrap();
+        std::fs::write(spirv.join("1111111111111111.spv"), b"x").unwrap();
+
+        let r = super::shader_report(&corpus, &spirv).unwrap();
+        assert_eq!((r.expected, r.translated, r.failed), (3, 1, 1));
+        assert_eq!(r.missing, vec!["3333333333333333".to_string()]);
+
+        std::fs::write(spirv.join("3333333333333333.spv"), b"x").unwrap();
+        let r = super::shader_report(&corpus, &spirv).unwrap();
+        assert!(r.missing.is_empty());
+        assert_eq!(r.translated, 2);
+
+        // An "ok" line whose file was deleted is missing work, not a translation.
+        std::fs::remove_file(spirv.join("1111111111111111.spv")).unwrap();
+        let r = super::shader_report(&corpus, &spirv).unwrap();
+        assert_eq!(r.missing, vec!["1111111111111111".to_string()]);
     }
 
     #[test]

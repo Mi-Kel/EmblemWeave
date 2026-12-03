@@ -151,10 +151,16 @@ if(NOT WIN32)
     endforeach()
     list(LENGTH _nxrt_windows_only_sources _nxrt_excluded)
     message(STATUS "nxrt: ${_nxrt_excluded} Windows-only source files are not part of this build (docs/LINUX.md)")
+else()
+    # The SDL3 sink and its device enumeration are the POSIX audio backend. Windows keeps XAudio2 and WASAPI.
+    list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/services/audio(_devices)?_sdl[.]cpp$")
 endif()
 file(GLOB NXRT_PLATFORM_SOURCES CONFIGURE_DEPENDS "${NXRT_PLATFORM_DIR}/*.cpp")
 list(APPEND NXRT_SOURCES ${NXRT_PLATFORM_SOURCES})
 include(cmake/zstd_deps.cmake)   # zstd for the shader pack and the .nx RomFS reader
+if(NOT WIN32)
+    include(cmake/sdl_deps.cmake)   # SDL3 audio sink (PipeWire/PulseAudio/ALSA through SDL)
+endif()
 
 # Precompiled header for nxrt core
 if(NXRT_PCH)
@@ -206,10 +212,11 @@ if(WIN32)
     target_link_options(nxrt PUBLIC /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(nxrt PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(nxrt PUBLIC Threads::Threads ${CMAKE_DL_LIBS} SDL3::SDL3-static)
     # A native ELF that forces the full portable runtime through the linker and starts it. This is a link/start smoke
-    # test, not a game executable: it has no graphics shell, audio sink or lifted modules. It makes an unresolved symbol
-    # in the portable runtime a build failure instead of a surprise when the game target is finally linked.
+    # test, not a game executable: it has no graphics shell or lifted modules, but it does link the SDL3 audio sink. It
+    # makes an unresolved symbol in the portable runtime a build failure instead of a surprise when the game target is
+    # finally linked.
     add_executable(nxrt_linux_link_check tools/linux_link_check.cpp)
     target_link_libraries(nxrt_linux_link_check PRIVATE nxrt)
 endif()
@@ -274,9 +281,10 @@ if(NXRT_BUILD_TESTS)
             # Subjects the runtime builds only on Windows (diag/symbols, diag/memguard, media/movie_mf, testtools, the
             # CreateFileW write-watch probe), so there is nothing for them to test here until those are ported.
             test_symbols.cpp test_write_watch.cpp test_tt_live.cpp test_movie_mf.cpp test_runtime_lifecycle.cpp
-            # Tests of those same Windows-only subjects, which would have nothing to link against: the audio device list, the
-            # CPU sampler, the memory guard and the movie decoder's statistics.
-            test_audio_sink_opts.cpp test_cpu_info.cpp test_memguard.cpp test_diag_memory.cpp
+            # Tests of those same Windows-only subjects, which would have nothing to link against: the CPU sampler, the
+            # memory guard and the movie decoder's statistics. The sink option tests are portable (WAV, volume and SDL/WASAPI
+            # device enumeration), so they stay in the Linux suite.
+            test_cpu_info.cpp test_memguard.cpp test_diag_memory.cpp
             # testtools (scripts, HID replay, input files) and the XAudio2 sink are Windows-only builds.
             test_tt_hid.cpp test_tt_inputfile.cpp test_tt_script.cpp test_svc_xaudio2.cpp
         )
@@ -339,6 +347,10 @@ if(NXRT_BUILD_TESTS)
         add_test(NAME ${g} COMMAND nxrt_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
         set_tests_properties(${g} PROPERTIES TIMEOUT 120)
     endforeach()
+    if(TEST svc_audio_sdl)
+        # Force SDL's no-device driver: the test asserts that the sink refuses dummy playback and the service falls back to null.
+        set_tests_properties(svc_audio_sdl PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
+    endif()
     if(TEST write_watch)
         set_tests_properties(write_watch PROPERTIES TIMEOUT 300)   # 3000 region rebuilds under four faulting writers: 90-110 s on 4 cores
     endif()

@@ -94,7 +94,7 @@ probe, not by flipping those booleans.
 | Files, DLL loading | 31/144 | 1 (replace) | `dlopen` for the Vulkan loader; POSIX descriptors for saves and packs |
 | Vulkan device + swapchain | `gfx/vk_device.cpp`, `gfx/platform.cpp` | 3 + 4 | SDL3 window + system loader; Windows-only `VK_EXT_full_screen_exclusive` becomes optional |
 | Exception/unwind for lifted code | `src/eh`, `diag/crash.cpp` | 1 + 6 | MSVC SEH has no direct Linux equivalent; guest exceptions must use the runtime's own handler |
-| Audio (XAudio2) | 4/16 | 1 (replace) | XAudio2 is COM; use PipeWire/ALSA behind `audio_sink` |
+| Audio (XAudio2) | 4/16 | 1 (replace) | XAudio2 is COM; SDL3 (PipeWire/PulseAudio/ALSA) now sits behind `audio_sink` |
 | Media Foundation | 1/3 | 4 (replace with existing portable path) | `movie_ffmpeg.cpp` already exists |
 | Lifted game libraries | `recomp/scripts/build_game.cmd` | 6 (substantial redesign) | MSVC `.lib` objects must be rebuilt for ELF; ABI shims for `__declspec`, packing, `#pragma comment` |
 | Vendor upscalers | Streamline/FSR DLLs | 6 | Windows DLLs; the engine's own TAAU/DLSS-replacement path stays |

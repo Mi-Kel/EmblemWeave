@@ -27,6 +27,7 @@ has only been compiled.
 | `libavcodec-dev`, `libavformat-dev`, `libavutil-dev`, `libswresample-dev` | video/audio decode path (P4) | LGPL-2.1-or-later |
 | `rustup` + stable Rust | launcher | MIT / Apache-2.0 |
 | `dotnet-sdk-10.0` (optional) | shader translator from source; releases ship a prebuilt ELF | MIT |
+| `patch` | applies the translator's patches when it is published on Linux | GPL-3.0-or-later |
 
 `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libxcursor-dev`, `libxi-dev`, `libxrandr-dev`,
 `libegl1-mesa-dev`, `wayland-protocols` are needed to **link** the launcher on a desktop; they are not needed for
@@ -65,7 +66,8 @@ Expected: `1/1 Test #1: platform ... Passed`. The platform-only build prints
 `build_linux.sh` configures the full portable runtime with CMake/Ninja, builds
 `nxrt_linux_link_check`, runs it, then builds and runs the tests. The smoke ELF
 forces the runtime through the linker and starts `nxrt::init()`; it is **not a
-game** (no graphics shell, audio sink, dump or guest code).
+game** (no graphics shell, dump or guest code). It does link the SDL3 audio sink,
+so the runtime build now needs SDL3's Linux audio development headers.
 
 ```bash
 cd engine/fefw-recomp/runtime
@@ -78,12 +80,22 @@ clang 21.1.8, CMake 4.2.3 and Ninja 1.13.2:
 
 ```text
 nxrt_linux_link_check: runtime linked and initialised (recomp/include/nxrecomp/ctx.h, ABI version 3)
-100% tests passed, 0 tests failed out of 59
+100% tests passed, 0 tests failed out of 61
 ```
 
 That is a runtime milestone, not native game support. The dependency map and
-the remaining graphics/audio/game stages are in
+the remaining graphics/game stages are in
 [LINUX_BUILD_PIPELINE.md](LINUX_BUILD_PIPELINE.md).
+
+Audio uses SDL3, which selects PipeWire, PulseAudio or ALSA at run time; `libasound2-dev` is enough to build a working ALSA driver, and the audio-only SDL
+configuration does not need X11/Wayland headers. The sink is selected with
+`[audio] sink=auto` (or `sdl` explicitly), `[audio] device=default` and
+`[audio] channels=2` (or `6`); see the Audio rows of
+[runtime/docs/CONFIG.md](../engine/fefw-recomp/runtime/docs/CONFIG.md). On a
+host with no audio server the engine logs `audio: no audio output device: using
+the null sink (no sound)` and keeps running. Real playback still needs a desktop
+or Deck with a running server; the CI/WSL tests cover the build and this
+fallback, not sound output.
 
 ### 3.2 Native lifted modules and link check
 
@@ -124,7 +136,50 @@ no such venv it falls back to `python3` on `PATH`, which must already have
 `recomp/requirements.txt` installed. Without a dump the build cannot start; CI
 exercises the executable link and `--list-gpus` with empty fixture archives.
 
+After the executable links, the same job builds the shader cache. It uses
+`tools/shaders/prebuilt/linux-x64/spirv_harness` when the release or a previous
+build put it there; otherwise it stages the pinned Ryujinx sources with
+`tools/shaders/scripts/setup_ryujinx.sh` and publishes the self-contained ELF
+with `dotnet publish`. It then runs `tools/shaders/ampere/extract_corpus.py`
+against the RomFS and prepared ExeFS, writes `work/shaders/programs.bin`, and
+translates every missing block into `work/shaders/spirv`. The stage fails if a
+block has neither a `.spv` nor a translator result, because a partial cache
+presents black frames; `results.tsv` is the report. The cache is reused when its
+`.romfs` stamp still names the same RomFS, so a rebuild translates only what is
+missing.
+
 The Windows build and the Proton path are unchanged.
+
+### 3.3 Shader cache on its own
+
+The launcher performs these steps; for a direct build or diagnosis, run them by
+hand after staging the translator:
+
+```bash
+cd engine/fefw-recomp
+tools/shaders/scripts/setup_ryujinx.sh
+DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet publish tools/shaders/harness/SpirvHarness.csproj \
+  -c Release -r linux-x64 --self-contained true \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+  -p:EnableCompressionInSingleFile=true -p:DebugType=None \
+  -o tools/shaders/prebuilt/linux-x64
+
+tools/.venv/bin/python -I tools/shaders/ampere/extract_corpus.py \
+  --romfs /path/to/romfs --main game/dump/exefs/main --exefs game/dump/exefs \
+  --out work/shaders/corpus --jobs 4 --programs-bin work/shaders/programs.bin
+tools/shaders/prebuilt/linux-x64/spirv_harness --batch work/shaders/corpus \
+  --out work/shaders/spirv --jobs 4 --no-val
+```
+
+`work/shaders/programs.bin` is the runtime's program list for
+`--prepare-shaders`; `work/shaders/spirv/results.tsv` is the translator's
+per-block report. The launcher writes the cache path into the run configuration,
+and the runtime finds `programs.bin` beside that cache folder.
+The stand-in corpus check (`tools/shaders/corpus/sascha_dksh`) translated 289
+programs / 222 distinct blocks; all 222 modules passed `spirv-val`, and the
+runtime's `gfx_nvn_program` group loaded the generated cache 10/10. The same
+ELF also translated the existing 12,088-block corpus into 12,009 modules (79
+unsupported compute blocks); a 400-module sample passed validation.
 
 Run the diagnostic:
 
@@ -280,5 +335,5 @@ Notes:
 
 No Proton fork, no bundled Wine, no DXVK/VKD3D dependency, no second engine, no launch script that hides a failure.
 The native path builds from the user's dump; no game code, NSO, RomFS or shader corpus is committed or uploaded. The
-remaining runtime gaps (native audio sink, code-mod DLL loading, test tooling, typewriter probe, guest SEH) are listed
-in [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md).
+remaining runtime gaps (code-mod DLL loading, test tooling, typewriter probe, guest SEH, and real audio-server
+playback) are listed in [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md).

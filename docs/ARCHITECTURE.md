@@ -200,7 +200,7 @@ on the interface thread.
 | Area | Implementation in `engine/fefw-recomp/runtime` |
 | --- | --- |
 | Graphics | NVN front end and NVN-on-Vulkan backend: device and pools, block-linear textures, ASTC transcode, shader translation, persistent shader and pipeline caches, command replay and present |
-| Audio | `src/services/audren` audio renderer; `audout` plus XAudio2, paced and WAV sinks |
+| Audio | `src/services/audren` audio renderer; `audout` plus XAudio2 (Windows), SDL3 (Linux) and paced/WAV sinks |
 | Input | SDL3 platform events into the input queue; `nn::hid` service and the launcher/play input mapping |
 | Save data | `nn::fs` over a journalled volume: committed folder, copy-on-write work folder and roll-forward recovery under the user's save directory |
 | Timing | Monotonic host clock for the guest tick; frame limiter and present path with the game's frame interval |
@@ -234,7 +234,7 @@ The pipeline below is fefw-recomp's, and the launcher orchestrates it:
         │
         ▼
   fefw.exe: module mapping, console SDK start-up, kernel and service HLE,
-            NVN on Vulkan, XAudio2 audio, RomFS and save data ──► the game runs
+            NVN on Vulkan, XAudio2/SDL3 audio, RomFS and save data ──► the game runs
 ```
 
 | Piece | Responsibility |

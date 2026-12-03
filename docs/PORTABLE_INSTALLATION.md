@@ -93,6 +93,9 @@ skips `data`, `portable.txt`, the executable and the generated engine paths. See
 Use the launcher's **Update available / Update now** action on Overview or About > Updates. It downloads the release,
 writes the new launcher, docs and engine sources over the install, keeps the built game and user data, and restarts once.
 A launcher version change alone does not force a rebuild; the existing build is recorded as carried forward.
+Quiver Launcher also installs by merging a release into the existing folder. It keeps the compiled game, and the
+launcher recognizes Quiver's `installed-build.txt`/`version.txt` record on the next start and records the same carry,
+so a Quiver update does not present the kept build as a mixed folder that needs rebuilding.
 
 Do not use a generic zip updater that deletes the install folder first. If updating by hand:
 

@@ -31,6 +31,9 @@ user data, and use the release manifest to prove what is missing or changed.
    reported by `verify_install.py` unless it is in a documented user-data/generated path.
 4. **Record the carried build.** If a play folder and an existing build are present, the updater writes `carried_by` to
    the build's `fefw.ini` so the restarted launcher does not demand a rebuild just because the launcher version changed.
+   Quiver Launcher performs its own merge-based update and cannot write that key. On the first start after a Quiver
+   update, `adopt_quiver_carried_build()` recognizes the matching `installed-build.txt` and `version.txt` and records
+   the carry itself; a manual overlay has neither marker and still gets the mixed-folder warning.
 5. **Back up and swap.** The current executable is copied to `backups\EmblemWeave.exe.old` (one previous build is kept),
    then a short script waits for the process to exit, retries `move /y` for up to about a minute, starts the new launcher,
    and deletes itself. Failure details go to the launcher log folder's `update.log`; a failure marker is written where the

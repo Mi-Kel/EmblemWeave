@@ -3707,6 +3707,62 @@ pub(crate) fn mark_build_carried_in(engine: &Path, dir: &Path, release: &str) {
     let _ = carry_build_forward(dir, release);
 }
 
+/// Quiver Launcher installs a release by merging it over the existing folder, keeps the compiled game, and has no way
+/// to write EmblemWeave's `[engine] carried_by` marker. Its `installed-build.txt` and `version.txt` identify a Quiver
+/// install and the release it just wrote. When they name this launcher's release, record the kept build as carried, as
+/// this launcher's own updater does (issue #56), so Quiver's update does not get the mixed-folder rebuild prompt. A
+/// hand overlay has neither marker and keeps the existing warning.
+pub fn adopt_quiver_carried_build() {
+    let Some(install) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    let Some(engine) = root() else {
+        return;
+    };
+    let Some(dir) = run_dir() else {
+        return;
+    };
+    adopt_quiver_carried_build_in(&install, &engine, &dir, env!("CARGO_PKG_VERSION"));
+}
+
+/// The check and write behind [`adopt_quiver_carried_build`], with the paths passed in so a test can drive a temporary
+/// install. Only an older build is carried: a newer build than this launcher is not something a Quiver update should
+/// quietly bless, and a build with no `built_by` predates the packed-package reader.
+fn adopt_quiver_carried_build_in(install: &Path, engine: &Path, dir: &Path, release: &str) -> bool {
+    if !install.join("installed-build.txt").is_file() {
+        return false;
+    }
+    let Ok(version) = std::fs::read_to_string(install.join("version.txt")) else {
+        return false;
+    };
+    if version.trim().trim_start_matches(['v', 'V']) != release {
+        return false;
+    }
+    let ini = ini_map(&dir.join("fefw.ini"));
+    if ini
+        .get("engine.carried_by")
+        .is_some_and(|v| v.trim() == release)
+    {
+        return false;
+    }
+    let Some(built) = ini.get("engine.built_by").cloned() else {
+        return false;
+    };
+    let (Some(built), Some(now)) = (
+        crate::updater::parse_version(&built),
+        crate::updater::parse_version(release),
+    ) else {
+        return false;
+    };
+    if built >= now || !game_exe(engine).is_file() {
+        return false;
+    }
+    carry_build_forward(dir, release).is_ok()
+}
+
 /// The write behind [`mark_build_carried`]: replaces `carried_by` in `dir`'s `fefw.ini`, preserving every other key.
 fn carry_build_forward(dir: &Path, release: &str) -> Result<(), String> {
     let ini = dir.join("fefw.ini");
@@ -8759,6 +8815,70 @@ mod tests {
         .unwrap();
         assert_eq!(play_blocker_in(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_quiver_update_records_the_build_it_kept_as_carried() {
+        let root = std::env::temp_dir().join(format!("ew-quiver-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("EmblemWeave");
+        let engine = install.join("engine/fefw-recomp");
+        let play = install.join("data/play");
+        let built = engine.join("game-build/fefw/build/release/fefw.exe");
+        std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&play).unwrap();
+        std::fs::write(&built, "compiled game").unwrap();
+        std::fs::write(install.join("installed-build.txt"), "EmblemWeave-v0.1.43-windows-x64.zip\n").unwrap();
+        std::fs::write(install.join("version.txt"), "v0.1.43\n").unwrap();
+        std::fs::write(
+            play.join("fefw.ini"),
+            "[engine]\nbuilt_by = 0.1.42\npacked_nup = 1\n[fs]\nromfs = game.nup\n",
+        )
+        .unwrap();
+
+        assert!(adopt_quiver_carried_build_in(
+            &install, &engine, &play, "0.1.43"
+        ));
+        let text = std::fs::read_to_string(play.join("fefw.ini")).unwrap();
+        assert!(
+            text.contains("built_by = 0.1.42"),
+            "the build's own stamp is kept: {text}"
+        );
+        assert!(
+            text.contains("carried_by = 0.1.43"),
+            "the Quiver update is recorded: {text}"
+        );
+        assert_eq!(std::fs::read_to_string(&built).unwrap(), "compiled game");
+        // The next start sees the record and leaves the file alone.
+        assert!(!adopt_quiver_carried_build_in(
+            &install, &engine, &play, "0.1.43"
+        ));
+
+        // A hand overlay has no Quiver install record, so the mixed-folder warning still applies.
+        std::fs::remove_file(install.join("installed-build.txt")).unwrap();
+        std::fs::write(
+            play.join("fefw.ini"),
+            "[engine]\nbuilt_by = 0.1.42\npacked_nup = 1\n[fs]\nromfs = game.nup\n",
+        )
+        .unwrap();
+        assert!(!adopt_quiver_carried_build_in(
+            &install, &engine, &play, "0.1.43"
+        ));
+        assert!(!std::fs::read_to_string(play.join("fefw.ini"))
+            .unwrap()
+            .contains("carried_by"));
+
+        // The record must name this launcher's release; a leftover record for another release does not count.
+        std::fs::write(
+            install.join("installed-build.txt"),
+            "EmblemWeave-v0.1.42-windows-x64.zip\n",
+        )
+        .unwrap();
+        std::fs::write(install.join("version.txt"), "v0.1.42\n").unwrap();
+        assert!(!adopt_quiver_carried_build_in(
+            &install, &engine, &play, "0.1.43"
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

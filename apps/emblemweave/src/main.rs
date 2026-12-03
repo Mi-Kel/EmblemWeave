@@ -340,6 +340,10 @@ impl App {
         // The previous build is kept in `backups\`; one an older version wrote beside the launcher moves in here, so
         // the install root never collects `.old` files.
         crate::updater::migrate_legacy_backup();
+        // Quiver Launcher updates by merging a release over this folder. It keeps the compiled game, but it cannot
+        // write the carry marker this launcher's updater writes. Recognize its install record before the stale check
+        // below (a hand overlay has no such record and keeps the warning).
+        crate::engine::adopt_quiver_carried_build();
         // The game's taskbar icon comes from fefw.exe, which a build or the
         // engine can replace: make it ours again at every start, off the render
         // thread because the executable is rewritten on disk.

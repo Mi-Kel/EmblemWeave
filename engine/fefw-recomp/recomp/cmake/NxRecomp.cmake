@@ -24,10 +24,28 @@
 # emitted with NX_OPTNONE by the lifter itself (bounded compile time); cmake/nx_cc_launcher.py adds the time-limit fallback.
 
 set(NXRECOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." CACHE PATH "recomp/ folder")
-set(NX_PYTHON "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe" CACHE FILEPATH "Python with the nxrecomp requirements")
+# The Windows checkout uses the venv the build scripts create; a POSIX host uses
+# the venv at the same place, or the interpreter CMake finds. A caller may still
+# pass -DNX_PYTHON=... explicitly, which is what native build_game.sh does.
+if(NOT NX_PYTHON)
+  if(WIN32)
+    set(_nx_python_default "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe")
+  elseif(EXISTS "${NXRECOMP_ROOT}/../tools/.venv/bin/python")
+    set(_nx_python_default "${NXRECOMP_ROOT}/../tools/.venv/bin/python")
+  else()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(_nx_python_default "${Python3_EXECUTABLE}")
+  endif()
+  set(NX_PYTHON "${_nx_python_default}" CACHE FILEPATH "Python with the nxrecomp requirements")
+endif()
 # /O2 (was /O1, which optimises for size; untuned since S1): in Fortune's Weave the software occlusion culler threads
 # (MOCull_Worker1/2) went from 29-49 % to 3-4 % of a core each, the main thread from 4.5-5.8 to 4.1-4.2 ms per frame, same scene.
-set(NX_OPT "/O2" CACHE STRING "optimisation flag of the lifted code (clang-cl syntax)")
+if(MSVC)
+  set(_nx_opt_default "/O2")
+else()
+  set(_nx_opt_default "-O2")
+endif()
+set(NX_OPT "${_nx_opt_default}" CACHE STRING "optimisation flag of the lifted code (toolchain syntax)")
 # The old default was /O1. CMake caches keep it, so migrate /O1 to /O2 once; any
 # other value is deliberate and untouched. NX_OPT_PRESERVE=ON keeps an intentional /O1.
 option(NX_OPT_PRESERVE "keep an intentional /O1; skip the one-time /O1 -> /O2 migration" OFF)
@@ -121,6 +139,10 @@ function(nxrecomp_add_module target)
     target_compile_options(${target} PRIVATE -O2 -w -fno-exceptions -fno-rtti -fno-strict-aliasing -ffp-contract=off -mcx16)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
       target_compile_options(${target} PRIVATE -DNX_NOESCAPE_CTX "SHELL:-mllvm -capture-tracking-max-uses-to-explore=100000")
+    endif()
+    if(NX_EXTRA_FLAGS)
+      separate_arguments(_nx_extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
+      target_compile_options(${target} PRIVATE ${_nx_extra_flags})
     endif()
   endif()
   if(NX_USE_LAUNCHER)

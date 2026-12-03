@@ -84,6 +84,38 @@ That is a runtime milestone, not native game support. The dependency map and
 the remaining graphics/audio/game stages are in
 [LINUX_BUILD_PIPELINE.md](LINUX_BUILD_PIPELINE.md).
 
+### 3.2 Native lifted modules and link check
+
+The recompiler is the same Python lifter the Windows build uses. On Linux,
+`recomp/scripts/build_game.sh` configures CMake/Ninja with native clang, lifts
+the user's own NSOs into `work/lift/fefw`, and compiles the generated C++ into
+ELF static archives. It is the POSIX counterpart of `build_game.cmd`; it does
+not call `vcvars64.bat`, PowerShell, clang-cl, Wine or Proton.
+
+Install the lifter dependencies once in the repository's ignored tools venv:
+
+```bash
+sudo apt install -y python3-venv
+python3 -m venv engine/fefw-recomp/tools/.venv
+engine/fefw-recomp/tools/.venv/bin/pip install -r engine/fefw-recomp/recomp/requirements.txt
+```
+
+With the user's dump at `engine/fefw-recomp/game/dump/exefs/{main,sdk,subsdk0,subsdk1,subsdk2,rtld}`:
+
+```bash
+engine/fefw-recomp/recomp/scripts/build_game.sh fefw
+```
+
+The script defaults to `work/build/fefw-linux`, builds all six module libraries
+and then `fefw_link_check`. The link check prints each `NxModule` descriptor;
+it does **not** run game code. Use `--no-link-check` for only the libraries, or
+set `NX_PYTHON`, `NX_BUILD`, `NX_JOBS`, `FEFW_GEN` or `FEFW_LIFT_JOBS` to
+override the defaults.
+
+That still does not produce `fefw`: the graphics shell, native audio sink and
+portable game entry point are separate stages in the pipeline map. The Windows
+build remains unchanged.
+
 Run the diagnostic:
 
 ```bash

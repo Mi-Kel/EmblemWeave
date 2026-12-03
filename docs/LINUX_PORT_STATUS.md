@@ -1,7 +1,7 @@
 # Linux and Steam Deck port status
 
 **Branch:** `main` (integrated from `linux/steam-deck`)
-**Last updated:** 2026-12-03 (native runtime link/start smoke and full portable test suite verified)
+**Last updated:** 2026-12-03 (native runtime, native six-module lift and link check verified)
 **Windows status:** unchanged production target; this branch does not alter the
 Windows launch command line.
 
@@ -26,10 +26,33 @@ compilation and unit tests; it is not a runtime verification.
 | Linux launcher on a desktop | Runtime verified (WSLg) | 1440x900 window, `WM_DELETE_WINDOW` close exits 0, `data/config.json` with 24 keys |
 | Linux CI job | Launcher, platform and runtime | `.github/workflows/linux.yml` builds/tests the release launcher and packages it; a new runtime job builds the full portable runtime, runs its link/start ELF and all portable tests. It does not build a game executable |
 | Native Linux runtime base | Build, link and tests verified | clang 21.1.8, CMake 4.2.3, Ninja 1.13.2: 118-step runtime build, 6.3 MB `libnxrt.a`, 3.9 MB `nxrt_linux_link_check` that initialised ABI 3 and shut down cleanly; 59/59 CTest groups passed. [Pipeline map](LINUX_BUILD_PIPELINE.md) |
-| Native Linux graphics/audio/game | Not implemented | `NXRT_BUILD_GFX=OFF`; no native audio sink; no lifted ELF modules, portable game entry point or `fefw` executable. The smoke ELF is not a game |
+| Native lifted modules | Build and link verified | All six modules lifted natively with 0 untranslated instructions; six ELF static archives built by `build_game.sh`; `fefw_link_check` reports every `NxModule` table and ABI 3 `ok`. This is not a game executable |
+| Native Linux graphics/audio/game | Not implemented | `NXRT_BUILD_GFX=OFF`; no native audio sink or portable game entry point; no `fefw` executable. Lifted ELF archives exist, but they are not a game |
 | Native game executable | Not produced | `apps/emblemweave/src/platform.rs` still reports `build_supported = false`; no native build path is advertised |
 | Linux desktop gameplay | Not verified | No Steam installation with Proton and a game dump was used; WSLg has no GPU and no Proton |
 | Steam Deck gameplay | Not verified | No Deck hardware was available |
+
+## 2026-12-03 — native recompiler wrapper and ELF guest code
+
+* **The recompiler now runs natively.** `recomp/scripts/build_game.sh` is the POSIX counterpart to
+  `build_game.cmd`: it configures CMake/Ninja with clang, selects a POSIX Python, and builds the lifted
+  static archives without `vcvars64.bat`, PowerShell, clang-cl, Wine or Proton.
+* **All six modules were lifted on Linux.** `main` 90,556 functions / 6,712,465 instructions; `sdk`
+  45,806 / 2,120,873; `subsdk0` 1,894 / 228,919; `subsdk1` 9,796 / 601,981; `subsdk2` 1,545 /
+  131,391; `rtld` 44 / 2,404. Every module reported 0 untranslated instructions.
+* **The six native archives link.** `libfefw_main.a` (153.9 MB), `libfefw_sdk.a` (53.5 MB),
+  `libfefw_subsdk0.a`, `libfefw_subsdk1.a`, `libfefw_subsdk2.a` and `libfefw_rtld.a` are ELF archives.
+  `fefw_link_check` is a native ELF and prints `ok` for all six module descriptors at ABI 3, including
+  90,556 `main` functions and 45,806 `sdk` functions. The check provides a stub for the runtime HLE
+  routine `nx_hle_zstd_multiframe`; that routine is not yet linked into a native game runtime.
+* **The guest ABI is a CI gate.** `recomp/tests/native_guest_abi.cpp` compiles and runs with the same
+  C++20, `-mcx16`, no-exceptions/no-RTTI flags as lifted code. It checks ABI 3 and the `NxModule` layout.
+* **CMake no longer assumes Windows on POSIX.** `NX_PYTHON` selects `tools/.venv/bin/python` or the
+  interpreter CMake finds, `NX_OPT` defaults by compiler family, and `fefw_link_check` uses C++ flags
+  rather than `/w /EHs-c- /GR-` on non-MSVC hosts.
+* **What is still absent:** `nxrt_gfx`, a native audio sink, the real runtime HLE zstd integration, a
+  portable game entry point and a `fefw` executable. The recompiler result is not a game launch or
+  gameplay test; `platform::build_supported()` remains false on Linux.
 
 ## 2026-12-03 — native runtime link smoke, full portable tests and a pipeline map
 

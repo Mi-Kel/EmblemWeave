@@ -1,10 +1,12 @@
 # Native Linux build pipeline map
 
 **Status:** audit current as of 2026-12-03. The native runtime base builds, links
-and starts on Linux; the game executable does not. This page maps every stage
-that the Windows build performs, the native Linux replacement or missing piece,
-and the evidence for each. It is deliberately more specific than the status
-summary in [LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md).
+and starts on Linux, and the native recompiler wrapper lifts real modules and
+compiles their generated guest code to ELF; the game executable does not. This
+page maps every stage that the Windows build performs, the native Linux
+replacement or missing piece, and the evidence for each. It is deliberately
+more specific than the status summary in
+[LINUX_PORT_STATUS.md](LINUX_PORT_STATUS.md).
 
 The Windows build remains the reference. Wine, Proton and umu-run are not part
 of any stage below; they are only the separate compatibility path that
@@ -39,25 +41,26 @@ fefw executable  <------------------+
 launcher (Rust/egui) builds, configures and launches it
 ```
 
-The native Linux path currently reaches the `nxrt` link/start smoke test, not
-`fefw`: the six lifted libraries, `nxrt_gfx`, the native audio sink and the
-portable game entry point are still missing.
+The native Linux path now reaches native lifting, ELF compilation and a
+six-module link check, plus the `nxrt` link/start smoke test. It does not reach
+`fefw`: `nxrt_gfx`, the native audio sink and the portable game entry point are
+still missing.
 
 ## 2. Stage-by-stage dependency map
 
 | # | Stage | Windows implementation | Native Linux implementation / replacement | State on Linux | Main files |
 |---:|---|---|---|---|---|
 | 0 | Host toolchain | Visual Studio 2022 C++ tools, Windows 10/11 SDK, LLVM 23 `clang-cl`/`lld-link`/`llvm-rc`, CMake, Ninja, PowerShell, Python 3.13 venv, .NET 10 | clang/clang++, `ld.lld`, CMake, Ninja, POSIX shell, Python 3 with a venv; Rust for the launcher; Vulkan loader/driver for the shell | Runtime path verified with clang 21.1.8, CMake 4.2.3, Ninja 1.13.2. GCC path not verified (no `g++` in the test WSL image). | `docs/LINUX_BUILD.md`, `engine/fefw-recomp/runtime/scripts/build_linux.sh` |
-| 1 | Dump preparation | `tools/nso/prepare_exefs.py`, `tools/nso/nso_unpack.py`; reads ExeFS, writes an uncompressed `main`, verifies NSO headers | Same Python tools; no Windows APIs or drive-letter assumptions found in the NSO path | Not run end-to-end here (no game dump). Python imports (`lz4`, `zstandard`, `zbic`, `pyelftools`) are not installed in the test image. | `engine/fefw-recomp/tools/nso/`, `tools/nso/` |
-| 2 | Guest lift | `nxrecomp lift` through `NxRecomp.cmake`; Python from `tools/.venv/Scripts/python.exe`; one process per module; generated C++, `funcs.h`, `NxModule` tables | Same Python lifter; a POSIX venv at `tools/.venv/bin/python`; no change to the generated AArch64 behaviour | Lifter CLI starts natively (`python -m nxrecomp --help`). No lift of a real NSO was run; Python dependencies are missing in this image. | `engine/fefw-recomp/recomp/nxrecomp/`, `recomp/cmake/NxRecomp.cmake`, `recomp/games/fefw/CMakeLists.txt` |
-| 3 | Guest C++ compile | `clang-cl` with MSVC headers and `/O2`, `/w`, `/EHs-c-`, `/GR-`, `/GS-`, `-mcx16`; output COFF `.lib` | clang++/GCC with `-O2 -w -fno-exceptions -fno-rtti -ffp-contract=off -mcx16`; output ELF `.a` | `NxRecomp.cmake` already has a non-MSVC branch. It is not wired to a Linux wrapper and has a Windows `NX_PYTHON` default. The generated ABI header uses GCC-style attributes, so the expected ABI shim is smaller than the old plan claimed; it is unproven until a real lift is compiled and linked. | `recomp/cmake/NxRecomp.cmake`, `recomp/cmake/clang-cl.cmake`, `recomp/games/fefw/` |
+| 1 | Dump preparation | `tools/nso/prepare_exefs.py`, `tools/nso/nso_unpack.py`; reads ExeFS, writes an uncompressed `main`, verifies NSO headers | Same Python tools; no Windows APIs or drive-letter assumptions found in the NSO path | Not rerun end-to-end in this session; the existing uncompressed dump was used for the native lifts, with the lifter dependencies in an isolated cache. | `engine/fefw-recomp/tools/nso/`, `tools/nso/` |
+| 2 | Guest lift | `nxrecomp lift` through `NxRecomp.cmake`; Python from `tools/.venv/Scripts/python.exe`; one process per module; generated C++, `funcs.h`, `NxModule` tables | Same Python lifter; a POSIX venv at `tools/.venv/bin/python`; `build_game.sh` is the POSIX wrapper; no change to the generated AArch64 behaviour | **Native lift verified.** All six modules lifted with 0 untranslated: `main` 90,556 functions / 6,712,465 instructions; `sdk` 45,806 / 2,120,873; `subsdk0` 1,894 / 228,919; `subsdk1` 9,796 / 601,981; `subsdk2` 1,545 / 131,391; `rtld` 44 / 2,404. | `engine/fefw-recomp/recomp/nxrecomp/`, `recomp/cmake/NxRecomp.cmake`, `recomp/scripts/build_game.sh`, `recomp/games/fefw/CMakeLists.txt` |
+| 3 | Guest C++ compile | `clang-cl` with MSVC headers and `/O2`, `/w`, `/EHs-c-`, `/GR-`, `/GS-`, `-mcx16`; output COFF `.lib` | clang++/GCC with `-O2 -w -fno-exceptions -fno-rtti -ffp-contract=off -mcx16`; output ELF `.a` | **Native compile and link verified.** `NxRecomp.cmake` selects a POSIX Python and syntax-correct optimisation default; `fefw_link_check` no longer passes MSVC-only flags on non-MSVC hosts. Six ELF archives built (main 153.9 MB, sdk 53.5 MB); `fefw_link_check` reports all six descriptors `ok` at ABI 3. | `recomp/cmake/NxRecomp.cmake`, `recomp/games/fefw/`, `recomp/tests/native_guest_abi.cpp` |
 | 4 | Runtime base | `nxrt` + `nxrt_gfx` + `nxrt_game_fefw*` compiled with clang-cl; Windows-only diagnostics and XAudio2 included | `nxrt` and `nxrt_game_fefw_core` with the POSIX platform layer; Windows-only sources excluded; `nxrt_linux_link_check` executable | **Verified.** Configure with clang 21.1.8, 118 build steps, 6.3 MB `libnxrt.a`, link/start `nxrt_linux_link_check` (ABI 3), and pass 59/59 CTest groups. | `runtime/CMakeLists.txt`, `runtime/src/platform/posix/`, `runtime/scripts/build_linux.sh` |
 | 5 | Graphics shell | `nxrt_gfx`: SDL3 window/input, Vulkan 1.3, NVN front end, ImGui overlay; DLSS/FFX/XeSS optional; Win32 display helper | SDL3 + Vulkan on Linux; disable vendor SDK paths; use SDL's X11/Wayland surface extensions; native display-mode handling | **Not built.** `runtime/cmake/gfx.cmake` is included only when `NXRT_BUILD_GFX=ON`, and that path still contains `/MAP`, `/DEBUG`, `/STACK`, `VK_USE_PLATFORM_WIN32_KHR`, `%LOCALAPPDATA%` dependency caching, `.lib` ASTC inputs and the Win32 launcher. Many `src/gfx` files include `<windows.h>` unconditionally. | `runtime/cmake/gfx.cmake`, `runtime/cmake/gfx_deps.cmake`, `runtime/src/gfx/` |
 | 6 | Native audio | XAudio2 sink and WASAPI device enumeration | SDL3 audio (PipeWire/PulseAudio/ALSA selected by SDL) behind `AudioSink`; device enumeration through SDL | **Not implemented.** `src/services/audio_xaudio2.cpp` and `audio_devices.cpp` are in the Windows-only exclusion list; the null/paced/WAV sinks are portable, but a real Linux device sink does not exist. | `runtime/include/nxrt/audio_sink.h`, `runtime/src/services/audio_sink.cpp`, `audio_out.cpp` |
-| 7 | Game executable | `game-build/fefw`: imports six `fefw_*.lib`, compiles `fefw_main.cpp`, compiles `res/fefw.rc`, links with `lld-link` and Win32 link options; copies fonts/DLLs | Portable entry point using POSIX paths/threads; import six ELF `.a` libraries; no `.rc`; CMake link options selected by toolchain; same `nxrt`/game module | **Not produced.** `fefw_main.cpp` is Win32-specific (`WinMain`-style boot path, Toolhelp, `_wfopen`, `TerminateProcess`, `MessageBox`, `CreateThread`), the `CMakeLists.txt` imports `.lib` and runs `llvm-rc`, and no lifted ELF libraries exist. | `game-build/fefw/CMakeLists.txt`, `game-build/fefw/src/fefw_main.cpp`, `game-build/fefw/src/fefw_stub.cpp` |
+| 7 | Game executable | `game-build/fefw`: imports six `fefw_*.lib`, compiles `fefw_main.cpp`, compiles `res/fefw.rc`, links with `lld-link` and Win32 link options; copies fonts/DLLs | Portable entry point using POSIX paths/threads; import six ELF `.a` libraries; no `.rc`; CMake link options selected by toolchain; same `nxrt`/game module | **Not produced.** Six lifted ELF archives exist and link into `fefw_link_check`, but `fefw_main.cpp` is Win32-specific (`WinMain`-style boot path, Toolhelp, `_wfopen`, `TerminateProcess`, `MessageBox`, `CreateThread`), the `CMakeLists.txt` imports `.lib` and runs `llvm-rc`, and no portable entry point or `nxrt_gfx` exists. | `game-build/fefw/CMakeLists.txt`, `game-build/fefw/src/fefw_main.cpp`, `game-build/fefw/src/fefw_stub.cpp` |
 | 8 | Shader/assets | .NET shader harness, Ryujinx extraction, `.NET 10`; ASTC transcoder built with ISPC/CMake; ROMFS paths supplied at runtime | Shader translator already publishes a Linux ELF; ASTC/BC7 transcoder sources need a Linux CMake build; paths must come from the launcher, not `C:`/`Z:` | Translator publish verified previously; not exercised in this session. `NXRT_ASTC2BC7` is disabled in the runtime test build, so ASTC texture upload is not covered. | `tools/shaders/`, `tools/textures/`, `runtime/cmake/gfx.cmake` |
 | 9 | Launcher build/orchestration | Rust/egui launcher; `engine.rs` runs PowerShell, `vcvars64.bat`, CMake/Ninja/clang-cl, dotnet; `platform::build_supported()` true only on Windows | Native Rust launcher; POSIX toolchain checks; CMake/Ninja/clang++; no PowerShell or `.bat`; `build_supported()` must stay false until the game executable passes runtime tests | Launcher builds/tests on Linux and the Proton path works in principle, but the native build path is still refused. `engine.rs` is full of Windows command construction and the UI says the engine is Windows-only. | `apps/emblemweave/src/engine.rs`, `platform.rs`, `linux.rs`, `pages/` |
-| 10 | Packaging/CI | Windows zip, PowerShell release scripts, Windows engine CI with stub `.lib` link check | `tar.gz` launcher package; native runtime CI; native game packaging not started | Linux CI builds launcher/platform/runtime; it cannot build a game executable. The runtime job is a link/start gate, not a playable artifact. | `.github/workflows/linux.yml`, `tools/package_linux.py` |
+| 10 | Packaging/CI | Windows zip, PowerShell release scripts, Windows engine CI with stub `.lib` link check | `tar.gz` launcher package; native runtime CI; native recompiler/ABI CI; native game packaging not started | Linux CI builds launcher/platform/runtime and now starts the native lifter and compiles the guest ABI smoke test; it cannot build a game executable without the user's dump. The runtime job is a link/start gate, not a playable artifact. | `.github/workflows/linux.yml`, `tools/package_linux.py`, `recomp/tests/native_guest_abi.cpp` |
 
 ## 3. Windows-only build assumptions found
 
@@ -145,10 +148,12 @@ dependency order. Each step must be proven before the next is enabled.
    path with a POSIX `main` that uses `nxrt::platform` (paths, threads, time,
    process exit) and the same module registration/link/entry sequence. Keep the
    Windows file as the reference and build one per platform.
-2. **Linux recompiler wrapper.** Add a POSIX counterpart to
-   `build_game.cmd` that uses `tools/.venv/bin/python`, native clang and ELF
-   static archives. Make `NxRecomp.cmake` choose its Python and optimisation
-   defaults by host. Lift the six modules and compile the generated C++.
+2. **Linux recompiler wrapper.** Implemented as
+   `recomp/scripts/build_game.sh`: it uses `tools/.venv/bin/python` (or
+   `NX_PYTHON`), native clang and ELF static archives. `NxRecomp.cmake` now
+   chooses its Python and optimisation defaults by host. The wrapper has
+   lifted all six modules natively, built the six ELF archives and run
+   `fefw_link_check` successfully; the game target below is the next gate.
 3. **Linux game target.** Add a non-Windows branch to
    `game-build/fefw/CMakeLists.txt` that imports `.a` modules, omits `.rc` and
    Win32 link flags, and links the runtime, game module and six lifted
@@ -175,6 +180,9 @@ engine/fefw-recomp/runtime/scripts/build_linux.sh --tests
 
 # Build only the runtime link/start smoke ELF
 engine/fefw-recomp/runtime/scripts/build_linux.sh --no-tests
+
+# Native lifted modules and link check (user-supplied dump; lifter deps required)
+engine/fefw-recomp/recomp/scripts/build_game.sh fefw
 ```
 
 Expected result today:

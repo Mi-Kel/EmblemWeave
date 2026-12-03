@@ -126,3 +126,37 @@ jobs:
           python-version: '3.12'
       - name: Package and verify synthetic Linux archives
         run: python3 -m unittest tools.tests.test_package_linux -v
+
+  recompiler:
+    name: Native recompiler and guest ABI
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the native lifter toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld cmake ninja-build
+          python3 -m pip install --disable-pip-version-check -r engine/fefw-recomp/recomp/requirements.txt
+      - name: Start the native lifter
+        working-directory: engine/fefw-recomp/recomp
+        run: python3 -m nxrecomp --help
+      # This is the guest-code ABI gate, not a game build: the game's NSOs are
+      # user-supplied and are not in the repository. The native game wrapper is
+      # exercised separately in docs/LINUX_BUILD.md once a dump is present.
+      - name: Compile and run the guest ABI smoke test
+        run: |
+          set -euo pipefail
+          clang++ -std=c++20 -O2 -mcx16 -fno-exceptions -fno-rtti \
+            -I engine/fefw-recomp/recomp/include \
+            engine/fefw-recomp/recomp/tests/native_guest_abi.cpp \
+            -o "$RUNNER_TEMP/native-guest-abi"
+          "$RUNNER_TEMP/native-guest-abi"
+      - name: Check the native build wrapper
+        run: |
+          set -euo pipefail
+          engine/fefw-recomp/recomp/scripts/build_game.sh --help >/dev/null

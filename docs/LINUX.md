@@ -1,6 +1,6 @@
 # Linux, SteamOS and the Steam Deck
 
-**Status: native launcher, native runtime, graphics shell, SDL3 audio and a native `fefw` link/start, experimental.**
+**Status: native launcher, native runtime, graphics shell, SDL3 audio, native shader translation and a native `fefw` link/start, experimental.**
 EmblemWeave builds and runs as a native Linux launcher and starts the Windows engine through Proton, `umu-run` or
 Wine. The portable runtime base builds, links, starts and passes its tests natively; the graphics shell and SDL3
 audio sink are built, and a native `fefw` executable links and starts headlessly. Real GPU presentation, audio
@@ -34,10 +34,16 @@ can be repeated.
    `tools/verify_archive.py` accepts. The release workflow builds the same thing on `ubuntu-latest`.
 2. **The shader translator builds and runs for Linux.**
    `dotnet publish engine/fefw-recomp/tools/shaders/harness/SpirvHarness.csproj -c Release -r linux-x64
-   --self-contained true -p:PublishSingleFile=true` produces a 78 MB self-contained ELF binary; run under WSL
+   --self-contained true -p:PublishSingleFile=true` produces a self-contained ELF binary; run under WSL
    Ubuntu 26.04 it prints its usage. The release already ships it as
    `EmblemWeave-v<version>-shader-translator-linux-x64.tar.gz`, with the executable bit set and verified by
-   `tools/verify_archive.py`.
+   `tools/verify_archive.py`. The native build uses that ELF, or publishes it from the pinned sources when the
+   source tree has no `prebuilt/linux-x64` copy. It then extracts the dump's shader corpus, writes
+   `work/shaders/programs.bin`, translates every missing block into `work/shaders/spirv`, and writes those paths
+   into `fefw.ini`. On the stand-in Maxwell corpus it translated 289 programs / 222 distinct blocks; all 222
+   modules passed `spirv-val`, and the runtime cache/program tests loaded all 222. It also translated the
+   existing 12,088-block corpus into 12,009 SPIR-V modules (79 unsupported compute blocks), with a 400-module
+   sample validated.
 3. **The corpus extractor is pure Python** (`tools/shaders/ampere/extract_corpus.py`) and needs only `lz4` and
    `zstandard`, both of which build on Linux. It walks a RomFS folder, which is the same on both systems.
 4. **The release archive is Linux-safe.** The zip has 1287 files in 131 folders, no backslashes and no absolute
@@ -77,10 +83,10 @@ stays unproven. [PROTON_VALIDATION.md](PROTON_VALIDATION.md) is the checklist.
    clang for ELF: the recompiler's generated C++ compiled a second time with a Linux target. The generated ABI header
    is mostly GCC-style attributes already; the exact ABI shim is small but unproven until a real lift is compiled and
    linked.
-3. **The build pipeline is Windows-shaped.** `engine::build` runs `pwsh`, `vcvars64.bat`, CMake with Ninja and
-   `clang-cl`, then `dotnet build`/`publish` and `pwsh` scripts. On Linux the same steps exist with `clang`,
-   `cmake`, `ninja` and `dotnet`, but the detection (Visual Studio, the Windows SDK, `vswhere`) is Windows-only
-   and the launcher refuses the build there ([PLATFORMS.md](PLATFORMS.md)).
+3. **The Windows pipeline is still Windows-shaped.** `engine::build` runs `pwsh`, `vcvars64.bat`, CMake with
+   Ninja and `clang-cl`, then `dotnet build`/`publish` and `pwsh` scripts. Native Linux has its own path
+   (`linux::build_native`): `build_game.sh`, a POSIX translator staging script and `dotnet publish`, with the
+   shader corpus and cache built from the user's dump. The Windows-only detection is not used on Linux.
 4. **NVIDIA's and AMD's extras are Windows DLLs.** DLSS through Streamline (`sl.interposer.dll`,
    `nvngx_dlss.dll`) and FSR 3 through the FidelityFX DLLs are Windows binaries. On Linux the FSR 1/NIS paths and
    the NVN-level DLSS replacement that ships in the engine (`[dlss] upscaler = taau`) still work; the vendor SDK
@@ -131,7 +137,7 @@ Verified on the machine this page was written on, where marked:
 | Piece | Version | Verified |
 | --- | --- | --- |
 | Rust | 1.98.1, target `x86_64-unknown-linux-gnu` | yes: launcher `cargo check` passes |
-| .NET SDK | 10.0.404 (only to build the translator; the release ships it published) | yes: `-r linux-x64` publish produces a running ELF |
+| .NET SDK | 10.0.404 (only to build the translator; the release ships it published) | yes: `-r linux-x64` publish produces a running ELF; the native build uses it only when no bundled ELF is present |
 | C/C++ compiler | clang 18 or newer with `lld` (`clang`, `lld`) | not yet: a stock Ubuntu 26.04 image has neither |
 | CMake | 3.25 or newer (`cmake`) | not yet (not installed in the image used) |
 | Ninja | any recent (`ninja-build`) | not yet |

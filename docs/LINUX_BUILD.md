@@ -27,6 +27,7 @@ has only been compiled.
 | `libavcodec-dev`, `libavformat-dev`, `libavutil-dev`, `libswresample-dev` | video/audio decode path (P4) | LGPL-2.1-or-later |
 | `rustup` + stable Rust | launcher | MIT / Apache-2.0 |
 | `dotnet-sdk-10.0` (optional) | shader translator from source; releases ship a prebuilt ELF | MIT |
+| `patch` | applies the translator's patches when it is published on Linux | GPL-3.0-or-later |
 
 `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libxcursor-dev`, `libxi-dev`, `libxrandr-dev`,
 `libegl1-mesa-dev`, `wayland-protocols` are needed to **link** the launcher on a desktop; they are not needed for
@@ -135,7 +136,50 @@ no such venv it falls back to `python3` on `PATH`, which must already have
 `recomp/requirements.txt` installed. Without a dump the build cannot start; CI
 exercises the executable link and `--list-gpus` with empty fixture archives.
 
+After the executable links, the same job builds the shader cache. It uses
+`tools/shaders/prebuilt/linux-x64/spirv_harness` when the release or a previous
+build put it there; otherwise it stages the pinned Ryujinx sources with
+`tools/shaders/scripts/setup_ryujinx.sh` and publishes the self-contained ELF
+with `dotnet publish`. It then runs `tools/shaders/ampere/extract_corpus.py`
+against the RomFS and prepared ExeFS, writes `work/shaders/programs.bin`, and
+translates every missing block into `work/shaders/spirv`. The stage fails if a
+block has neither a `.spv` nor a translator result, because a partial cache
+presents black frames; `results.tsv` is the report. The cache is reused when its
+`.romfs` stamp still names the same RomFS, so a rebuild translates only what is
+missing.
+
 The Windows build and the Proton path are unchanged.
+
+### 3.3 Shader cache on its own
+
+The launcher performs these steps; for a direct build or diagnosis, run them by
+hand after staging the translator:
+
+```bash
+cd engine/fefw-recomp
+tools/shaders/scripts/setup_ryujinx.sh
+DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet publish tools/shaders/harness/SpirvHarness.csproj \
+  -c Release -r linux-x64 --self-contained true \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+  -p:EnableCompressionInSingleFile=true -p:DebugType=None \
+  -o tools/shaders/prebuilt/linux-x64
+
+tools/.venv/bin/python -I tools/shaders/ampere/extract_corpus.py \
+  --romfs /path/to/romfs --main game/dump/exefs/main --exefs game/dump/exefs \
+  --out work/shaders/corpus --jobs 4 --programs-bin work/shaders/programs.bin
+tools/shaders/prebuilt/linux-x64/spirv_harness --batch work/shaders/corpus \
+  --out work/shaders/spirv --jobs 4 --no-val
+```
+
+`work/shaders/programs.bin` is the runtime's program list for
+`--prepare-shaders`; `work/shaders/spirv/results.tsv` is the translator's
+per-block report. The launcher writes the cache path into the run configuration,
+and the runtime finds `programs.bin` beside that cache folder.
+The stand-in corpus check (`tools/shaders/corpus/sascha_dksh`) translated 289
+programs / 222 distinct blocks; all 222 modules passed `spirv-val`, and the
+runtime's `gfx_nvn_program` group loaded the generated cache 10/10. The same
+ELF also translated the existing 12,088-block corpus into 12,009 modules (79
+unsupported compute blocks); a 400-module sample passed validation.
 
 Run the diagnostic:
 

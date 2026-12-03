@@ -1,7 +1,7 @@
 # Linux and Steam Deck port status
 
 **Branch:** `main` (integrated from `linux/steam-deck`)
-**Last updated:** 2026-12-03 (native SDL3 audio sink built and fallback-tested; no audio server on this host)
+**Last updated:** 2026-12-03 (native Linux shader translation and cache generation restored and stand-in tested)
 **Windows status:** unchanged production target; this branch does not alter the
 Windows launch command line.
 
@@ -30,9 +30,44 @@ compilation and unit tests; it is not a runtime verification.
 | Native Linux graphics | Build and start verified | `nxrt_gfx` and the ASTC-to-BC7 transcoder compile from source with Vulkan; `fefw --list-gpus` enumerates llvmpipe through lavapipe. No real-GPU presentation or frame test |
 | Native game executable | Build, link and headless start verified | `fefw` is a 186 MB unstripped ELF PIE; `ldd` has no unresolved library. A headless boot reaches ABI 3, registers 57 SVC handlers and stops at the missing RomFS (no dump on this host). Not a gameplay test |
 | Native Linux audio | Build and fallback verified; playback not verified | SDL3 `AudioSink` and device enumeration; 61/61 portable CTest groups pass with `SDL_AUDIODRIVER=dummy`; no-server logs `audio: no audio output device: using the null sink (no sound)`. No PipeWire/PulseAudio/ALSA server or device exists on this host, so real playback, hotplug and 5.1 output were not run |
-| Launcher native build mode | Implemented, type-checked | `platform::build_supported()` detects Linux tools; `linux::build_native` runs `build_game.sh`, writes POSIX `fefw.ini`, and `game_exe`/`exe_defect` accept ELF. `cargo check` and 7 focused Linux tests pass; the GUI path was not run |
+| Launcher native build mode | Implemented, type-checked | `platform::build_supported()` detects Linux tools; `linux::build_native` runs `build_game.sh`, builds/finds the Linux shader translator, writes `programs.bin` and the SPIR-V cache, writes POSIX `fefw.ini`, and `game_exe`/`exe_defect` accept ELF. `cargo check` and the focused Linux tests pass; the GUI path was not run |
+| Native Linux shader cache | Implemented, translation verified | The Linux translator produced 12,009 SPIR-V modules from the existing 12,088-block corpus (79 unsupported compute blocks), and 222/222 stand-in modules passed `spirv-val`; a 400-module sample of the large cache also passed. The runtime loaded 222/222 from the stand-in cache and `gfx_nvn_program` passed 10/10. Extraction from a live dump was not run |
 | Linux desktop gameplay | Not verified | No Steam installation with Proton and a game dump was used; WSLg has no GPU and no Proton |
 | Steam Deck gameplay | Not verified | No Deck hardware was available |
+
+## 2026-12-03 — native shader translation and cache generation
+
+* **The native build no longer depends on a cache made elsewhere.** `linux::build_native` now runs the two shader
+  stages it used to skip. It uses `tools/shaders/prebuilt/linux-x64/spirv_harness` when present; otherwise it
+  stages the pinned Ryujinx sources with the new POSIX `setup_ryujinx.sh` and publishes the same self-contained
+  ELF as the release workflow with `dotnet publish -r linux-x64`. It then extracts `work/shaders/corpus` from the
+  user's RomFS, writes `work/shaders/programs.bin`, and translates the missing blocks into
+  `work/shaders/spirv`, which is the path already written into `fefw.ini`. The completion check is the same as
+  Windows: every block in `unique.tsv` needs an `ok` record in `results.tsv` **and** its `.spv`; a report that
+  says `ok` after the file was deleted is treated as missing work.
+* **Corpus reuse is keyed to the dump.** A `.romfs` stamp makes a second build skip extraction; a different
+  RomFS path (or a missing `programs.bin`) re-extracts. `extract_corpus.py --programs-bin` writes the runtime's
+  `MPRPRG01` program list beside the cache, so shader preparation has a list even on a machine that never ran the
+  Windows launcher.
+* **Measured with the stand-in Maxwell corpus.** The published Linux ELF (`.NET 10`, `linux-x64`, self-contained,
+  41 MB) translated `tools/shaders/corpus/sascha_dksh` after `dksh_to_corpus.py`: **289 programs, 222 distinct
+  code blocks, 222 `ok`, 222 `.spv`**. `spirv-val --target-env vulkan1.3` accepted all 222. The Windows runtime
+  test executable then loaded that cache: `gfx_nvn_program` **10/10 passed**, including
+  `set_shaders_vertex_and_fragment_from_cache`, and `gfx_nvn_shaders.corpus_all_blocks_through_shader_cache`
+  found all **289 manifest rows** and loaded **222 distinct cache entries, 0 missing**. Its reflection-name
+  assertion still fails for this corpus because the deko3d-built DKSH shaders bind `fp_c2`/`vp_c2` names, not
+  NVN's; that is the corpus caveat already documented in `tools/shaders/README.md`, not a cache-completeness
+  failure.
+* **Also re-translated the existing large corpus.** `work/shaders/corpus` (12,088 distinct code blocks extracted
+  earlier from the game, not generated in this session) was translated by the same Linux ELF into a separate
+  output folder with `--no-val`: **12,009 `ok`, 79 unsupported compute blocks, 12,009 `.spv`**, the same counts as
+  the older cache. A 400-module sample of that output passed `spirv-val`; the older cache differs on 4,538 modules
+  because it predates the current translator, while a block translated by the current Windows and Linux ELFs was
+  byte-identical. Extraction from a live RomFS and the runtime load of the large cache were not repeated.
+* **No live dump was available:** the native GUI build was not run, extraction from a RomFS was not exercised,
+  and the ASTC upload remains unverified. The core Rust report logic is covered by
+  `engine::tests::the_shader_report_counts_work_not_just_files`; the Linux launcher compiles with `cargo check`
+  and its 8 tests pass, including the new `linux::tests::the_translator_is_made_executable`.
 
 ## 2026-12-03 — native SDL3 audio sink and no-server fallback
 

@@ -1,0 +1,17 @@
+name: Mirror to Disroot
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push mirror to Disroot
+        env:
+          DISROOT_TOKEN: ${{ secrets.DISROOT_TOKEN }}
+        run: |
+          git remote add disroot "https://XiONDiGiTaL:${DISROOT_TOKEN}@git.disroot.org/XiONDiGiTaL/EmblemWeave.git"
+          git push --mirror disroot

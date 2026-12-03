@@ -2,6 +2,11 @@ name: Mirror to Disroot
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mirror-to-disroot
+  cancel-in-progress: false
 jobs:
   mirror:
     runs-on: ubuntu-latest
@@ -9,9 +14,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Push mirror to Disroot
+          persist-credentials: false
+      - name: Push main and tags to Disroot
         env:
-          DISROOT_TOKEN: ${{ secrets.DISROOT_TOKEN }}
+          DISROOT_SSH_KEY: ${{ secrets.DISROOT_SSH_KEY }}
+        shell: bash
         run: |
-          git remote add disroot "https://XiONDiGiTaL:${DISROOT_TOKEN}@git.disroot.org/XiONDiGiTaL/EmblemWeave.git"
-          git push --mirror disroot
+          set -euo pipefail
+          if [ -z "${DISROOT_SSH_KEY:-}" ]; then
+            echo "::error title=Disroot mirror not configured::Add a DISROOT_SSH_KEY Actions secret."
+            exit 1
+          fi
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$DISROOT_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/disroot"
+          chmod 600 "$HOME/.ssh/disroot"
+          cat .github/ssh_known_hosts >> "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          git fetch --prune --tags origin \
+            '+refs/heads/*:refs/remotes/origin/*' \
+            '+refs/tags/*:refs/tags/*'
+          git remote add disroot ssh://git@git.disroot.org/XiONDiGiTaL/EmblemWeave.git
+          GIT_SSH_COMMAND="ssh -i '$HOME/.ssh/disroot' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes" \
+            GIT_TERMINAL_PROMPT=0 \
+            git push disroot \
+              refs/remotes/origin/main:refs/heads/main \
+              'refs/tags/*:refs/tags/*'

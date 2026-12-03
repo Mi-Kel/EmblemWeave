@@ -203,6 +203,11 @@ if(WIN32)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(nxrt PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+    # A native ELF that forces the full portable runtime through the linker and starts it. This is a link/start smoke
+    # test, not a game executable: it has no graphics shell, audio sink or lifted modules. It makes an unresolved symbol
+    # in the portable runtime a build failure instead of a surprise when the game target is finally linked.
+    add_executable(nxrt_linux_link_check tools/linux_link_check.cpp)
+    target_link_libraries(nxrt_linux_link_check PRIVATE nxrt)
 endif()
 # Convert ON/OFF option() values to 1/0 for C++ #if expressions
 if(NXRT_UPSCALER_FSR)
@@ -245,6 +250,9 @@ include(cmake/media_deps.cmake)   # libvpx for the Switch 2 video decoders (opti
 
 if(NXRT_BUILD_TESTS)
     enable_testing()
+    if(NOT WIN32)
+        add_test(NAME linux_link_check COMMAND nxrt_linux_link_check WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
     file(GLOB NXRT_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
     list(FILTER NXRT_TEST_SOURCES EXCLUDE REGEX "platform_selftest\\.cpp$")   # its own executable, below
     # Test sources that drive a Win32 mechanism the platform layer has no equivalent for yet: CreateProcess children with
@@ -284,6 +292,9 @@ if(NXRT_BUILD_TESTS)
     target_link_libraries(nxrt_platform_selftest PRIVATE nxrt)
     add_test(NAME platform_selftest COMMAND nxrt_platform_selftest)
     add_executable(nxrt_tests ${NXRT_TEST_SOURCES})
+    if(NOT WIN32)
+        add_dependencies(nxrt_tests nxrt_linux_link_check)   # ctest's linux_link_check entry must exist when nxrt_tests is the build target
+    endif()
     target_include_directories(nxrt_tests PRIVATE tests)
     # nxrt calls into the graphics shell (switch2.cpp: HDR metadata, tt_core.cpp: screenshot writes), so the tests link it when it is built
     target_link_libraries(nxrt_tests PRIVATE nxrt $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)

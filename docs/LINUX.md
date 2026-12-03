@@ -1,10 +1,10 @@
 # Linux, SteamOS and the Steam Deck
 
-**Status: native launcher and native runtime library, experimental; no native game executable.** EmblemWeave
-builds and runs as a native Linux launcher and starts the Windows engine through Proton, `umu-run` or Wine. The
-runtime library builds and tests natively, but the graphics shell and the lifted game executable do not. Steam
-Deck hardware has not been tested by the project, and every Linux archive is labelled experimental.
-This page separates what has been built and run from what is still planned.
+**Status: native launcher, native runtime link/start smoke and tests, experimental; no native game executable.**
+EmblemWeave builds and runs as a native Linux launcher and starts the Windows engine through Proton, `umu-run` or
+Wine. The portable runtime base builds, links, starts and passes its tests natively, but the graphics shell, native
+audio sink and lifted game executable do not. Steam Deck hardware has not been tested by the project, and every
+Linux archive is labelled experimental. This page separates what has been built and run from what is still planned.
 
 > **The native Linux launcher is on `main`.** `apps/emblemweave/src/linux.rs` starts the existing Windows engine
 > through Proton, `umu-run` or Wine, and can add `fefw.exe` to Steam for Desktop Mode and Game Mode. The launcher
@@ -13,10 +13,11 @@ This page separates what has been built and run from what is still planned.
 > remaining blockers. The audit and the native-engine plan are
 > [LINUX_COMPATIBILITY_AUDIT.md](LINUX_COMPATIBILITY_AUDIT.md),
 > [LINUX_ARCHITECTURE.md](LINUX_ARCHITECTURE.md) and [LINUX_IMPLEMENTATION_PLAN.md](LINUX_IMPLEMENTATION_PLAN.md).
-> Build commands are in
-> [LINUX_BUILD.md](LINUX_BUILD.md). The POSIX platform layer builds and passes its self-test, the launcher's full
-> test suite runs on Linux, and the runtime library and its unit tests build with clang. The game executable does
-> not build, and no gameplay has been tested.
+> The exact stage-by-stage dependency map is [LINUX_BUILD_PIPELINE.md](LINUX_BUILD_PIPELINE.md); build commands
+> are in [LINUX_BUILD.md](LINUX_BUILD.md). The POSIX platform layer builds and passes its self-test, the launcher's
+> full test suite runs on Linux, and the runtime base builds, links into `nxrt_linux_link_check` and passes 59/59
+> portable tests. That smoke ELF is not a game: the graphics shell, native audio and lifted game executable do not
+> build, and no gameplay has been tested.
 
 ## What already works on Linux
 
@@ -47,12 +48,12 @@ can be repeated.
    Vulkan side is ordinary Vulkan 1.3 with no Windows-specific extensions in the required set (`VK_KHR_swapchain`
    and `VK_EXT_full_screen_exclusive`; the latter is optional and Windows-only by nature, so a port must treat it
    as absent rather than required).
-6. **The runtime library builds natively.** `cmake -S engine/fefw-recomp/runtime -B build -G Ninja
-   -DNXRT_PLATFORM_ONLY=OFF` configures with the POSIX platform layer and an explicit list of Windows-only
-   sources; `cmake --build build` builds 215 targets, including `libnxrt.a`, the game-core library and
-   `nxrt_tests`, with clang 21. `ctest` passes all 55 groups, including a build with debug assertions enabled (no
-   `NDEBUG`), so the ported `NXAUDREN_ASSERT` checks are live. The graphics shell and the lifted game executable are
-   not part of this build.
+6. **The runtime base builds, links and starts natively.** `engine/fefw-recomp/runtime/scripts/build_linux.sh
+   --tests` configures with clang 21, builds the full portable runtime, links `nxrt_linux_link_check` and runs the
+   test suite. The smoke ELF starts `nxrt::init()` with the Windows-only diagnostics disabled and shuts down; the
+   run is not a game. The script produced a 6.3 MB `libnxrt.a`, a 3.9 MB smoke ELF and 59/59 passing CTest groups
+   (15.68 s) under WSL2 Ubuntu 26.04. The graphics shell (`NXRT_BUILD_GFX=OFF`), native audio sink and lifted game
+   executable are not part of this build.
 
 One path is deliberately absent from that list: pressing **Play** and getting the game up through Proton. It needs
 Steam, a Proton prefix and a GPU driver, none of which the machine that built this port has. The test for it is
@@ -63,15 +64,17 @@ stays unproven. [PROTON_VALIDATION.md](PROTON_VALIDATION.md) is the checklist.
 ## What blocks it
 
 1. **The remaining Win32-only runtime sources.** The platform layer itself is native POSIX (memory, threads,
-   synchronisation, clocks, files, page protection). `CMakeLists.txt` names the 20 sources still built only on
+   synchronisation, clocks, files, page protection). `CMakeLists.txt` names 19 sources still built only on
    Windows: the Win32 diagnostics (crash handler, watchdog, symbols, sampler, stack walk, memguard, registry,
    ftrace, cpu/gauge), the Media Foundation and FFmpeg movies, the album, audio-device and XAudio2 sinks, the mod
-   DLL loader and the test tools. Each needs a POSIX implementation, not an `#ifdef`. The graphics shell is
-   separate and is not built on Linux at all.
-2. **The lifted libraries are MSVC objects.** `recomp/scripts/build_game.cmd` produces `fefw_*.lib` with the same
-   `clang-cl` that builds the runtime, and the game exe links them. A Linux build needs those libraries built by
-   clang for ELF, which means the recompiler's generated C++ compiled a second time with a Linux target and an
-   ABI shim for the few MSVC-isms in the generated code (`__declspec`, `#pragma comment`, struct packing).
+   DLL loader and the test tools. Each needs a POSIX implementation, not an `#ifdef`. The portable runtime base now
+   links and starts (`nxrt_linux_link_check`); the excluded diagnostics are optional, but the graphics shell and a
+   native audio sink are still required for the game.
+2. **The lifted libraries are COFF/MSVC objects.** `recomp/scripts/build_game.cmd` produces `fefw_*.lib` with the
+   same `clang-cl` that builds the runtime, and the game exe links them. A Linux build needs those libraries built by
+   clang for ELF: the recompiler's generated C++ compiled a second time with a Linux target. The generated ABI header
+   is mostly GCC-style attributes already; the exact ABI shim is small but unproven until a real lift is compiled and
+   linked.
 3. **The build pipeline is Windows-shaped.** `engine::build` runs `pwsh`, `vcvars64.bat`, CMake with Ninja and
    `clang-cl`, then `dotnet build`/`publish` and `pwsh` scripts. On Linux the same steps exist with `clang`,
    `cmake`, `ninja` and `dotnet`, but the detection (Visual Studio, the Windows SDK, `vswhere`) is Windows-only

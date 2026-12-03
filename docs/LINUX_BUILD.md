@@ -56,8 +56,33 @@ cmake --build ~/ew-linux/build-platform
 ctest --test-dir ~/ew-linux/build-platform --output-on-failure
 ```
 
-Expected: `1/1 Test #1: platform ... Passed`. The build prints
-`nxrt: platform layer only (.../src/platform/posix); the full runtime is Windows-only, see docs/LINUX.md`.
+Expected: `1/1 Test #1: platform ... Passed`. The platform-only build prints
+`nxrt: platform layer only (.../src/platform/posix)`.
+
+### 3.1 Full runtime base and native link/start smoke
+
+`build_linux.sh` configures the full portable runtime with CMake/Ninja, builds
+`nxrt_linux_link_check`, runs it, then builds and runs the tests. The smoke ELF
+forces the runtime through the linker and starts `nxrt::init()`; it is **not a
+game** (no graphics shell, audio sink, dump or guest code).
+
+```bash
+cd engine/fefw-recomp/runtime
+bash scripts/build_linux.sh --tests
+```
+
+Use `--no-tests` for only the runtime and link check, or
+`--build-dir ~/ew-linux/build-runtime`. Expected on WSL2 Ubuntu 26.04 with
+clang 21.1.8, CMake 4.2.3 and Ninja 1.13.2:
+
+```text
+nxrt_linux_link_check: runtime linked and initialised (recomp/include/nxrecomp/ctx.h, ABI version 3)
+100% tests passed, 0 tests failed out of 59
+```
+
+That is a runtime milestone, not native game support. The dependency map and
+the remaining graphics/audio/game stages are in
+[LINUX_BUILD_PIPELINE.md](LINUX_BUILD_PIPELINE.md).
 
 Run the diagnostic:
 

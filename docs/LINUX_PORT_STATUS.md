@@ -1,7 +1,7 @@
 # Linux and Steam Deck port status
 
 **Branch:** `main` (integrated from `linux/steam-deck`)
-**Last updated:** 2026-11-29 (native release build, archive and desktop run verified)
+**Last updated:** 2026-12-03 (native runtime link/start smoke and full portable test suite verified)
 **Windows status:** unchanged production target; this branch does not alter the
 Windows launch command line.
 
@@ -24,10 +24,31 @@ compilation and unit tests; it is not a runtime verification.
 | Steam Deck Game Mode path | Implemented, not verified | shortcut targets `fefw.exe`; Steam supplies Proton; no Deck hardware run |
 | Linux `.tar.gz` packaging | Release verified | 213 files in 29 folders, 110 MB, `verify_archive.py` clean, `sha256sum -c` OK, two runs gave one digest; an engine-backed archive carries the required `tools/proton_validation.sh` |
 | Linux launcher on a desktop | Runtime verified (WSLg) | 1440x900 window, `WM_DELETE_WINDOW` close exits 0, `data/config.json` with 24 keys |
-| Linux CI job | Builds and packages | `.github/workflows/linux.yml` builds the release ELF, packages it and uploads the archive; `release.yml` adds it to the release assets and `SHA256SUMS` |
-| Native Linux engine (Milestone B) | Partial | POSIX platform layer builds and self-tests; the runtime and game-core libraries build with clang 21 (215 targets) and 51/55 CTest groups pass. No graphics shell and no game executable |
+| Linux CI job | Launcher, platform and runtime | `.github/workflows/linux.yml` builds/tests the release launcher and packages it; a new runtime job builds the full portable runtime, runs its link/start ELF and all portable tests. It does not build a game executable |
+| Native Linux runtime base | Build, link and tests verified | clang 21.1.8, CMake 4.2.3, Ninja 1.13.2: 118-step runtime build, 6.3 MB `libnxrt.a`, 3.9 MB `nxrt_linux_link_check` that initialised ABI 3 and shut down cleanly; 59/59 CTest groups passed. [Pipeline map](LINUX_BUILD_PIPELINE.md) |
+| Native Linux graphics/audio/game | Not implemented | `NXRT_BUILD_GFX=OFF`; no native audio sink; no lifted ELF modules, portable game entry point or `fefw` executable. The smoke ELF is not a game |
+| Native game executable | Not produced | `apps/emblemweave/src/platform.rs` still reports `build_supported = false`; no native build path is advertised |
 | Linux desktop gameplay | Not verified | No Steam installation with Proton and a game dump was used; WSLg has no GPU and no Proton |
 | Steam Deck gameplay | Not verified | No Deck hardware was available |
+
+## 2026-12-03 — native runtime link smoke, full portable tests and a pipeline map
+
+* **The runtime now links into a native ELF and starts.** `runtime/tools/linux_link_check.cpp` forces the full
+  portable runtime through the linker, calls `nxrt::init()` with the Windows-only diagnostics disabled and shuts it
+  down. It is a link/start smoke test, not a game entry point: it does not open a window, create a Vulkan device,
+  play audio, load a dump or execute guest code.
+* **The reproducible Linux build script is in the tree.** `engine/fefw-recomp/runtime/scripts/build_linux.sh
+  --tests` configures and builds the full runtime base and runs every portable CTest group. It refuses to describe
+  its output as a game build.
+* **Results (WSL2 Ubuntu 26.04, clang 21.1.8, CMake 4.2.3, Ninja 1.13.2, x86-64):** configure succeeded; 118
+  build steps produced `libnxrt.a` (6.3 MB) and `nxrt_linux_link_check` (3.9 MB); the smoke ELF printed
+  `runtime linked and initialised (recomp/include/nxrecomp/ctx.h, ABI version 3)`; 59/59 CTest groups passed in
+  15.68 s. The groups include the platform self-test, runtime E2E, EH, loader, IPC, services and `fefw_sort`.
+* **What is still absent:** `nxrt_gfx` is not in the Linux build, there is no SDL3 audio sink, the six lifted
+  libraries are still COFF/MSVC objects, `fefw_main.cpp` is Win32-only, and the launcher still refuses native
+  builds. The pipeline map with every stage and blocker is [LINUX_BUILD_PIPELINE.md](LINUX_BUILD_PIPELINE.md).
+* **Windows is untouched by the code change:** the new executable target and test are guarded by `if(NOT WIN32)`.
+  Windows CI was not run in this session, so no Windows regression result is claimed here.
 
 ## 2026-11-30 — setup no longer dead-ends, and the native runtime links
 

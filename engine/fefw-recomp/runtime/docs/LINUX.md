@@ -12,13 +12,16 @@ remain a way to run the Windows build, but they are not this port.
 What is verified today:
 
 - **POSIX platform layer**: `src/platform/posix` (memory reservation, threads, mutexes/conditions, clocks, sleeps, files,
-  page protection and fault handling, named sections, affinities) builds with GCC and Clang and passes
-  `nxrt_platform_tests` on Linux (WSL2, Ubuntu).
+  page protection and fault handling, named sections, affinities) builds with Clang 21 and passes
+  `nxrt_platform_selftest` on Linux (WSL2, Ubuntu 26.04). GCC was not available in the 2026-12-03 test image.
+- **Native Linux link/start**: `nxrt_linux_link_check` is a 3.9 MB ELF linked from the full portable `libnxrt.a`; it
+  initialises the runtime with Windows-only diagnostics disabled, prints ABI 3 and shuts down cleanly. This proves
+  the portable runtime links; it is not a game executable.
 - **Linux build configuration**: CMake no longer returns early on non-Windows hosts. The default Linux configuration
   builds the platform layer and its test; `-DNXRT_PLATFORM_ONLY=OFF` configures the rest of the runtime.
 - **Windows**: the whole runtime still builds (`nxrt`, `nxrt_gfx` and the test executables).
 
-What is ported to the platform boundary but not yet linked into a Linux executable:
+Ported to the platform boundary and linked into the runtime base:
 
 - dispatch table allocation and the executable base anchor (`platform::module_base`);
 - guest abort paths (`platform::process_exit`, Windows keeps `RaiseException`);
@@ -40,12 +43,11 @@ What is ported to the platform boundary but not yet linked into a Linux executab
   `process_thread_ids`, `host_thread_*`, `physical_core_mask` and `host_snapshot` (NtQuerySystemInformation on Windows,
   `/proc` on Linux).
 
-No source file is left that includes `windows.h` outside that Windows-only list. The full runtime library builds on Linux
-(`nxrt`, 75 compile steps, `libnxrt.a`); the first frontier that was five files (`fs_volume`, `fs_romfs`, `misc`,
-`host_place`, `starvation_guard`) is empty. What has not happened yet is a **link of an executable**: the full Linux
-configuration builds only the static libraries, so unresolved symbols from the excluded subsystems (gauge, ftrace, crash
-reporting, the test tools, the graphics shell) are unmeasured. That link needs those subsystems' Linux designs or a
-reduced entry point, and is the next step after the graphics shell.
+No source file is left that includes `windows.h` outside that Windows-only list. The full runtime base builds on Linux
+and now links into `nxrt_linux_link_check`; that smoke ELF starts and shuts down the runtime (ABI 3), and all 59
+portable CTest groups pass. The link deliberately starts with the Windows-only diagnostics and media disabled, so it
+does not resolve those subsystems. The remaining frontier is not the runtime base: it is the graphics shell, a native
+audio sink and the game entry/module link.
 
 Windows-only subsystems are left out of a Linux build, not stubbed: crash handler and minidump writer, symbol stack
 walks, sampler, watchdog, memory guard, registry helpers, CPU/SMBIOS diagnostics, the gauge sampler, Media Foundation
@@ -89,24 +91,21 @@ cmake --build build\release --target nxrt nxrt_gfx_tests -j
 ctest --test-dir build\release --output-on-failure
 ```
 
-Linux (Ubuntu 24.04 or a SteamOS desktop session; WSL2 works for compilation and the platform test):
+Linux (Ubuntu 24.04/26.04 or a SteamOS desktop session; WSL2 works for compilation and tests):
 
 ```sh
-sudo apt install build-essential cmake ninja-build git
+sudo apt install clang lld cmake ninja-build git
 cd engine/fefw-recomp/runtime
-cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/linux -j
-ctest --test-dir build/linux --output-on-failure
+bash scripts/build_linux.sh --tests
 ```
+
+The script configures the full portable runtime with `NXRT_BUILD_GFX=OFF`, builds `nxrt_linux_link_check`, runs it,
+and executes every portable CTest group. Use `--no-tests` to build only the runtime and smoke ELF, or
+`--build-dir DIR` to choose the output directory.
 
 The runtime base needs Vulkan and a display only for the graphics shell. `NXRT_BUILD_GFX` defaults to ON on Windows
-and OFF elsewhere until the shell port lands; the same goes for `NXRT_BUILD_TESTS` (the runtime tests link Windows-only
-diagnostics today). A full-runtime Linux attempt:
-
-```sh
-cmake -S . -B build/linux-full -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DNXRT_PLATFORM_ONLY=OFF -DNXRT_BUILD_GFX=OFF -DNXRT_BUILD_TESTS=OFF
-```
+and OFF elsewhere until the shell port lands. `NXRT_BUILD_TESTS` is on in the script; the 19 Windows-only sources
+and 29 Windows-only test sources are excluded explicitly, not stubbed.
 
 Third-party sources (zstd, and SDL3/Vulkan/volk/VMA/ImGui when the shell is on) are fetched at configure time into
 `$XDG_CACHE_HOME/nxrt/deps` (or `~/.cache/nxrt/deps`), `%LOCALAPPDATA%\nxrt\deps` on Windows, and pinned by URL hash.
@@ -137,10 +136,10 @@ Third-party sources (zstd, and SDL3/Vulkan/volk/VMA/ImGui when the shell is on) 
 
 | Check | Windows | Linux |
 | --- | --- | --- |
-| Platform layer builds | yes | yes (GCC 13, Clang 18, WSL2) |
+| Platform layer builds | yes | yes (Clang 21, WSL2 Ubuntu 26.04; GCC path not re-run) |
 | Platform self-test | yes | yes (including the file, library and scheduler calls) |
 | Core runtime builds | yes | yes (`libnxrt.a`, no `windows.h` outside the Windows-only list) |
-| Runtime tests | yes | not yet configured |
+| Runtime tests | yes | 59/59 groups; link/start smoke passes (WSL2, Clang 21) |
 | Window + Vulkan | yes | no |
 | Audio device | yes (XAudio2) | no |
 | Guest execution | yes | no |
@@ -150,9 +149,8 @@ this build; WSL2 proves compilation and the platform contract, not RADV, PipeWir
 
 ## Roadmap
 
-1. **Core link on Linux**: the sources are ported; what remains is an executable that links `nxrt` (a reduced entry
-   point, or Linux designs for the excluded subsystems), then a Linux build of the runtime tests that do not need the
-   graphics shell.
+1. **Core link on Linux**: done for the portable runtime with `nxrt_linux_link_check`; the test suite runs. What
+   remains is the graphics shell, native audio and the game/module link, not the runtime base.
 2. **Graphics shell**: port `src/gfx` with the vendor upscalers off, the Win32 display helper behind the platform, and
    SDL3 window/input/Vulkan surface as-is. Add the Linux equivalents of the Windows-only paths (crash shortcut,
    display modes).

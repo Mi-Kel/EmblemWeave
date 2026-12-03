@@ -93,6 +93,28 @@ jobs:
           cmake --build "$RUNNER_TEMP/build-platform"
           ctest --test-dir "$RUNNER_TEMP/build-platform" --output-on-failure
 
+  runtime:
+    name: Native runtime link check and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the native C++ toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld cmake ninja-build
+      # This is the full portable runtime, its link/start smoke ELF and every
+      # Windows-independent test group. It is deliberately not a game build:
+      # the graphics shell, native audio and lifted modules are still absent.
+      - name: Build and test the native runtime
+        run: bash engine/fefw-recomp/runtime/scripts/build_linux.sh --tests
+      - name: Upload the native runtime smoke ELF
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-runtime-link-check
+          if-no-files-found: error
+          path: engine/fefw-recomp/runtime/build/linux-native/nxrt_linux_link_check
+
   packaging:
     name: Linux archive checks
     runs-on: ubuntu-latest

@@ -26,6 +26,11 @@
       "note": "source mirror"
     },
     {
+      "name": "Disroot",
+      "url": "https://git.disroot.org/XiONDiGiTaL/EmblemWeave",
+      "note": "source mirror"
+    },
+    {
       "name": "Fallback page",
       "url": "https://emblemweave.xiondigital.workers.dev",
       "note": "static copy of this page"

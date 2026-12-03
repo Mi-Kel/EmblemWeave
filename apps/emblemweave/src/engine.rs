@@ -1745,6 +1745,13 @@ impl Drop for BuildDir {
 }
 
 fn build_dir(root: &Path) -> Result<BuildDir, String> {
+    build_dir_with(root, launcher_build())
+}
+
+/// [`build_dir`] with the launcher decision passed in, so the fallback can be tested without setting a process
+/// environment variable. Under RecompLauncher no junction is made: a build tree outside the install would be left
+/// behind when the launcher moves or removes the game.
+fn build_dir_with(root: &Path, launcher: bool) -> Result<BuildDir, String> {
     if cmd_breaker(root).is_none() && !needs_short_view(root) {
         return Ok(BuildDir {
             path: root.to_path_buf(),
@@ -1752,7 +1759,7 @@ fn build_dir(root: &Path) -> Result<BuildDir, String> {
         });
     }
     #[cfg(windows)]
-    if let Some(link) = junction_view(root) {
+    if let Some(link) = (!launcher).then(|| junction_view(root)).flatten() {
         return Ok(BuildDir {
             path: link.clone(),
             link: Some(link),
@@ -1796,6 +1803,37 @@ fn build_dir_forced(root: &Path) -> Result<BuildDir, String> {
         "Windows refused a path in the build as too long, and a short temporary name for {} could not be made (the user's build folder or the temporary folder is unavailable, or creating the junction was refused). Move EmblemWeave to a shorter path, for example C:\\EmblemWeave, then press Build the game again.",
         root.display()
     ))
+}
+
+/// Whether RecompLauncher started this copy (`RECOMPLAUNCHER_DATA` is set).
+///
+/// Under the launcher every build stays in the data root, with no junction, external build folder or short-path retry
+/// in `%LOCALAPPDATA%\\EmblemWeaveBuild` or the temporary folder: the launcher moves, backs up and uninstalls only
+/// `{data}`, so a build tree outside it would be left behind. A path that is too long fails instead, and the error tells
+/// the player to use a library folder with a shorter path or turn on long paths.
+fn launcher_build() -> bool {
+    crate::platform::launcher_data_from(&|k| std::env::var(k).ok()).is_some()
+}
+
+/// What the player reads first when a build under RecompLauncher fails because the path is too long.
+const LAUNCHER_PATH_TOO_LONG_ADVICE: &str = "The game's folder path is too long for Windows to build in. In RecompLauncher, \
+     add a library folder with a shorter path (Settings → Games and Folders) and move the game there, or turn on \
+     Windows' long paths setting.";
+
+/// The final line a failed build prints under RecompLauncher when Windows refused a path as too long, or the failure
+/// looks like it. The launcher looks for "The filename or extension is too long" or "PathTooLongException" there.
+fn launcher_path_too_long_line(failure: &str, build_folder: &Path) -> Option<String> {
+    let lower = failure.to_lowercase();
+    // A deep checkout can also fail as a missing file or folder instead of with Windows' own message.
+    let looks_long = needs_short_view(build_folder)
+        && (lower.contains("no such file or directory")
+            || lower.contains("cannot find the path specified"));
+    (path_too_long(failure) || looks_long).then(|| {
+        format!(
+            "PathTooLongException: The filename or extension is too long. The build folder's path is too long: {}",
+            build_folder.display()
+        )
+    })
 }
 
 /// FNV-1a over the real path: stable across runs, and only a naming hint, never a security decision.
@@ -2065,6 +2103,18 @@ enum ShortRoot {
 }
 
 fn short_root_for(root: &Path) -> Result<(ShortRoot, Option<String>), String> {
+    short_root_for_with(root, launcher_build())
+}
+
+/// [`short_root_for`] with the launcher decision passed in. Under RecompLauncher there is no junction and no
+/// external folder: a path that is too long fails with an explanation instead of writing outside `{data}`.
+fn short_root_for_with(root: &Path, launcher: bool) -> Result<(ShortRoot, Option<String>), String> {
+    if launcher {
+        return Err(format!(
+            "Windows refused a path in the build as too long; under RecompLauncher the build stays in {}",
+            root.display()
+        ));
+    }
     match build_dir_forced(root) {
         Ok(view) => Ok((ShortRoot::Junction(view), None)),
         Err(junction) => match external_build_root(root) {
@@ -2899,9 +2949,10 @@ fn build_with_repairs(
     let mut options = BuildOptions::new(jobs);
     let mut repair = BuildRepair::None;
     // A build already running through a junction cannot be shortened again; a
-    // second path retry would use the same folder and fail the same way.
+    // second path retry would use the same folder and fail the same way. Under
+    // RecompLauncher there is no short-path retry at all (see `launcher_build`).
     let mut history = RecoveryHistory {
-        short_path: short_view_in_use,
+        short_path: short_view_in_use || launcher_build(),
         ..RecoveryHistory::default()
     };
     let mut first_failure: Option<String> = None;
@@ -3872,6 +3923,27 @@ pub(crate) fn patch_lifted_exefs(
 
 /// The build job's work: every step in order.
 pub fn build(
+    ctx: &Ctx,
+    exefs: PathBuf,
+    romfs: PathBuf,
+    dlc: Option<PathBuf>,
+) -> Result<JobResult, String> {
+    build_steps(ctx, exefs, romfs, dlc).map_err(|e| {
+        let line = (cfg!(windows) && launcher_build())
+            .then(root)
+            .flatten()
+            .and_then(|r| launcher_path_too_long_line(&e, &r));
+        let Some(line) = line else { return e };
+        // The exception line goes to the log and stderr. RecompLauncher only turns it into advice for a prepare
+        // step, and this build runs in EmblemWeave's window, so the error the player reads gives the advice itself.
+        ctx.log(line.clone());
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+        format!("{LAUNCHER_PATH_TOO_LONG_ADVICE}\n\n{e}")
+    })
+}
+
+fn build_steps(
     ctx: &Ctx,
     exefs: PathBuf,
     romfs: PathBuf,
@@ -8706,6 +8778,25 @@ mod tests {
     }
 
     #[test]
+    fn a_too_long_path_under_the_launcher_ends_with_the_launchers_words() {
+        let short = Path::new(r"C:\Games\EmblemWeave");
+        let line = super::launcher_path_too_long_line("ninja: path too long", short).unwrap();
+        assert!(line.contains("PathTooLongException"), "{line}");
+        assert!(line.contains("The filename or extension is too long"), "{line}");
+        assert!(line.ends_with(r"C:\Games\EmblemWeave"), "{line}");
+        let advice = super::LAUNCHER_PATH_TOO_LONG_ADVICE;
+        assert!(advice.contains("library folder with a shorter path"), "{advice}");
+        assert!(advice.contains("long paths"), "{advice}");
+        assert!(!advice.contains('\n') && !advice.contains("  "), "{advice}");
+        // A missing file counts only when the build folder is deep enough to hit the limit.
+        let deep = PathBuf::from(format!(r"C:\{}\EmblemWeave", "a".repeat(140)));
+        let missing = "fatal error: cannot open: No such file or directory";
+        assert!(super::launcher_path_too_long_line(missing, &deep).is_some());
+        assert!(super::launcher_path_too_long_line(missing, short).is_none());
+        assert!(super::launcher_path_too_long_line("error C2065: undeclared identifier", &deep).is_none());
+    }
+
+    #[test]
     fn issue_128s_graphics_pch_failure_names_the_target() {
         let lines: Vec<String> = [
             "[15/489] Building CXX object runtime\\CMakeFiles\\nxrt_gfx.dir\\cmake_pch.cxx.obj",
@@ -8799,11 +8890,11 @@ mod tests {
             Some('%')
         );
 
-        let normal = super::build_dir(Path::new(r"C:\Users\me\EmblemWeave")).unwrap();
+        let normal = super::build_dir_with(Path::new(r"C:\Users\me\EmblemWeave"), false).unwrap();
         assert_eq!(normal.path, Path::new(r"C:\Users\me\EmblemWeave"));
         assert!(normal.link.is_none(), "a normal path needs no junction");
         let said =
-            super::build_dir(Path::new(r"G:\Games\PC Ports & Recomps\emblemweave")).unwrap_err();
+            super::build_dir_with(Path::new(r"G:\Games\PC Ports & Recomps\emblemweave"), false).unwrap_err();
         assert!(said.contains("contains '&'"), "names the character: {said}");
         assert!(
             said.contains("temporary junction"),
@@ -8835,7 +8926,7 @@ mod tests {
             "the test checkout must be long enough to need the view: {}",
             dir.display()
         );
-        let view = super::build_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let view = super::build_dir_with(&dir, false).unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(view.path, dir, "a long checkout needs another spelling");
         assert!(
             super::path_units(&view.path) < super::path_units(&dir),
@@ -8853,6 +8944,25 @@ mod tests {
         drop(view);
         assert!(!link.exists(), "removing the view removes only the junction");
         assert!(dir.join("long-marker.txt").is_file(), "the checkout is untouched");
+        let _ = std::fs::remove_dir_all(dir.parent().and_then(Path::parent).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_launcher_build_stays_in_place_instead_of_a_junction() {
+        use std::path::Path;
+
+        let dir = std::env::temp_dir()
+            .join(format!("EmblemWeave launcher path {}", std::process::id()))
+            .join("a".repeat(50))
+            .join("b".repeat(50));
+        let _ = std::fs::remove_dir_all(dir.parent().and_then(Path::parent).unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::needs_short_view(&dir), "the test checkout must need a short view");
+
+        let view = super::build_dir_with(&dir, true).unwrap();
+        assert_eq!(view.path, dir, "RecompLauncher builds run in place, not through a linked view");
+        assert!(view.link.is_none(), "no junction may point outside the launcher's data folder");
         let _ = std::fs::remove_dir_all(dir.parent().and_then(Path::parent).unwrap());
     }
 
@@ -8912,7 +9022,7 @@ add_dependencies(lift probe)
         .unwrap();
 
         // The mapping the build applies before it starts: the folder it runs in, and the hook-site path beneath it.
-        let view = super::build_dir(&root)
+        let view = super::build_dir_with(&root, false)
             .unwrap_or_else(|e| panic!("the build folder for a real '&' path was refused: {e}"));
         let build_root = &view.path;
         assert_ne!(
@@ -9021,7 +9131,7 @@ add_dependencies(lift probe)
         let dir = std::env::temp_dir().join(format!("EmblemWeave & path {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let view = super::build_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let view = super::build_dir_with(&dir, false).unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(view.path, dir, "the build needs another spelling of the folder");
         assert_eq!(
             super::cmd_breaker(&view.path),
@@ -10115,7 +10225,7 @@ exit /b 0
         let _ = std::fs::remove_file(&file);
         std::fs::write(&file, b"not a directory").unwrap();
 
-        let (root, why) = super::short_root_for(&file).expect("the external fallback is used");
+        let (root, why) = super::short_root_for_with(&file, false).expect("the external fallback is used");
         let dir = match root {
             super::ShortRoot::External(dir) => dir,
             super::ShortRoot::Junction(_) => panic!("a file cannot be the source of a junction"),
@@ -10125,6 +10235,21 @@ exit /b 0
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn the_launcher_refuses_the_short_path_fallback() {
+        let root = std::path::Path::new(r"C:\Games\EmblemWeave\engine\fefw-recomp");
+        let err = match super::short_root_for_with(root, true) {
+            Ok(_) => panic!("the launcher must not shorten a build path"),
+            Err(e) => e,
+        };
+        assert!(err.contains("RecompLauncher"), "{err}");
+        assert!(err.contains(r"C:\Games\EmblemWeave\engine\fefw-recomp"), "{err}");
+        assert!(
+            !err.contains("external build folder"),
+            "no external fallback may be offered under the launcher: {err}"
+        );
     }
 
     #[test]

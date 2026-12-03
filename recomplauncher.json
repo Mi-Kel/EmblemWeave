@@ -24,25 +24,16 @@
     {
       "id": "main",
       "format": "json",
-      "file": [
-        { "path": "{install}/data/config.json", "if": "{install}/portable.txt" },
-        { "path": "{config}/EmblemWeave/config.json" }
-      ],
+      "file": [{ "path": "{data}/config.json" }],
       "new": {
         "interface_mode": "\"standard\""
       }
     }
   ],
-  "saves": ["{install}/data/save"],
+  "saves": ["{data}/save"],
   "folders": {
-    "saves": [
-      { "path": "{install}/data/save", "if": "{install}/portable.txt" },
-      { "path": "{config}/EmblemWeave/save" }
-    ],
-    "logs": [
-      { "path": "{install}/data/logs", "if": "{install}/portable.txt" },
-      { "path": "{config}/EmblemWeave/logs" }
-    ]
+    "saves": [{ "path": "{data}/save" }],
+    "logs": [{ "path": "{data}/logs" }]
   },
   "settings": [
     {

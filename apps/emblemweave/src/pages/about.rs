@@ -380,11 +380,8 @@ fn credits(ui: &mut egui::Ui, p: &theme::Palette) {
 /// for the player who has been using a build in their profile and wants the saves, cache and game in one folder they can carry.
 fn storage(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
     widgets::section(ui, p, "Storage", |ui| {
+        let mode = crate::platform::storage_mode();
         let exe = crate::platform::exe_dir();
-        let portable = exe
-            .as_ref()
-            .and_then(|d| crate::platform::portable_root(d))
-            .is_some();
         let folder = crate::config::Config::dir();
         widgets::kv(
             ui,
@@ -395,6 +392,20 @@ fn storage(app: &mut App, ui: &mut egui::Ui, p: &theme::Palette) {
                 .map(|d| d.display().to_string())
                 .unwrap_or_else(|| crate::platform::NO_DATA_DIR.to_string()),
         );
+        if mode.is_launcher_managed() {
+            widgets::kv(ui, p, "Storage", "RecompLauncher-managed");
+            ui.add_space(theme::SPACE_S);
+            ui.label(
+                crate::i18n::text(
+                    "RecompLauncher owns this folder and moves, backs it up and removes it with the game. Portable mode \
+                     is not available here: start EmblemWeave.exe directly to keep its data beside the program.",
+                )
+                .size(13.0)
+                .color(p.muted),
+            );
+            return;
+        }
+        let portable = matches!(mode, crate::platform::StorageMode::Portable(_));
         widgets::kv(
             ui,
             p,

@@ -51,7 +51,22 @@ required to play.
 | Game dump | The folder chosen on Game Setup; never copied into the release | Same |
 | Fetched tools/third-party sources | `engine\fefw-recomp\tools\` | Same |
 
-**About > Storage** shows the folder in use. Do not move `data/` while the launcher is running.
+### RecompLauncher storage
+
+When RecompLauncher starts EmblemWeave it sets `RECOMPLAUNCHER_DATA` to the game's `recompdata` folder, and settings,
+saves, mods and logs go there whether or not `portable.txt` is present. RecompLauncher moves, backs up and removes that
+folder with the game.
+
+Under RecompLauncher, **About > Storage** shows the actual `{data}` folder and marks it **RecompLauncher-managed**. The
+portable switch is not offered, and `--portable` refuses with a nonzero exit status, because neither can change the
+folder the launcher uses. On Windows a build path that is too long fails instead of using the external build fallback;
+use a shorter library path or enable long paths. On Linux the Proton prefix is `{data}/proton`.
+
+An existing save is not moved automatically. It stays at `%APPDATA%\EmblemWeave\save`, `data\save` beside the old
+executable, or the Linux profile folder. Move that `save` folder into `recompdata\save`, or restore it from
+RecompLauncher's **Saves** tab. The old folder is left as it is.
+
+Do not move `data/` while the launcher is running.
 
 ## What must never be deleted during an update
 

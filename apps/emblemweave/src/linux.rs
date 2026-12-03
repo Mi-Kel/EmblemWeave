@@ -160,12 +160,11 @@ fn steam_proton() -> Option<Vec<String>> {
     let (root, libs) = steam_libraries()?;
     let pdir = pick_proton(&libs)?;
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?
-        .join("EmblemWeave")
-        .join("proton");
+    // Under RecompLauncher the prefix lives in its data folder, so it moves and uninstalls with the game.
+    let data = proton_prefix_from(
+        crate::platform::launcher_data_from(&|k| std::env::var(k).ok()),
+        &|k| std::env::var(k).ok(),
+    )?;
     std::fs::create_dir_all(&data).ok()?;
     let mut runner = vec![
         format!("STEAM_COMPAT_DATA_PATH={}", s(&data)),
@@ -187,6 +186,22 @@ fn steam_proton() -> Option<Vec<String>> {
     }
     runner.extend([s(&pdir.join("proton")), "waitforexitandrun".into()]);
     Some(runner)
+}
+
+/// The folder that holds this game's Proton prefix. Under RecompLauncher it is the game's data folder, so the prefix
+/// moves and uninstalls with the game; otherwise it stays in the per-user data folder as before.
+fn proton_prefix_from(
+    launcher_data: Option<PathBuf>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if let Some(data) = launcher_data {
+        return Some(data.join("proton"));
+    }
+    env("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|p| p.join("EmblemWeave").join("proton"))
 }
 
 /// Whether a compatibility runner (Steam's Proton, `umu-run` or Wine) is present.
@@ -840,6 +855,41 @@ pub fn add_to_steam(exe: &Path, start_dir: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn the_proton_prefix_follows_the_launcher_and_keeps_the_old_location_otherwise() {
+        let launcher = proton_prefix_from(
+            Some(PathBuf::from("/games/Emblem Weave/recompdata")),
+            &env_of(&[("XDG_DATA_HOME", "/home/x/data"), ("HOME", "/home/x")]),
+        );
+        assert_eq!(
+            launcher,
+            Some(PathBuf::from("/games/Emblem Weave/recompdata/proton")),
+            "the launcher's data folder must win over XDG_DATA_HOME"
+        );
+
+        let xdg = proton_prefix_from(
+            None,
+            &env_of(&[("XDG_DATA_HOME", "/home/x/data"), ("HOME", "/home/x")]),
+        );
+        assert_eq!(xdg, Some(PathBuf::from("/home/x/data/EmblemWeave/proton")));
+
+        let home = proton_prefix_from(None, &env_of(&[("HOME", "/home/x")]));
+        assert_eq!(home, Some(PathBuf::from("/home/x/.local/share/EmblemWeave/proton")));
+
+        // A relative XDG_DATA_HOME is ignored, as it was before this change.
+        let relative = proton_prefix_from(
+            None,
+            &env_of(&[("XDG_DATA_HOME", "relative"), ("HOME", "/home/x")]),
+        );
+        assert_eq!(relative, Some(PathBuf::from("/home/x/.local/share/EmblemWeave/proton")));
+
+        assert_eq!(proton_prefix_from(None, &env_of(&[])), None);
+    }
 
     #[test]
     fn a_runner_setting_is_split_into_words() {

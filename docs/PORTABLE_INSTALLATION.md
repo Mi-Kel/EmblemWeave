@@ -59,8 +59,11 @@ folder with the game.
 
 Under RecompLauncher, **About > Storage** shows the actual `{data}` folder and marks it **RecompLauncher-managed**. The
 portable switch is not offered, and `--portable` refuses with a nonzero exit status, because neither can change the
-folder the launcher uses. On Windows a build path that is too long fails instead of using the external build fallback;
-use a shorter library path or enable long paths. On Linux the Proton prefix is `{data}/proton`.
+folder the launcher uses. Build output goes to `{data}\build` (lifted libraries, the fefw build folders and the merged
+site list when mods add sites) and sccache to `{data}\cache\sccache`; the engine checkout is only read. On Windows a build path that is too
+long fails instead of using the external build fallback; use a shorter library path or enable long paths. A Linux
+release's prebuilt engine is still read from the install until a launcher-managed build exists. On Linux the Proton
+prefix is `{data}/proton`.
 
 An existing save is not moved automatically. It stays at `%APPDATA%\EmblemWeave\save`, `data\save` beside the old
 executable, or the Linux profile folder. Move that `save` folder into `recompdata\save`, or restore it from
@@ -73,7 +76,8 @@ Do not move `data/` while the launcher is running.
 - `data\` (in a portable install): saves, settings, profiles, mods, logs, decoded modules.
 - `engine\fefw-recomp\game\` or a separately chosen game folder: the user's own dump. The release never contains it.
 - `engine\fefw-recomp\work\`: lifted and decoded output.
-- `engine\fefw-recomp\game-build\fefw\build\`: the compiled game and `fefw.exe`.
+- `engine\fefw-recomp\game-build\fefw\build\`: the compiled game and `fefw.exe` in an independent install.
+- `{data}\build\` and `{data}\cache\sccache`: the compiled game and build caches in a RecompLauncher-managed install.
 - `engine\fefw-recomp\tools\.venv`, `tools\bin`, `tools\download`, `tools\textures\third_party`,
   `tools\shaders\third_party`, `tools\shaders\build`: fetched or generated tools; expensive to recreate.
 - `backups\`: the previous launcher and save/profile backups.

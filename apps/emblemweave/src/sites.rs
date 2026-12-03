@@ -181,18 +181,23 @@ pub fn merged(root: &Path, sites: &[Site]) -> Result<String, String> {
 /// lifts again only then) and returns the path to hand to the engine as `FEFW_SITES`. With no mod sites that is the
 /// engine's own main.sites, so a build without code mods is the same as before.
 pub fn prepare(root: &Path, mods: &Path) -> Result<(PathBuf, Vec<Site>), String> {
+    prepare_at(root, mods, &merged_path(root))
+}
+
+/// [`prepare`] writing the merged list to `path`, so a launcher-managed build can
+/// put it beside its redirected build tree instead of in the engine checkout.
+pub fn prepare_at(root: &Path, mods: &Path, path: &Path) -> Result<(PathBuf, Vec<Site>), String> {
     let bid = main_build_id(root).ok_or("main's build ID cannot be read from game\\dump\\exefs\\main")?;
     let sites = collect(mods, &bid)?;
     if sites.is_empty() {
         return Ok((base_list(root), sites));
     }
     let text = merged(root, &sites)?;
-    let path = merged_path(root);
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(text.as_str()) {
         std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-        std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    Ok((path, sites))
+    Ok((path.to_path_buf(), sites))
 }
 
 /// A problem in the installed mods' .sites files (the first one, with the build's message), which stops the build; None when

@@ -50,7 +50,8 @@ for that case.
 | `portable.txt` | Never added, removed or rewritten by the updater. |
 | Game dump / `engine/fefw-recomp/game/` | Never copied or deleted. |
 | `engine/fefw-recomp/work/` | Skipped. |
-| `engine/fefw-recomp/game-build/fefw/build/` | Skipped; the compiled game survives. |
+| `engine/fefw-recomp/game-build/fefw/build/` | Skipped; the compiled game survives in an independent install. |
+| `{data}\build\` and `{data}\cache\sccache` (RecompLauncher) | Not touched; the compiled game and build caches survive. |
 | `tools/.venv`, `tools/bin`, `tools/download`, fetched `third_party` | Skipped/preserved. |
 | `backups\` | Kept; the previous launcher is replaced only by the next successful update. |
 | User-supplied `upscalers\` DLLs | Preserved unless a file of the same name is in the release. |

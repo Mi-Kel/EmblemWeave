@@ -219,6 +219,11 @@ pub struct Existing {
 /// it (a portable install writes it there), plus an `engine/fefw-recomp` under any sibling EmblemWeave folder. Nothing is
 /// changed until the player accepts the offer on the Overview page.
 pub fn existing_build() -> Option<Existing> {
+    // A launcher-managed copy builds under {data}; a build in another install's
+    // checkout cannot be used without copying it outside the launcher's folders.
+    if launcher_build() {
+        return None;
+    }
     let here = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let mut settings: Vec<PathBuf> = Vec::new();
     if let Some(dir) = Config::dir() {
@@ -275,7 +280,9 @@ pub(crate) fn find_existing(
         if current.is_some_and(|c| c == root) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(game_exe(&root)) else {
+        // Scanned installs are independent copies with the historical layout, even
+        // when this process itself is launcher-managed.
+        let Ok(meta) = std::fs::metadata(install_game_exe(&root)) else {
             continue;
         };
         if !meta.is_file() {
@@ -306,13 +313,115 @@ pub(crate) fn find_existing(
     best
 }
 
-/// The built game, if it exists.
-pub fn game_exe(root: &Path) -> PathBuf {
+/// Where this copy writes its generated engine build tree.
+///
+/// Independent installs keep the historical layout inside the engine checkout. A
+/// RecompLauncher-managed copy writes the same generated folders under its `{data}`
+/// folder instead: RecompLauncher replaces the shipped engine sources on update and
+/// moves or removes only `{data}`, so a build tree in the checkout would be lost or
+/// left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildPaths {
+    /// `NX_BUILD`: the lifted libraries (`fefw_*.lib`).
+    recompile: PathBuf,
+    /// The parent of the `release` and `release-nopch` CMake folders.
+    fefw: PathBuf,
+    /// The merged hook-site list handed to the lift.
+    sites: PathBuf,
+    /// sccache's shared cache.
+    sccache: PathBuf,
+    /// The folder holding `.build.lock`.
+    lock: PathBuf,
+    /// Whether the paths above are the RecompLauncher layout.
+    launcher: bool,
+}
+
+fn build_paths(root: &Path) -> BuildPaths {
+    build_paths_with(
+        root,
+        launcher_build() && is_resolved_root(root),
+        Config::dir().as_deref(),
+    )
+}
+
+/// Whether `root` is the checkout [`root()`] resolved for this process. The cache
+/// is read without blocking: `resolve_root()` calls `game_exe()` while it holds
+/// the cache lock, and that call must see the install layout rather than wait on
+/// itself.
+fn is_resolved_root(root: &Path) -> bool {
+    match root_cache().try_lock() {
+        Ok(slot) if slot.0 => slot.1.as_deref() == Some(root),
+        _ => false,
+    }
+}
+
+fn build_paths_with(root: &Path, launcher: bool, data: Option<&Path>) -> BuildPaths {
+    if let (true, Some(data)) = (launcher, data) {
+        let build = data.join("build");
+        return BuildPaths {
+            recompile: build.join("recompile").join("fefw"),
+            fefw: build.join("fefw"),
+            sites: build.join("fefw-mod-sites").join("main.sites"),
+            sccache: data.join("cache").join("sccache"),
+            lock: build,
+            launcher: true,
+        };
+    }
+    BuildPaths {
+        recompile: root.join("work").join("build").join("fefw"),
+        fefw: root.join("game-build").join("fefw").join("build"),
+        sites: root
+            .join("work")
+            .join("build")
+            .join("fefw-mod-sites")
+            .join("main.sites"),
+        sccache: root.join("work").join("build").join("sccache"),
+        lock: root.join("work").join("build"),
+        launcher: false,
+    }
+}
+
+fn game_exe_at(paths: &BuildPaths) -> PathBuf {
+    paths.fefw.join("release").join("fefw.exe")
+}
+
+/// The compiled game in the install's historical checkout layout. Used to find
+/// builds made by independent copies while scanning other installs.
+fn install_game_exe(root: &Path) -> PathBuf {
     root.join("game-build")
         .join("fefw")
         .join("build")
         .join("release")
         .join("fefw.exe")
+}
+
+fn game_exe_with(root: &Path, paths: &BuildPaths) -> PathBuf {
+    let built = game_exe_at(paths);
+    // Linux releases ship a prebuilt Windows engine in the install. That is a
+    // shipped program file, not a build this copy made, so keep reading it until
+    // a launcher-managed build appears under {data}.
+    #[cfg(target_os = "linux")]
+    if paths.launcher && !built.is_file() {
+        let shipped = install_game_exe(root);
+        if shipped.is_file() {
+            return shipped;
+        }
+    }
+    built
+}
+
+/// The built game, if it exists. Uses the data layout only for this process's
+/// resolved checkout; any other path passed in keeps the historical layout.
+pub fn game_exe(root: &Path) -> PathBuf {
+    let paths = build_paths(root);
+    game_exe_with(root, &paths)
+}
+
+/// The built game for a caller that already knows `root` is this copy's active
+/// checkout (the updater can run before the engine root has been resolved).
+fn active_game_exe(root: &Path) -> PathBuf {
+    let paths = build_paths_with(root, launcher_build(), Config::dir().as_deref());
+    game_exe_with(root, &paths)
 }
 
 /// Where the game runs: its `fefw.ini`, log, mods and album live here.
@@ -2111,8 +2220,8 @@ fn short_root_for(root: &Path) -> Result<(ShortRoot, Option<String>), String> {
 fn short_root_for_with(root: &Path, launcher: bool) -> Result<(ShortRoot, Option<String>), String> {
     if launcher {
         return Err(format!(
-            "Windows refused a path in the build as too long; under RecompLauncher the build stays in {}",
-            root.display()
+            "Windows refused a path in the build as too long; under RecompLauncher the build output stays in {}",
+            build_paths(root).fefw.display()
         ));
     }
     match build_dir_forced(root) {
@@ -2342,7 +2451,7 @@ impl Drop for BuildLock {
 /// the same object files and unpack the same dependencies into the same folders;
 /// the second is refused instead of being allowed to corrupt the first.
 fn lock_build(root: &Path) -> Result<BuildLock, String> {
-    let dir = root.join("work").join("build");
+    let dir = build_paths(root).lock;
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let path = dir.join(".build.lock");
     let held = std::fs::read_to_string(&path)
@@ -2511,12 +2620,25 @@ impl BuildOptions {
 /// The arguments for one `build_fefw.ps1` attempt. The PCH-disabled retry gets
 /// its own `-BuildDir` and an explicit `NXRT_PCH=OFF`, so it cannot rewrite the
 /// normal build's cache; an external fallback gets a `-BuildDir` outside the
-/// checkout for the same reason. The normal attempt leaves the script's defaults
-/// alone.
+/// checkout for the same reason. The normal independent attempt leaves the
+/// script's defaults alone.
 fn fefw_build_args(
     options: &BuildOptions,
     fefw_root: &Path,
     external: Option<&Path>,
+) -> Vec<String> {
+    fefw_build_args_with(options, fefw_root, external, None, None)
+}
+
+/// [`fefw_build_args`] with the launcher's build root and lifted-library folder
+/// passed in. `default_build` makes both the normal and PCH-disabled attempts
+/// write below that folder instead of below the engine checkout.
+fn fefw_build_args_with(
+    options: &BuildOptions,
+    fefw_root: &Path,
+    external: Option<&Path>,
+    lib_dir: Option<&Path>,
+    default_build: Option<&Path>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-NoProfile".into(),
@@ -2525,8 +2647,15 @@ fn fefw_build_args(
         "-File".into(),
         "game-build\\scripts\\build_fefw.ps1".into(),
     ];
-    let build_dir = external.map(|p| p.to_path_buf()).or_else(|| {
-        if options.pch {
+    let build_dir = external.map(Path::to_path_buf).or_else(|| {
+        if let Some(parent) = default_build {
+            let config = if options.pch {
+                "release"
+            } else {
+                PCH_FALLBACK_CONFIG
+            };
+            Some(parent.join(config))
+        } else if options.pch {
             None
         } else {
             Some(
@@ -2540,6 +2669,10 @@ fn fefw_build_args(
     });
     if let Some(dir) = build_dir {
         args.push("-BuildDir".into());
+        args.push(dir.display().to_string());
+    }
+    if let Some(dir) = lib_dir {
+        args.push("-LibDir".into());
         args.push(dir.display().to_string());
     }
     if !options.pch {
@@ -2602,14 +2735,9 @@ fn fefw_stage_attempt(
     let copy_from = if let Some(dir) = &external_dir {
         Some(dir.join("fefw.exe"))
     } else if !options.pch {
-        Some(
-            fefw_root
-                .join("game-build")
-                .join("fefw")
-                .join("build")
-                .join(PCH_FALLBACK_CONFIG)
-                .join("fefw.exe"),
-        )
+        // `builds` is the real build parent, which is the same files a junction
+        // view names and is the launcher's {data} folder when it redirects it.
+        Some(builds.join(PCH_FALLBACK_CONFIG).join("fefw.exe"))
     } else {
         None
     };
@@ -2656,7 +2784,7 @@ enum BuildRepair {
 
 /// How one build stage stores its CMake configuration. The fefw stage has one
 /// folder per configuration below `builds`; the recompile stage is one build
-/// folder itself (`work/build/fefw`).
+/// folder itself (the resolved recompile folder).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuildLayout {
     Configurations,
@@ -3566,7 +3694,14 @@ pub fn mark_build_carried(engine: &Path, release: &str) {
 /// The write behind [`mark_build_carried`] for an explicit play folder, so the updater's install path can be tested
 /// against a temporary install instead of the running launcher's data.
 pub(crate) fn mark_build_carried_in(engine: &Path, dir: &Path, release: &str) {
-    if !game_exe(engine).is_file() {
+    // This can run before root() has resolved, so the launcher's active layout is
+    // asked for directly rather than inferred from the root cache.
+    let built = if launcher_build() {
+        active_game_exe(engine)
+    } else {
+        game_exe(engine)
+    };
+    if !built.is_file() {
         return;
     }
     let _ = carry_build_forward(dir, release);
@@ -3583,15 +3718,15 @@ fn carry_build_forward(dir: &Path, release: &str) -> Result<(), String> {
 
 /// Throw away the game's compiled runtime before a repair. An incremental rebuild can leave the old
 /// `fefw.exe` in place when only the launcher was updated, so issue #34's mixed folder survived a
-/// rebuild. The fetched dependencies are outside this folder and are kept; the lifted modules under
-/// `work/build` are fine to reuse, because the packed-package reader lives in the runtime.
+/// rebuild. The fetched dependencies are outside this folder and are kept; the lifted modules are
+/// fine to reuse, because the packed-package reader lives in the runtime.
 pub fn clean_runtime_build() -> Result<(), String> {
     let root = root().ok_or("the engine folder engine/fefw-recomp was not found")?;
     #[cfg(windows)]
     if crate::cheats::process::find(crate::cheats::GAME_EXE).is_some() {
         return Err("Close the game before repairing the build".into());
     }
-    let build = root.join("game-build").join("fefw").join("build");
+    let build = build_paths(&root).fefw;
     if build.is_dir() {
         std::fs::remove_dir_all(&build)
             .map_err(|e| format!("clearing {}: {e}", build.display()))?;
@@ -3932,7 +4067,10 @@ pub fn build(
         let line = (cfg!(windows) && launcher_build())
             .then(root)
             .flatten()
-            .and_then(|r| launcher_path_too_long_line(&e, &r));
+            .and_then(|r| {
+                let build_folder = build_paths(&r).fefw;
+                launcher_path_too_long_line(&e, &build_folder)
+            });
         let Some(line) = line else { return e };
         // The exception line goes to the log and stderr. RecompLauncher only turns it into advice for a prepare
         // step, and this build runs in EmblemWeave's window, so the error the player reads gives the advice itself.
@@ -3955,6 +4093,13 @@ fn build_steps(
         return Err(crate::platform::build_unsupported_reason());
     }
     let root = root().ok_or("the engine folder engine/fefw-recomp is missing beside the launcher; unpack the repository whole, or set EW_ENGINE to its path")?;
+    let paths = build_paths(&root);
+    if paths.launcher {
+        ctx.log(format!(
+            "build output: {} (RecompLauncher-managed data folder)",
+            paths.fefw.display()
+        ));
+    }
 
     // The carried toolchain is unpacked into tools\bin and deliberately comes first through NX_LLVM and PATH. Damage to
     // a piece whose executable is still there would shadow an installed copy and fail at the first link or configure, so
@@ -4087,7 +4232,7 @@ fn build_steps(
     let _build_lock = lock_build(&root)?;
     // The probe that matters: one file, compiled and linked with exactly the
     // environment below. A header from another install fails here in a second.
-    let probe_dir = root.join("work").join("build").join("toolchain-probe");
+    let probe_dir = paths.lock.join("toolchain-probe");
     // Use the clang from the resolved toolchain
     let resolved = crate::toolchain::init()?;
     crate::toolchain::probe_build(&resolved.compiler, &resolved.env, &probe_dir)
@@ -4324,7 +4469,7 @@ fn build_steps(
     // cannot be reused, and CMake says only "Build files cannot be regenerated
     // correctly" after a configure pass. Its cache names what it was made with,
     // so compare that with what was validated here and clear it first.
-    let game_build = root.join("work").join("build").join("fefw");
+    let game_build = paths.recompile.clone();
     let toolchain_file = root.join("recomp").join("cmake").join("clang-cl.cmake");
     if let Some(why) = crate::toolchain::cache_mismatch_in(
         &game_build,
@@ -4372,7 +4517,7 @@ fn build_steps(
     // 8191-character line limit, and could pick a different toolset than the one validated before the build.
     // Hook sites code mods bring (sites.rs): main is lifted with main.sites plus theirs. The list is only rewritten when it
     // changes, and with no such mods it is main.sites itself, so ninja lifts main again only when the sites really change.
-    let (site_list, mod_sites) = crate::sites::prepare(&root, &mods_dir)?;
+    let (site_list, mod_sites) = crate::sites::prepare_at(&root, &mods_dir, &paths.sites)?;
     if mod_sites.is_empty() {
         ctx.log("hook sites: main.sites (no installed mod adds any)");
     } else {
@@ -4401,6 +4546,8 @@ fn build_steps(
     // generated `WORKING_DIRECTORY`/output paths and this argument agree.
     let mut short_root: Option<ShortRoot> = None;
     let mut active_builds = game_build.clone();
+    let launcher_build_dir = paths.launcher.then(|| game_build.clone());
+    let sccache_dir = paths.sccache.display().to_string();
     let recompile = |options: &BuildOptions, active_builds: &mut PathBuf| -> Result<(), String> {
         if options.short_path && short_root.is_none() {
             match short_root_for(&root)? {
@@ -4439,12 +4586,14 @@ fn build_steps(
             .map(|rel| source_root.join(rel))
             .unwrap_or_else(|_| site_list.clone());
         let site_text = site_path.display().to_string();
-        let build_text = external_build.map(|p| p.display().to_string());
+        let build_target: Option<&Path> = launcher_build_dir.as_deref().or(external_build);
+        let build_text = build_target.map(|p| p.display().to_string());
         let mut envs: Vec<(&str, &str)> = vec![
             ("NX_JOBS", jobs_text.as_str()),
             ("FEFW_CPU_VARIANT", variant.key()),
             ("NX_ENV_READY", "1"),
             ("FEFW_SITES", site_text.as_str()),
+            ("SCCACHE_DIR", sccache_dir.as_str()),
         ];
         if let Some(vc) = &vc_env {
             envs.push(("NX_VCVARS", vc));
@@ -4492,7 +4641,7 @@ fn build_steps(
     // A step that reports success without writing its libraries leaves the
     // next one failing over a missing `fefw_main.lib`, which says nothing
     // about why. Name the real problem here instead.
-    let libs = root.join("work").join("build").join("fefw");
+    let libs = game_build.clone();
     let absent: Vec<&str> = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "rtld"]
         .into_iter()
         .filter(|m| !libs.join(format!("fefw_{m}.lib")).is_file())
@@ -4562,8 +4711,9 @@ fn build_steps(
     ctx.start(4);
     // The build folder the launcher's post-build steps and `game_exe()` use. A
     // recovery may compile through a short spelling of the checkout, but the
-    // files are the same ones below this real path.
-    let builds = root.join("game-build").join("fefw").join("build");
+    // files are the same ones below this real path. Under RecompLauncher this is
+    // the data folder's build tree, not the install's engine checkout.
+    let builds = paths.fefw.clone();
     // A short view made after a path failure has to live for every later retry,
     // so all attempts configure and compile from the same spelling. If Windows
     // refuses the junction, the fefw stage builds in a short external folder and
@@ -4571,6 +4721,9 @@ fn build_steps(
     // PCH cache, is never configured or built in.
     let mut short_root: Option<ShortRoot> = None;
     let mut active_builds = builds.clone();
+    let launcher_build_dir = paths.launcher.then(|| builds.clone());
+    let lib_dir = paths.launcher.then(|| paths.recompile.clone());
+    let sccache_dir = paths.sccache.display().to_string();
     let fefw = |options: &BuildOptions, active_builds: &mut PathBuf| -> Result<(), String> {
         fefw_stage_attempt(
             &root,
@@ -4588,11 +4741,21 @@ fn build_steps(
                 // 8191-character line limit. NX_JOBS is explicit so a recovery
                 // retry really changes the number of workers.
                 let jobs = options.jobs.to_string();
-                let mut envs: Vec<(&str, &str)> = vec![("NX_ENV_READY", "1"), ("NX_JOBS", &jobs)];
+                let mut envs: Vec<(&str, &str)> = vec![
+                    ("NX_ENV_READY", "1"),
+                    ("NX_JOBS", &jobs),
+                    ("SCCACHE_DIR", sccache_dir.as_str()),
+                ];
                 if let Some(vc) = &vc_env {
                     envs.push(("NX_VCVARS", vc));
                 }
-                let args = fefw_build_args(options, fefw_root, external_dir);
+                let args = fefw_build_args_with(
+                    options,
+                    fefw_root,
+                    external_dir,
+                    lib_dir.as_deref(),
+                    launcher_build_dir.as_deref(),
+                );
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 run_env(ctx, fefw_root, shell(), &refs, &envs)
             },
@@ -7278,7 +7441,7 @@ fn launch_problem(exe: &Path) -> Option<String> {
     if defect == "does not exist" {
         #[cfg(target_os = "linux")]
         return Some(
-            "the game is not built yet: this Linux package needs its prebuilt engine/fefw-recomp/game-build/fefw/build/release/fefw.exe"
+            "the game is not built yet: this Linux package needs a built or prebuilt engine; run Build the game or reinstall the release"
                 .into(),
         );
         #[cfg(not(target_os = "linux"))]
@@ -10249,6 +10412,108 @@ exit /b 0
         assert!(
             !err.contains("external build folder"),
             "no external fallback may be offered under the launcher: {err}"
+        );
+    }
+
+    #[test]
+    fn launcher_build_output_lives_under_the_data_folder() {
+        use super::{build_paths_with, game_exe_at};
+
+        let root = std::path::Path::new(r"C:\Games\EmblemWeave\engine\fefw-recomp");
+        let data = std::path::Path::new(r"C:\Games\EmblemWeave\recompdata");
+        let paths = build_paths_with(root, true, Some(data));
+
+        assert!(paths.launcher);
+        assert_eq!(
+            paths.recompile,
+            data.join("build").join("recompile").join("fefw")
+        );
+        assert_eq!(paths.fefw, data.join("build").join("fefw"));
+        assert_eq!(
+            paths.sites,
+            data.join("build").join("fefw-mod-sites").join("main.sites")
+        );
+        assert_eq!(paths.sccache, data.join("cache").join("sccache"));
+        assert_eq!(paths.lock, data.join("build"));
+        assert_eq!(
+            game_exe_at(&paths),
+            data.join("build")
+                .join("fefw")
+                .join("release")
+                .join("fefw.exe")
+        );
+    }
+
+    #[test]
+    fn independent_build_output_stays_in_the_engine_checkout() {
+        use super::{build_paths_with, game_exe_at};
+
+        let root = std::path::Path::new(r"C:\Games\EmblemWeave\engine\fefw-recomp");
+        let data = std::path::Path::new(r"C:\Games\EmblemWeave\recompdata");
+        let paths = build_paths_with(root, false, Some(data));
+
+        assert!(!paths.launcher);
+        assert_eq!(
+            paths.recompile,
+            root.join("work").join("build").join("fefw")
+        );
+        assert_eq!(
+            paths.fefw,
+            root.join("game-build").join("fefw").join("build")
+        );
+        assert_eq!(
+            paths.sites,
+            root.join("work")
+                .join("build")
+                .join("fefw-mod-sites")
+                .join("main.sites")
+        );
+        assert_eq!(
+            paths.sccache,
+            root.join("work").join("build").join("sccache")
+        );
+        assert_eq!(paths.lock, root.join("work").join("build"));
+        assert_eq!(
+            game_exe_at(&paths),
+            root.join("game-build")
+                .join("fefw")
+                .join("build")
+                .join("release")
+                .join("fefw.exe")
+        );
+    }
+
+    #[test]
+    fn launcher_fefw_args_use_the_data_build_and_lib_dirs() {
+        use super::{build_paths_with, fefw_build_args_with, BuildOptions};
+
+        let root = std::path::Path::new(r"C:\Games\EmblemWeave\engine\fefw-recomp");
+        let data = std::path::Path::new(r"C:\Games\EmblemWeave\recompdata");
+        let paths = build_paths_with(root, true, Some(data));
+        let args = fefw_build_args_with(
+            &BuildOptions::new(8),
+            root,
+            None,
+            Some(&paths.recompile),
+            Some(&paths.fefw),
+        );
+
+        let build = args
+            .iter()
+            .position(|a| a == "-BuildDir")
+            .expect("the launcher gets an explicit build folder");
+        assert_eq!(
+            args[build + 1],
+            paths.fefw.join("release").display().to_string()
+        );
+        let libs = args
+            .iter()
+            .position(|a| a == "-LibDir")
+            .expect("the launcher gets an explicit lifted-library folder");
+        assert_eq!(args[libs + 1], paths.recompile.display().to_string());
+        assert!(
+            !args.iter().any(|a| a.contains("game-build\\fefw\\build")),
+            "no launcher build may point into the engine checkout: {args:?}"
         );
     }
 
